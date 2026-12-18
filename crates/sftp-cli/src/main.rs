@@ -19,6 +19,7 @@ use core_transfer::{
     EditorSyncEvent, ExternalEditorSession, SyncCompareMode, SyncDirection, SyncOptions,
     TokenBucketLimiter, TransferManager, execute_sync, plan_sync,
 };
+use core_vfs::{VfsEvent, detect_local_editors, mount_remote_folder, open_path_in_editor};
 use proto_sftp::AuthCredentials;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -242,6 +243,16 @@ enum Commands {
     },
     /// Edit a remote file locally and auto-upload on save
     Edit { remote: String },
+    /// Mount a remote folder lazily (files download on demand) and open in a local editor
+    EditFolder {
+        /// Editor name or id (e.g. zed, vscode, cursor, finder)
+        #[arg(long)]
+        editor: Option<String>,
+        /// Optional parent directory for the mount point
+        #[arg(long)]
+        mount_dir: Option<PathBuf>,
+        remote: String,
+    },
     /// Manage saved bookmarks and Cyberduck .duck files
     Bookmark(BookmarkArgs),
     /// Benchmark pipelined SFTP upload and download throughput
@@ -854,6 +865,71 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Commands::EditFolder {
+            editor,
+            mount_dir,
+            remote,
+        } => {
+            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let sess_arc: Arc<dyn ProtocolSession> =
+                Arc::new(proto_sftp::connect_sftp(&profile, &creds, Arc::clone(&interaction)).await?);
+            let label = rpath.file_name().unwrap_or("remote").to_string();
+            let mount = mount_remote_folder(sess_arc, rpath.clone(), label, mount_dir).await?;
+            println!(
+                "Mounted {} at {} (on-demand lazy mode: 0 files downloaded until opened).",
+                rpath,
+                mount.mount_point().display()
+            );
+
+            let editors = detect_local_editors();
+            let chosen = if let Some(req) = editor {
+                let req_l = req.to_lowercase();
+                editors
+                    .into_iter()
+                    .find(|e| e.id.to_lowercase() == req_l || e.name.to_lowercase().contains(&req_l))
+                    .context(format!("editor `{req}` not found"))?
+            } else {
+                editors
+                    .into_iter()
+                    .find(|e| e.supports_folders)
+                    .context("no local editor detected")?
+            };
+
+            println!(
+                "Opening in {}... Press Ctrl-C to flush changes and unmount.",
+                chosen.name
+            );
+            open_path_in_editor(&chosen, mount.mount_point())?;
+
+            let mut ev_rx = mount.subscribe_events();
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        println!("\nFlushing pending writes and unmounting...");
+                        break;
+                    }
+                    ev = ev_rx.recv() => {
+                        if let Ok(event) = ev {
+                            match event {
+                                VfsEvent::FileHydrated { remote_path, bytes } => {
+                                    println!("[按需下载] {remote_path} ({bytes} bytes)");
+                                }
+                                VfsEvent::FileUploaded { remote_path, bytes } => {
+                                    println!("[自动回传] {remote_path} ({bytes} bytes)");
+                                }
+                                VfsEvent::FileUploadError { remote_path, error } => {
+                                    eprintln!("[回传失败] {remote_path}: {error}");
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            mount.unmount().await?;
+            println!("Unmounted cleanly.");
         }
         Commands::Bench {
             size_mb,

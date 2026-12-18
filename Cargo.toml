@@ -7,7 +7,9 @@ members = [
     "crates/core-pool",
     "crates/core-transfer",
     "crates/core-store",
+    "crates/core-vfs",
     "crates/sftp-cli",
+    "crates/app-gpui",
 ]
 
 [workspace.package]
@@ -21,6 +23,7 @@ proto-sftp = { path = "crates/proto-sftp" }
 core-pool = { path = "crates/core-pool" }
 core-transfer = { path = "crates/core-transfer" }
 core-store = { path = "crates/core-store" }
+core-vfs = { path = "crates/core-vfs" }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
@@ -53,3 +56,6 @@ notify = "8"
 clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
 tempfile = "3"
+nfsserve = "0.11.0"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
