@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use core_model::{
-    ArchiveFormat, ChecksumAlgo, CoreError, CoreResult, FileEntry, QuotaInfo, RemotePath,
-    SftpProfile, TransferId, TransferOptions, TransferState,
+    ArchiveFormat, Capabilities, ChecksumAlgo, CoreError, CoreResult, FileEntry, QuotaInfo,
+    RemotePath, S3SignatureVersion, SftpProfile, TransferId, TransferOptions, TransferState,
 };
 use core_pool::SftpPool;
 use core_proto::{
@@ -9,7 +9,8 @@ use core_proto::{
     InteractionHandler, KeyboardInteractivePrompt, ProtocolSession, TransferSnapshot,
 };
 use core_store::{
-    AppStore, CredentialStore, default_db_path, import_duck_plist, sftp_account_key,
+    AppStore, CredentialStore, default_db_path, import_duck_plist, s3_account_key,
+    sftp_account_key,
 };
 use core_transfer::{
     EditorSyncEvent, ExternalEditorSession, TransferManager, run_editor_watch_loop,
@@ -18,7 +19,8 @@ use core_vfs::{
     LazyFolderMount, LocalEditor, VfsActivityLog, VfsMetricsSnapshot, detect_local_editors,
     mount_remote_folder, open_path_in_editor,
 };
-use proto_sftp::{AuthCredentials, SftpSessionHandle, connect_sftp};
+use proto_s3::{ResolvedS3Config, S3Credentials, connect_s3};
+use proto_sftp::{AuthCredentials, connect_sftp};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -156,7 +158,7 @@ pub struct BackendBridge {
     pub interaction: Arc<dyn InteractionHandler>,
     pub interaction_rx: Mutex<Option<mpsc::UnboundedReceiver<GuiInteractionRequest>>>,
     pub editors: Vec<LocalEditor>,
-    active_session: Mutex<Option<(SftpProfile, AuthCredentials, Arc<SftpSessionHandle>)>>,
+    active_session: Mutex<Option<(SftpProfile, Arc<dyn ProtocolSession>)>>,
     mounts: Mutex<HashMap<Uuid, LazyFolderMount>>,
     editor_watches: Arc<Mutex<HashMap<Uuid, (EditorWatchInfo, CancellationToken)>>>,
 }
@@ -277,23 +279,62 @@ impl BackendBridge {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(p, _, _)| p.clone())
+            .map(|(p, _)| p.clone())
     }
 
-    pub fn current_session(&self) -> Option<Arc<SftpSessionHandle>> {
+    pub fn current_session(&self) -> Option<Arc<dyn ProtocolSession>> {
         self.active_session
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(_, _, s)| Arc::clone(s))
+            .map(|(_, s)| Arc::clone(s))
+    }
+
+    pub fn current_capabilities(&self) -> Capabilities {
+        self.current_session()
+            .map(|s| s.capabilities())
+            .unwrap_or_else(Capabilities::empty)
+    }
+
+    pub fn save_s3_secret(&self, profile: &SftpProfile, secret: &str) -> CoreResult<()> {
+        if secret.trim().is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        let cred_store = core_store::MacOsKeychainStore::default();
+        #[cfg(not(target_os = "macos"))]
+        let cred_store = core_store::MemoryCredentialStore::default();
+
+        let key = s3_account_key(
+            &profile.host,
+            profile.effective_port(),
+            profile.username.as_deref().unwrap_or(""),
+        );
+        cred_store.set_password(&key, secret.trim())
     }
 
     pub async fn connect_async(
         &self,
         profile: SftpProfile,
+        s3_creds_override: Option<S3Credentials>,
     ) -> CoreResult<(RemotePath, Vec<FileEntry>)> {
-        let creds = resolve_keychain_creds(&profile);
-        let sess = Arc::new(connect_sftp(&profile, &creds, Arc::clone(&self.interaction)).await?);
+        let sess: Arc<dyn ProtocolSession> = if profile.is_s3() {
+            let mut creds = resolve_s3_keychain_creds(&profile, s3_creds_override);
+            if ResolvedS3Config::from_profile(&profile, &creds).is_err()
+                && profile.s3_options().signature_version != S3SignatureVersion::Anonymous
+                && creds.secret_access_key.is_none()
+            {
+                if let Some(ak) = profile.username.as_deref().filter(|s| !s.is_empty()) {
+                    let sk = self.interaction.prompt_password(ak, &profile.host).await?;
+                    creds.secret_access_key = Some(sk);
+                }
+            }
+            Arc::new(connect_s3(&profile, &creds).await?)
+        } else {
+            let creds = resolve_keychain_creds(&profile);
+            Arc::new(connect_sftp(&profile, &creds, Arc::clone(&self.interaction)).await?)
+        };
+
         let initial_dir = match &profile.default_path {
             Some(p) if !p.is_empty() => sess.canonicalize(&RemotePath::new(p)).await?,
             _ => sess.home_dir().await?,
@@ -302,11 +343,11 @@ impl BackendBridge {
         let _ = self.store.record_history(
             Some(profile.id),
             &profile.host,
-            profile.port.unwrap_or(22),
+            profile.effective_port(),
             profile.username.as_deref().unwrap_or(""),
             &initial_dir,
         );
-        *self.active_session.lock().unwrap() = Some((profile, creds, sess));
+        *self.active_session.lock().unwrap() = Some((profile, sess));
         Ok((initial_dir, entries))
     }
 
@@ -642,6 +683,11 @@ impl BackendBridge {
         let sess = self
             .current_session()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        if !sess.capabilities().contains(Capabilities::REMOTE_EXEC) {
+            return Err(CoreError::Unsupported(
+                "当前协议不支持远端 SSH 终端".into(),
+            ));
+        }
         let args = sess.open_terminal_args(dir);
         let cmd = format!("ssh {}", args.join(" "));
         let apple_script = format!(
@@ -672,4 +718,28 @@ fn resolve_keychain_creds(profile: &SftpProfile) -> AuthCredentials {
         password,
         passphrase: None,
     }
+}
+
+fn resolve_s3_keychain_creds(
+    profile: &SftpProfile,
+    override_creds: Option<S3Credentials>,
+) -> S3Credentials {
+    let mut creds = override_creds.unwrap_or_default();
+    if creds.access_key_id.is_none() {
+        creds.access_key_id = profile.username.clone();
+    }
+    if creds.secret_access_key.is_none() {
+        #[cfg(target_os = "macos")]
+        let cred_store = core_store::MacOsKeychainStore::default();
+        #[cfg(not(target_os = "macos"))]
+        let cred_store = core_store::MemoryCredentialStore::default();
+
+        let key = s3_account_key(
+            &profile.host,
+            profile.effective_port(),
+            creds.access_key_id.as_deref().unwrap_or(""),
+        );
+        creds.secret_access_key = cred_store.get_password(&key).ok().flatten();
+    }
+    creds
 }

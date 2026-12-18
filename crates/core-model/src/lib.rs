@@ -6,7 +6,10 @@ pub mod path;
 pub mod quota;
 pub mod transfer;
 
-pub use bookmark::{Bookmark, SftpProfile};
+pub use bookmark::{
+    Bookmark, ProtocolKind, S3AddressingStyle, S3ListApiVersion, S3Options, S3SignatureVersion,
+    SftpProfile,
+};
 pub use capability::Capabilities;
 pub use entry::{FileEntry, FileKind, FileMetadata, PosixPermissions};
 pub use error::{CoreError, CoreResult};

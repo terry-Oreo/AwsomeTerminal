@@ -26,6 +26,11 @@ pub fn sftp_account_key(host: &str, port: u16, username: &str) -> String {
     format!("sftp://{username}@{host}:{port}")
 }
 
+/// Builds a canonical Keychain account key for an S3 endpoint/access-key/port tuple.
+pub fn s3_account_key(host: &str, port: u16, access_key: &str) -> String {
+    format!("s3://{access_key}@{host}:{port}")
+}
+
 /// Ephemeral in-memory credential store (used in tests and headless non-Keychain environments).
 #[derive(Debug, Default)]
 pub struct MemoryCredentialStore {

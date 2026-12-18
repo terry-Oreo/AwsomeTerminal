@@ -452,4 +452,71 @@ mod tests {
         assert_eq!(resumable.len(), 1);
         assert_eq!(resumable[0].transferred_bytes, 512);
     }
+
+    #[test]
+    fn s3_bookmark_and_legacy_sftp_row_round_trip() {
+        let store = AppStore::open_in_memory().unwrap();
+        let mut s3_bm = SftpProfile::new_s3("obs.example.com");
+        s3_bm.nickname = "Legacy OBS".into();
+        s3_bm.port = Some(8443);
+        s3_bm.username = Some("AKIAOLD".into());
+        let mut s3_opts = core_model::S3Options::default();
+        s3_opts.signature_version = core_model::S3SignatureVersion::V2;
+        s3_opts.list_api_version = core_model::S3ListApiVersion::V1;
+        s3_bm.s3 = Some(s3_opts);
+        store.upsert_bookmark(&s3_bm).unwrap();
+
+        let loaded = store.get_bookmark(s3_bm.id).unwrap().unwrap();
+        assert!(loaded.is_s3());
+        assert_eq!(loaded.s3_options().signature_version, core_model::S3SignatureVersion::V2);
+        assert_eq!(loaded.s3_options().list_api_version, core_model::S3ListApiVersion::V1);
+        assert_eq!(loaded.effective_port(), 8443);
+
+        // Simulate legacy SFTP JSON stored before protocol/s3 fields existed
+        let legacy_id = Uuid::new_v4();
+        let legacy_json = serde_json::json!({
+            "id": legacy_id,
+            "nickname": "OldSftp",
+            "host": "old.example.com",
+            "port": 22,
+            "username": "ops",
+            "default_path": null,
+            "identity_file": null,
+            "use_ssh_config": true,
+            "use_ssh_agent": true,
+            "identities_only": false,
+            "proxy_jump": null,
+            "proxy_command": null,
+            "preferred_auths": [],
+            "known_hosts_path": null,
+            "ssh_config_path": null,
+            "connect_timeout_secs": 20,
+            "keepalive_interval_secs": 15,
+            "max_connections": 4,
+            "pipeline_depth": 32,
+            "chunk_size": 65536,
+            "bandwidth_limit_up_bps": null,
+            "bandwidth_limit_down_bps": null,
+            "follow_symlinks": true,
+            "preserve_permissions": true,
+            "preserve_timestamps": true,
+            "notes": null,
+            "tags": []
+        })
+        .to_string();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO bookmarks (id, nickname, host, port, username, payload_json, updated_at)
+                 VALUES (?1, 'OldSftp', 'old.example.com', 22, 'ops', ?2, '2026-01-01T00:00:00Z')",
+                params![legacy_id.to_string(), legacy_json],
+            )
+            .unwrap();
+
+        let old_loaded = store.get_bookmark(legacy_id).unwrap().unwrap();
+        assert_eq!(old_loaded.protocol, core_model::ProtocolKind::Sftp);
+        assert!(!old_loaded.is_s3());
+    }
 }

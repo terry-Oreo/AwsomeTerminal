@@ -6,7 +6,8 @@ use crate::sparkline::speed_sparkline;
 use crate::text_input::TextInput;
 use crate::theme;
 use core_model::{
-    ChecksumAlgo, FileEntry, FileKind, RemotePath, SftpProfile, TransferId, TransferState,
+    Capabilities, ChecksumAlgo, FileEntry, FileKind, ProtocolKind, RemotePath, S3AddressingStyle,
+    S3ListApiVersion, S3Options, S3SignatureVersion, SftpProfile, TransferId, TransferState,
 };
 use core_proto::{
     ChmodOptions, HostKeyDecision, HostKeyPrompt, HostKeyStatus, KeyboardInteractivePrompt,
@@ -18,6 +19,7 @@ use gpui::{
     IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
     Styled, Window, div, prelude::*, px, uniform_list,
 };
+use proto_s3::{S3Credentials, parse_s3_uri};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -90,11 +92,20 @@ enum ModalState {
         files_only: bool,
     },
     SaveBookmark {
+        protocol: ProtocolKind,
         nickname: Entity<TextInput>,
         host: Entity<TextInput>,
         port: Entity<TextInput>,
         user: Entity<TextInput>,
         path: Entity<TextInput>,
+        s3_region: Entity<TextInput>,
+        s3_bucket: Entity<TextInput>,
+        s3_secret: Entity<TextInput>,
+        s3_use_tls: bool,
+        s3_allow_invalid_certs: bool,
+        s3_sig: S3SignatureVersion,
+        s3_style: S3AddressingStyle,
+        s3_list_api: S3ListApiVersion,
     },
     Preview {
         title: String,
@@ -135,8 +146,11 @@ impl MySftpApp {
 
         let quick_connect_input = cx.new(|cx| {
             let weak_for_submit = app_weak.clone();
-            TextInput::new("输入 sftp://user@host:port/path 或 ~/.ssh/config 别名...", cx)
-                .on_submit(move |val, window, cx| {
+            TextInput::new(
+                "输入 sftp://user@host/path、s3://bucket 或 s3+http://host:9000...",
+                cx,
+            )
+            .on_submit(move |val, window, cx| {
                     let text = val.to_string();
                     if let Some(ent) = weak_for_submit.upgrade() {
                         ent.update(cx, |app, cx| {
@@ -185,7 +199,7 @@ impl MySftpApp {
             speed_history: vec![0.0; 24],
             drawer_tab: DrawerTab::Transfers,
             drawer_open: true,
-            status_message: "就绪 — 选择左侧书签/SSH 主机，或在上方输入 sftp:// 地址连接".into(),
+            status_message: "就绪 — 选择左侧书签/SSH 主机，或在上方输入 sftp:// / s3:// / s3+http:// 地址连接".into(),
             status_is_error: false,
             connecting: false,
             connected_label: None,
@@ -348,7 +362,21 @@ impl MySftpApp {
     fn connect_from_uri(&mut self, raw: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            self.set_status("请输入目标主机或 sftp:// URI", true, cx);
+            self.set_status("请输入目标主机或 sftp:// / s3:// URI", true, cx);
+            return;
+        }
+        if trimmed.starts_with("s3://")
+            || trimmed.starts_with("s3+http://")
+            || trimmed.starts_with("s3+https://")
+        {
+            match parse_s3_uri(trimmed) {
+                Ok((profile, creds)) => {
+                    self.connect_profile_with_creds(profile, Some(creds), cx);
+                }
+                Err(e) => {
+                    self.set_status(format!("无效 S3 URI: {e}"), true, cx);
+                }
+            }
             return;
         }
         let profile = if trimmed.starts_with("sftp://") {
@@ -376,10 +404,19 @@ impl MySftpApp {
         } else {
             SftpProfile::new(trimmed)
         };
-        self.connect_profile(profile, cx);
+        self.connect_profile_with_creds(profile, None, cx);
     }
 
     fn connect_profile(&mut self, profile: SftpProfile, cx: &mut Context<Self>) {
+        self.connect_profile_with_creds(profile, None, cx);
+    }
+
+    fn connect_profile_with_creds(
+        &mut self,
+        profile: SftpProfile,
+        s3_creds: Option<S3Credentials>,
+        cx: &mut Context<Self>,
+    ) {
         if self.connecting {
             return;
         }
@@ -395,7 +432,7 @@ impl MySftpApp {
         let bridge = Arc::clone(&self.bridge);
         cx.spawn(async move |this, cx| {
             let rt = Arc::clone(&bridge.rt);
-            let join = rt.spawn(async move { bridge.connect_async(profile).await });
+            let join = rt.spawn(async move { bridge.connect_async(profile, s3_creds).await });
             let result = join.await;
             let _ = this.update(cx, |app, cx| {
                 app.connecting = false;
@@ -825,6 +862,7 @@ impl MySftpApp {
 
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let connected = self.bridge.current_session().is_some();
+        let caps = self.bridge.current_capabilities();
         let cur_dir = self.browser.current_dir.clone();
         let default_ed = self.default_folder_editor();
 
@@ -907,21 +945,25 @@ impl MySftpApp {
                             "上传",
                             cx.listener(|this, _, _, cx| this.pick_and_upload_local_file(cx)),
                         ))
-                        .child(small_btn(
-                            "btn-term",
-                            "终端",
-                            cx.listener(|this, _, _, cx| {
-                                let dir = this.browser.current_dir.clone();
-                                if let Err(e) = this.bridge.open_terminal_for_dir(&dir) {
-                                    this.set_status(format!("打开终端失败: {e}"), true, cx);
-                                }
-                            }),
-                        ))
-                        .child(small_btn(
-                            "btn-quota",
-                            "配额",
-                            cx.listener(|this, _, _, cx| this.show_quota(cx)),
-                        ))
+                        .when(caps.contains(Capabilities::REMOTE_EXEC), |el| {
+                            el.child(small_btn(
+                                "btn-term",
+                                "终端",
+                                cx.listener(|this, _, _, cx| {
+                                    let dir = this.browser.current_dir.clone();
+                                    if let Err(e) = this.bridge.open_terminal_for_dir(&dir) {
+                                        this.set_status(format!("打开终端失败: {e}"), true, cx);
+                                    }
+                                }),
+                            ))
+                        })
+                        .when(caps.contains(Capabilities::QUOTA), |el| {
+                            el.child(small_btn(
+                                "btn-quota",
+                                "配额",
+                                cx.listener(|this, _, _, cx| this.show_quota(cx)),
+                            ))
+                        })
                         .when_some(default_ed, |el, ed| {
                             let d = cur_dir.clone();
                             el.child(action_btn(
@@ -984,6 +1026,14 @@ impl MySftpApp {
                                 "+保存",
                                 cx.listener(|this, _, _, cx| {
                                     let active = this.bridge.active_profile();
+                                    let protocol = active
+                                        .as_ref()
+                                        .map(|p| p.protocol)
+                                        .unwrap_or(ProtocolKind::Sftp);
+                                    let s3_opts = active
+                                        .as_ref()
+                                        .map(|p| p.s3_options())
+                                        .unwrap_or_default();
                                     let nickname = cx.new(|cx| {
                                         TextInput::new("书签名称", cx).with_value(
                                             active
@@ -993,7 +1043,7 @@ impl MySftpApp {
                                         )
                                     });
                                     let host = cx.new(|cx| {
-                                        TextInput::new("主机", cx).with_value(
+                                        TextInput::new("主机 / S3 Endpoint", cx).with_value(
                                             active
                                                 .as_ref()
                                                 .map(|p| p.host.clone())
@@ -1001,16 +1051,15 @@ impl MySftpApp {
                                         )
                                     });
                                     let port = cx.new(|cx| {
-                                        TextInput::new("端口 (22)", cx).with_value(
+                                        TextInput::new("端口 (22 / 443 / 9000)", cx).with_value(
                                             active
                                                 .as_ref()
-                                                .and_then(|p| p.port)
-                                                .map(|n| n.to_string())
+                                                .map(|p| p.effective_port().to_string())
                                                 .unwrap_or_else(|| "22".into()),
                                         )
                                     });
                                     let user = cx.new(|cx| {
-                                        TextInput::new("用户名", cx).with_value(
+                                        TextInput::new("用户名 / Access Key ID", cx).with_value(
                                             active
                                                 .as_ref()
                                                 .and_then(|p| p.username.clone())
@@ -1022,12 +1071,33 @@ impl MySftpApp {
                                             this.browser.current_dir.as_str().to_string(),
                                         )
                                     });
+                                    let s3_region = cx.new(|cx| {
+                                        TextInput::new("Region (如 us-east-1)", cx)
+                                            .with_value(s3_opts.region.clone())
+                                    });
+                                    let s3_bucket = cx.new(|cx| {
+                                        TextInput::new("Bucket (可选，留空列全部桶)", cx)
+                                            .with_value(s3_opts.bucket.clone().unwrap_or_default())
+                                    });
+                                    let s3_secret = cx.new(|cx| {
+                                        TextInput::new("Secret Access Key (存入钥匙串)", cx)
+                                            .masked(true)
+                                    });
                                     this.modal = Some(ModalState::SaveBookmark {
+                                        protocol,
                                         nickname,
                                         host,
                                         port,
                                         user,
                                         path,
+                                        s3_region,
+                                        s3_bucket,
+                                        s3_secret,
+                                        s3_use_tls: s3_opts.use_tls,
+                                        s3_allow_invalid_certs: s3_opts.allow_invalid_certs,
+                                        s3_sig: s3_opts.signature_version,
+                                        s3_style: s3_opts.addressing_style,
+                                        s3_list_api: s3_opts.list_api_version,
                                     });
                                     cx.notify();
                                 }),
@@ -1045,17 +1115,27 @@ impl MySftpApp {
                     .flex_col()
                     .gap(px(4.))
                     .children(bookmarks.into_iter().map(|bm| {
-                        let title = if bm.nickname.is_empty() {
+                        let base_title = if bm.nickname.is_empty() {
                             bm.host.clone()
                         } else {
                             bm.nickname.clone()
                         };
-                        let sub = format!(
-                            "{}@{}:{}",
-                            bm.username.as_deref().unwrap_or(""),
-                            bm.host,
-                            bm.port.unwrap_or(22)
-                        );
+                        let proto_tag = if bm.is_s3() { "[S3]" } else { "[SFTP]" };
+                        let title = format!("{proto_tag} {base_title}");
+                        let sub = if bm.is_s3() {
+                            let s3 = bm.s3_options();
+                            match &s3.bucket {
+                                Some(b) => format!("{}/{b} · {}", bm.host, s3.region),
+                                None => format!("{}:{} · {}", bm.host, bm.effective_port(), s3.region),
+                            }
+                        } else {
+                            format!(
+                                "{}@{}:{}",
+                                bm.username.as_deref().unwrap_or(""),
+                                bm.host,
+                                bm.effective_port()
+                            )
+                        };
                         let bm_click = bm.clone();
                         let bm_id = bm.id;
                         div()
@@ -1407,18 +1487,18 @@ impl MySftpApp {
                                 .justify_center()
                                 .gap(px(8.))
                                 .child(
-                                    div()
-                                        .text_size(px(16.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::text_primary())
-                                        .child("MySftp · Metal GPU 加速 SFTP 客户端"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(theme::text_secondary())
-                                        .child("支持 ~/.ssh/config、SSH Agent、ProxyJump、流水线断点续传、以及「按需下载」本地编辑器整目录编辑"),
-                                ),
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("MySftp · Metal GPU 加速 SFTP & S3 客户端"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(theme::text_secondary())
+                                            .child("支持 SFTP、新老版本 S3 (SigV4/SigV2 · ListV2/V1)、以及「按需下载」本地编辑器整目录编辑"),
+                                    ),
                         )
                     })
                     .when(connected, |el| {
@@ -1853,6 +1933,7 @@ impl MySftpApp {
         let left = menu.position.x.min((vp.width - px(260.)).max(px(8.)));
         let top = menu.position.y.min((vp.height - px(360.)).max(px(8.)));
         let editors = self.bridge.editors.clone();
+        let caps = self.bridge.current_capabilities();
 
         let mut panel = div()
             .absolute()
@@ -1917,32 +1998,36 @@ impl MySftpApp {
                             this.download_entry(entry_dl.clone(), cx);
                         }),
                     ))
-                    .child(menu_item(
-                        "ctx-zip-dir",
-                        "远端压缩为 .tar.gz",
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.compress_entry(entry_zip.clone(), cx);
-                        }),
-                    ))
+                    .when(caps.contains(Capabilities::ARCHIVE), |el| {
+                        el.child(menu_item(
+                            "ctx-zip-dir",
+                            "远端压缩为 .tar.gz",
+                            None,
+                            cx.listener(move |this, _, _, cx| {
+                                this.compress_entry(entry_zip.clone(), cx);
+                            }),
+                        ))
+                    })
                     .child(menu_divider())
-                    .child(menu_item(
-                        "ctx-chmod-dir",
-                        "修改权限 (chmod)",
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let input = cx.new(|cx| TextInput::new("755", cx).with_value("755"));
-                            this.modal = Some(ModalState::Chmod {
-                                path: path_chmod.clone(),
-                                input,
-                                recursive: false,
-                                dirs_only: false,
-                                files_only: false,
-                            });
-                            cx.notify();
-                        }),
-                    ))
+                    .when(caps.contains(Capabilities::POSIX_PERMS), |el| {
+                        el.child(menu_item(
+                            "ctx-chmod-dir",
+                            "修改权限 (chmod)",
+                            None,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                let input = cx.new(|cx| TextInput::new("755", cx).with_value("755"));
+                                this.modal = Some(ModalState::Chmod {
+                                    path: path_chmod.clone(),
+                                    input,
+                                    recursive: false,
+                                    dirs_only: false,
+                                    files_only: false,
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .child(menu_item(
                         "ctx-rename-dir",
                         "重命名 / 移动",
@@ -2055,42 +2140,46 @@ impl MySftpApp {
                             this.compute_checksum(entry_sha.clone(), cx);
                         }),
                     ))
-                    .child(menu_item(
-                        "ctx-zip-file",
-                        "远端压缩为 .tar.gz",
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.compress_entry(entry_zip.clone(), cx);
-                        }),
-                    ))
-                    .when(is_archive, |el| {
+                    .when(caps.contains(Capabilities::ARCHIVE), |el| {
                         el.child(menu_item(
-                            "ctx-unzip",
-                            "远端解压到当前目录",
+                            "ctx-zip-file",
+                            "远端压缩为 .tar.gz",
                             None,
                             cx.listener(move |this, _, _, cx| {
-                                this.uncompress_entry(entry_unzip.clone(), cx);
+                                this.compress_entry(entry_zip.clone(), cx);
+                            }),
+                        ))
+                        .when(is_archive, |el| {
+                            el.child(menu_item(
+                                "ctx-unzip",
+                                "远端解压到当前目录",
+                                None,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.uncompress_entry(entry_unzip.clone(), cx);
+                                }),
+                            ))
+                        })
+                    })
+                    .child(menu_divider())
+                    .when(caps.contains(Capabilities::POSIX_PERMS), |el| {
+                        el.child(menu_item(
+                            "ctx-chmod-file",
+                            "修改权限 (chmod)",
+                            None,
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                let input = cx.new(|cx| TextInput::new("644", cx).with_value("644"));
+                                this.modal = Some(ModalState::Chmod {
+                                    path: path_chmod.clone(),
+                                    input,
+                                    recursive: false,
+                                    dirs_only: false,
+                                    files_only: false,
+                                });
+                                cx.notify();
                             }),
                         ))
                     })
-                    .child(menu_divider())
-                    .child(menu_item(
-                        "ctx-chmod-file",
-                        "修改权限 (chmod)",
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let input = cx.new(|cx| TextInput::new("644", cx).with_value("644"));
-                            this.modal = Some(ModalState::Chmod {
-                                path: path_chmod.clone(),
-                                input,
-                                recursive: false,
-                                dirs_only: false,
-                                files_only: false,
-                            });
-                            cx.notify();
-                        }),
-                    ))
                     .child(menu_item(
                         "ctx-rename-file",
                         "重命名 / 移动",
@@ -2709,66 +2798,352 @@ impl MySftpApp {
                 )
             }
             ModalState::SaveBookmark {
+                protocol,
                 nickname,
                 host,
                 port,
                 user,
                 path,
-            } => modal_card(
-                "保存 SFTP 书签",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(nickname.clone())
-                    .child(host.clone())
-                    .child(port.clone())
-                    .child(user.clone())
-                    .child(path.clone()),
-                "取消",
-                "保存",
-                cx.listener(|this, _, _, cx| {
-                    this.modal = None;
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::SaveBookmark {
-                        nickname,
-                        host,
-                        port,
-                        user,
-                        path,
-                    }) = this.modal.take()
-                    {
-                        let host_v = host.read(cx).value().trim().to_string();
-                        if !host_v.is_empty() {
-                            let mut p = SftpProfile::new(&host_v);
-                            let nick_v = nickname.read(cx).value().trim().to_string();
-                            p.nickname = if nick_v.is_empty() {
+                s3_region,
+                s3_bucket,
+                s3_secret,
+                s3_use_tls,
+                s3_allow_invalid_certs,
+                s3_sig,
+                s3_style,
+                s3_list_api,
+            } => {
+                let is_s3 = *protocol == ProtocolKind::S3;
+                let tls_on = *s3_use_tls;
+                let insecure = *s3_allow_invalid_certs;
+                let sig = *s3_sig;
+                let style = *s3_style;
+                let list_api = *s3_list_api;
+                modal_card(
+                    if is_s3 {
+                        "保存 S3 书签 (支持新老版本 S3)"
+                    } else {
+                        "保存 SFTP 书签"
+                    },
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .child(toggle_pill(
+                                    "bm-proto-sftp",
+                                    "SFTP",
+                                    !is_s3,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(ModalState::SaveBookmark { protocol, .. }) =
+                                            &mut this.modal
+                                        {
+                                            *protocol = ProtocolKind::Sftp;
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(toggle_pill(
+                                    "bm-proto-s3",
+                                    "S3 (新/老版本)",
+                                    is_s3,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(ModalState::SaveBookmark { protocol, .. }) =
+                                            &mut this.modal
+                                        {
+                                            *protocol = ProtocolKind::S3;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(nickname.clone())
+                        .child(host.clone())
+                        .child(port.clone())
+                        .child(user.clone())
+                        .when(is_s3, |el| {
+                            el.child(s3_secret.clone())
+                                .child(s3_region.clone())
+                                .child(s3_bucket.clone())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(4.))
+                                        .child(toggle_pill(
+                                            "bm-s3-sig-auto",
+                                            "签名:Auto",
+                                            sig == S3SignatureVersion::Auto,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_sig, ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_sig = S3SignatureVersion::Auto;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_pill(
+                                            "bm-s3-sig-v4",
+                                            "SigV4",
+                                            sig == S3SignatureVersion::V4,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_sig, ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_sig = S3SignatureVersion::V4;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_pill(
+                                            "bm-s3-sig-v2",
+                                            "SigV2(老)",
+                                            sig == S3SignatureVersion::V2,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_sig, ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_sig = S3SignatureVersion::V2;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_pill(
+                                            "bm-s3-sig-anon",
+                                            "匿名",
+                                            sig == S3SignatureVersion::Anonymous,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_sig, ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_sig = S3SignatureVersion::Anonymous;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(4.))
+                                        .child(toggle_pill(
+                                            "bm-s3-style-auto",
+                                            "地址:Auto",
+                                            style == S3AddressingStyle::Auto,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_style,
+                                                    ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_style = S3AddressingStyle::Auto;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_pill(
+                                            "bm-s3-style-path",
+                                            "Path",
+                                            style == S3AddressingStyle::Path,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_style,
+                                                    ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_style = S3AddressingStyle::Path;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_pill(
+                                            "bm-s3-style-vhost",
+                                            "Virtual",
+                                            style == S3AddressingStyle::VirtualHosted,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_style,
+                                                    ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_style = S3AddressingStyle::VirtualHosted;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_pill(
+                                            "bm-s3-list-auto",
+                                            "List:Auto",
+                                            list_api == S3ListApiVersion::Auto,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_list_api,
+                                                    ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_list_api = S3ListApiVersion::Auto;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_pill(
+                                            "bm-s3-list-v2",
+                                            "V2",
+                                            list_api == S3ListApiVersion::V2,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_list_api,
+                                                    ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_list_api = S3ListApiVersion::V2;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_pill(
+                                            "bm-s3-list-v1",
+                                            "V1(老)",
+                                            list_api == S3ListApiVersion::V1,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_list_api,
+                                                    ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_list_api = S3ListApiVersion::V1;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(4.))
+                                        .child(toggle_pill(
+                                            "bm-s3-tls",
+                                            if tls_on { "HTTPS" } else { "HTTP" },
+                                            tls_on,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_use_tls,
+                                                    ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_use_tls = !*s3_use_tls;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(toggle_pill(
+                                            "bm-s3-insecure",
+                                            "允许自签证书",
+                                            insecure,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(ModalState::SaveBookmark {
+                                                    s3_allow_invalid_certs,
+                                                    ..
+                                                }) = &mut this.modal
+                                                {
+                                                    *s3_allow_invalid_certs =
+                                                        !*s3_allow_invalid_certs;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                        })
+                        .child(path.clone()),
+                    "取消",
+                    "保存",
+                    cx.listener(|this, _, _, cx| {
+                        this.modal = None;
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(ModalState::SaveBookmark {
+                            protocol,
+                            nickname,
+                            host,
+                            port,
+                            user,
+                            path,
+                            s3_region,
+                            s3_bucket,
+                            s3_secret,
+                            s3_use_tls,
+                            s3_allow_invalid_certs,
+                            s3_sig,
+                            s3_style,
+                            s3_list_api,
+                        }) = this.modal.take()
+                        {
+                            let host_v = host.read(cx).value().trim().to_string();
+                            let ep = if host_v.is_empty() && protocol == ProtocolKind::S3 {
+                                "s3.amazonaws.com".to_string()
+                            } else {
                                 host_v
-                            } else {
-                                nick_v
                             };
-                            p.port = port.read(cx).value().trim().parse::<u16>().ok();
-                            let u_v = user.read(cx).value().trim().to_string();
-                            if !u_v.is_empty() {
-                                p.username = Some(u_v);
-                            }
-                            let path_v = path.read(cx).value().trim().to_string();
-                            if !path_v.is_empty() {
-                                p.default_path = Some(path_v);
-                            }
-                            if let Err(e) = this.bridge.save_bookmark(&p) {
-                                this.set_status(format!("保存书签失败: {e}"), true, cx);
-                            } else {
-                                this.bookmarks = this.bridge.list_bookmarks();
-                                this.set_status(format!("已保存书签 {}", p.nickname), false, cx);
+                            if !ep.is_empty() {
+                                let mut p = match protocol {
+                                    ProtocolKind::Sftp => SftpProfile::new(&ep),
+                                    ProtocolKind::S3 => SftpProfile::new_s3(&ep),
+                                };
+                                let nick_v = nickname.read(cx).value().trim().to_string();
+                                p.nickname = if nick_v.is_empty() { ep } else { nick_v };
+                                p.port = port.read(cx).value().trim().parse::<u16>().ok();
+                                let u_v = user.read(cx).value().trim().to_string();
+                                if !u_v.is_empty() {
+                                    p.username = Some(u_v);
+                                }
+                                let path_v = path.read(cx).value().trim().to_string();
+                                if !path_v.is_empty() {
+                                    p.default_path = Some(path_v);
+                                }
+                                if protocol == ProtocolKind::S3 {
+                                    let reg_v = s3_region.read(cx).value().trim().to_string();
+                                    let bkt_v = s3_bucket.read(cx).value().trim().to_string();
+                                    let sec_v = s3_secret.read(cx).value().trim().to_string();
+                                    p.s3 = Some(S3Options {
+                                        region: if reg_v.is_empty() {
+                                            "us-east-1".into()
+                                        } else {
+                                            reg_v
+                                        },
+                                        bucket: (!bkt_v.is_empty()).then_some(bkt_v),
+                                        use_tls: s3_use_tls,
+                                        allow_invalid_certs: s3_allow_invalid_certs,
+                                        signature_version: s3_sig,
+                                        addressing_style: s3_style,
+                                        list_api_version: s3_list_api,
+                                        ..Default::default()
+                                    });
+                                    if !sec_v.is_empty() {
+                                        let _ = this.bridge.save_s3_secret(&p, &sec_v);
+                                    }
+                                }
+                                if let Err(e) = this.bridge.save_bookmark(&p) {
+                                    this.set_status(format!("保存书签失败: {e}"), true, cx);
+                                } else {
+                                    this.bookmarks = this.bridge.list_bookmarks();
+                                    this.set_status(format!("已保存书签 {}", p.nickname), false, cx);
+                                }
                             }
                         }
-                    }
-                    cx.notify();
-                }),
-            ),
+                        cx.notify();
+                    }),
+                )
+            }
             ModalState::Preview { title, content } => div()
                 .w(px(640.))
                 .max_h(px(480.))

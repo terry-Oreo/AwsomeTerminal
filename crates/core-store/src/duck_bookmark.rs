@@ -1,4 +1,7 @@
-use core_model::{CoreError, CoreResult, SftpProfile};
+use core_model::{
+    CoreError, CoreResult, ProtocolKind, S3AddressingStyle, S3ListApiVersion, S3Options,
+    S3SignatureVersion, SftpProfile,
+};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use std::collections::HashMap;
@@ -91,21 +94,77 @@ pub fn import_duck_plist(xml: &str) -> CoreResult<SftpProfile> {
         buf.clear();
     }
 
-    if let Some(proto) = scalars.get("Protocol") {
-        if !proto.eq_ignore_ascii_case("sftp") {
-            return Err(CoreError::Unsupported(format!(
-                "bookmark protocol '{proto}' is not sftp"
-            )));
-        }
+    let proto_lower = scalars
+        .get("Protocol")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "sftp".to_string());
+
+    let is_s3 = matches!(proto_lower.as_str(), "s3" | "s3-http" | "s3s");
+    if !is_s3 && proto_lower != "sftp" {
+        return Err(CoreError::Unsupported(format!(
+            "bookmark protocol '{proto_lower}' is not supported (expected sftp or s3)"
+        )));
     }
 
     let host = scalars
         .get("Hostname")
         .cloned()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| CoreError::Store(".duck bookmark missing Hostname".into()))?;
+        .unwrap_or_else(|| {
+            if is_s3 {
+                "s3.amazonaws.com".to_string()
+            } else {
+                String::new()
+            }
+        });
+    if host.is_empty() {
+        return Err(CoreError::Store(".duck bookmark missing Hostname".into()));
+    }
 
-    let mut profile = SftpProfile::new(host.clone());
+    let mut profile = if is_s3 {
+        let mut p = SftpProfile::new_s3(host.clone());
+        let mut s3 = S3Options::default();
+        s3.use_tls = match scalars.get("S3 TLS").map(|s| s.as_str()) {
+            Some("false") => false,
+            Some("true") => true,
+            _ => proto_lower != "s3-http",
+        };
+        if let Some(region) = scalars.get("Region").filter(|s| !s.is_empty()) {
+            s3.region = region.clone();
+        }
+        if let Some(bucket) = scalars.get("S3 Bucket").filter(|s| !s.is_empty()) {
+            s3.bucket = Some(bucket.clone());
+        }
+        if let Some(sig) = scalars.get("S3 Signature Version") {
+            s3.signature_version = match sig.to_ascii_lowercase().as_str() {
+                "v4" => S3SignatureVersion::V4,
+                "v2" => S3SignatureVersion::V2,
+                "anonymous" => S3SignatureVersion::Anonymous,
+                _ => S3SignatureVersion::Auto,
+            };
+        }
+        if let Some(style) = scalars.get("S3 Addressing Style") {
+            s3.addressing_style = match style.to_ascii_lowercase().as_str() {
+                "path" => S3AddressingStyle::Path,
+                "virtual_hosted" | "virtual" => S3AddressingStyle::VirtualHosted,
+                _ => S3AddressingStyle::Auto,
+            };
+        }
+        if let Some(list_api) = scalars.get("S3 List API") {
+            s3.list_api_version = match list_api.to_ascii_lowercase().as_str() {
+                "v2" => S3ListApiVersion::V2,
+                "v1" => S3ListApiVersion::V1,
+                _ => S3ListApiVersion::Auto,
+            };
+        }
+        if scalars.get("S3 Allow Invalid Certs").map(|s| s.as_str()) == Some("true") {
+            s3.allow_invalid_certs = true;
+        }
+        p.s3 = Some(s3);
+        p
+    } else {
+        SftpProfile::new(host.clone())
+    };
     if let Some(uuid_str) = scalars.get("UUID") {
         if let Ok(parsed) = Uuid::parse_str(uuid_str) {
             profile.id = parsed;
@@ -159,14 +218,24 @@ pub fn export_duck_plist(profile: &SftpProfile) -> CoreResult<String> {
         .write_event(Event::Start(BytesStart::new("dict")))
         .map_err(err_map)?;
 
-    write_kv(&mut writer, "Protocol", "sftp")?;
+    let proto_str = match profile.protocol {
+        ProtocolKind::Sftp => "sftp",
+        ProtocolKind::S3 => {
+            if profile.s3_options().use_tls {
+                "s3"
+            } else {
+                "s3-http"
+            }
+        }
+    };
+    write_kv(&mut writer, "Protocol", proto_str)?;
     write_kv(&mut writer, "UUID", &profile.id.to_string())?;
     write_kv(&mut writer, "Nickname", &profile.nickname)?;
     write_kv(&mut writer, "Hostname", &profile.host)?;
     write_kv(
         &mut writer,
         "Port",
-        &profile.port.unwrap_or(22).to_string(),
+        &profile.effective_port().to_string(),
     )?;
     if let Some(user) = &profile.username {
         write_kv(&mut writer, "Username", user)?;
@@ -176,6 +245,40 @@ pub fn export_duck_plist(profile: &SftpProfile) -> CoreResult<String> {
     }
     if let Some(key) = &profile.identity_file {
         write_kv(&mut writer, "Private Key File", &key.to_string_lossy())?;
+    }
+    if profile.is_s3() {
+        let s3 = profile.s3_options();
+        write_kv(&mut writer, "Region", &s3.region)?;
+        if let Some(b) = &s3.bucket {
+            write_kv(&mut writer, "S3 Bucket", b)?;
+        }
+        write_kv(
+            &mut writer,
+            "S3 TLS",
+            if s3.use_tls { "true" } else { "false" },
+        )?;
+        let sig_s = match s3.signature_version {
+            S3SignatureVersion::Auto => "auto",
+            S3SignatureVersion::V4 => "v4",
+            S3SignatureVersion::V2 => "v2",
+            S3SignatureVersion::Anonymous => "anonymous",
+        };
+        write_kv(&mut writer, "S3 Signature Version", sig_s)?;
+        let style_s = match s3.addressing_style {
+            S3AddressingStyle::Auto => "auto",
+            S3AddressingStyle::Path => "path",
+            S3AddressingStyle::VirtualHosted => "virtual_hosted",
+        };
+        write_kv(&mut writer, "S3 Addressing Style", style_s)?;
+        let list_s = match s3.list_api_version {
+            S3ListApiVersion::Auto => "auto",
+            S3ListApiVersion::V2 => "v2",
+            S3ListApiVersion::V1 => "v1",
+        };
+        write_kv(&mut writer, "S3 List API", list_s)?;
+        if s3.allow_invalid_certs {
+            write_kv(&mut writer, "S3 Allow Invalid Certs", "true")?;
+        }
     }
     if let Some(notes) = &profile.notes {
         write_kv(&mut writer, "Comment", notes)?;
@@ -259,5 +362,54 @@ mod tests {
         assert_eq!(parsed.identity_file, p.identity_file);
         assert_eq!(parsed.notes, p.notes);
         assert_eq!(parsed.tags, p.tags);
+    }
+
+    #[test]
+    fn s3_duck_plist_round_trip() {
+        let mut p = SftpProfile::new_s3("minio.local");
+        p.nickname = "Legacy MinIO".into();
+        p.port = Some(9000);
+        p.username = Some("AKIA123".into());
+        p.default_path = Some("/backups".into());
+        p.s3 = Some(S3Options {
+            region: "eu-west-1".into(),
+            bucket: Some("archive".into()),
+            use_tls: false,
+            allow_invalid_certs: true,
+            signature_version: S3SignatureVersion::V2,
+            addressing_style: S3AddressingStyle::Path,
+            list_api_version: S3ListApiVersion::V1,
+            ..Default::default()
+        });
+
+        let xml = export_duck_plist(&p).unwrap();
+        assert!(xml.contains("<string>s3-http</string>"));
+        let parsed = import_duck_plist(&xml).unwrap();
+        assert!(parsed.is_s3());
+        assert_eq!(parsed.host, "minio.local");
+        assert_eq!(parsed.port, Some(9000));
+        assert_eq!(parsed.username.as_deref(), Some("AKIA123"));
+        let s3 = parsed.s3_options();
+        assert!(!s3.use_tls);
+        assert!(s3.allow_invalid_certs);
+        assert_eq!(s3.region, "eu-west-1");
+        assert_eq!(s3.bucket.as_deref(), Some("archive"));
+        assert_eq!(s3.signature_version, S3SignatureVersion::V2);
+        assert_eq!(s3.addressing_style, S3AddressingStyle::Path);
+        assert_eq!(s3.list_api_version, S3ListApiVersion::V1);
+
+        // Also test standard Cyberduck S3 plist import
+        let cyberduck_s3 = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+            <key>Protocol</key><string>s3</string>
+            <key>Nickname</key><string>AWS Prod</string>
+            <key>Hostname</key><string>s3.ap-northeast-1.amazonaws.com</string>
+            <key>Username</key><string>AKIAPROD</string>
+            <key>Region</key><string>ap-northeast-1</string>
+        </dict></plist>"#;
+        let cd = import_duck_plist(cyberduck_s3).unwrap();
+        assert!(cd.is_s3());
+        assert_eq!(cd.s3_options().region, "ap-northeast-1");
+        assert!(cd.s3_options().use_tls);
     }
 }

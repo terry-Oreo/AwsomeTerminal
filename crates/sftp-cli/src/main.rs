@@ -2,10 +2,10 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use core_model::{
-    ArchiveFormat, ChecksumAlgo, ConflictPolicy, CoreError, CoreResult, FileKind, RemotePath,
-    SftpProfile, TransferOptions,
+    ArchiveFormat, ChecksumAlgo, ConflictPolicy, CoreError, CoreResult, FileKind, ProtocolKind,
+    RemotePath, S3AddressingStyle, S3ListApiVersion, S3Options, S3SignatureVersion, SftpProfile,
+    TransferOptions,
 };
-use core_pool::SftpPool;
 use core_proto::{
     ChmodOptions, ConflictContext, ConflictResolution, FindQuery, HostKeyDecision, HostKeyPrompt,
     HostKeyStatus, InteractionHandler, KeyboardInteractivePrompt, ProtocolSession, RateLimiter,
@@ -13,13 +13,14 @@ use core_proto::{
 };
 use core_store::{
     AppStore, CredentialStore, default_db_path, export_duck_plist, import_duck_plist,
-    sftp_account_key,
+    s3_account_key, sftp_account_key,
 };
 use core_transfer::{
     EditorSyncEvent, ExternalEditorSession, SyncCompareMode, SyncDirection, SyncOptions,
     TokenBucketLimiter, TransferManager, execute_sync, plan_sync,
 };
 use core_vfs::{VfsEvent, detect_local_editors, mount_remote_folder, open_path_in_editor};
+use proto_s3::{S3Credentials, parse_s3_uri};
 use proto_sftp::AuthCredentials;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -33,10 +34,10 @@ use url::Url;
 #[command(
     name = "mysftp",
     version,
-    about = "High-performance Rust SFTP client with Cyberduck feature parity"
+    about = "High-performance Rust SFTP & S3 client with Cyberduck feature parity"
 )]
 struct Cli {
-    /// Target URI (sftp://[user@]host[:port]/path) or SSH host alias
+    /// Target URI (sftp://..., s3://..., s3+http://..., s3+https://...) or SSH host alias
     #[arg(long, short = 't', global = true)]
     target: Option<String>,
 
@@ -64,6 +65,54 @@ struct Cli {
 
     #[arg(long, global = true)]
     ssh_config: Option<PathBuf>,
+
+    /// S3 endpoint hostname or URL (e.g. s3.amazonaws.com or http://127.0.0.1:9000)
+    #[arg(long, global = true)]
+    s3_endpoint: Option<String>,
+
+    /// S3 region (e.g. us-east-1, ap-northeast-1)
+    #[arg(long, global = true)]
+    s3_region: Option<String>,
+
+    /// Pin S3 session to a single bucket (otherwise '/' lists all buckets)
+    #[arg(long, global = true)]
+    s3_bucket: Option<String>,
+
+    /// S3 Access Key ID
+    #[arg(long, global = true)]
+    s3_access_key: Option<String>,
+
+    /// S3 Secret Access Key
+    #[arg(long, global = true)]
+    s3_secret_key: Option<String>,
+
+    /// S3 temporary Session Token (STS)
+    #[arg(long, global = true)]
+    s3_session_token: Option<String>,
+
+    /// AWS shared config/credentials profile name (~/.aws/credentials)
+    #[arg(long, global = true)]
+    s3_profile: Option<String>,
+
+    /// S3 signature version (auto negotiates SigV4 -> SigV2)
+    #[arg(long, value_enum, global = true)]
+    s3_sig: Option<S3SigArg>,
+
+    /// S3 addressing style (auto, path, virtual-hosted)
+    #[arg(long, value_enum, global = true)]
+    s3_style: Option<S3StyleArg>,
+
+    /// S3 list objects API version (auto negotiates V2 -> V1)
+    #[arg(long, value_enum, global = true)]
+    s3_list_api: Option<S3ListApiArg>,
+
+    /// Use plain HTTP instead of HTTPS for S3
+    #[arg(long, global = true)]
+    s3_http: bool,
+
+    /// Allow self-signed / invalid TLS certificates for S3
+    #[arg(long, global = true)]
+    s3_insecure: bool,
 
     /// Automatically trust and save unknown host keys (TOFU)
     #[arg(long, global = true)]
@@ -276,6 +325,8 @@ enum BookmarkCmd {
     Add {
         nickname: String,
         host: String,
+        #[arg(long, value_enum, default_value_t = ProtocolArg::Sftp)]
+        protocol: ProtocolArg,
         #[arg(long)]
         port: Option<u16>,
         #[arg(long)]
@@ -284,10 +335,94 @@ enum BookmarkCmd {
         path: Option<String>,
         #[arg(long)]
         identity: Option<PathBuf>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        bucket: Option<String>,
+        #[arg(long, value_enum)]
+        s3_sig: Option<S3SigArg>,
+        #[arg(long, value_enum)]
+        s3_style: Option<S3StyleArg>,
+        #[arg(long, value_enum)]
+        s3_list_api: Option<S3ListApiArg>,
+        #[arg(long)]
+        s3_http: bool,
+        #[arg(long)]
+        s3_insecure: bool,
+        #[arg(long)]
+        secret_key: Option<String>,
     },
     Remove { name: String },
     ImportDuck { file: PathBuf },
     ExportDuck { name: String, file: PathBuf },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum ProtocolArg {
+    Sftp,
+    S3,
+}
+
+impl From<ProtocolArg> for ProtocolKind {
+    fn from(v: ProtocolArg) -> Self {
+        match v {
+            ProtocolArg::Sftp => Self::Sftp,
+            ProtocolArg::S3 => Self::S3,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum S3SigArg {
+    Auto,
+    V4,
+    V2,
+    Anonymous,
+}
+
+impl From<S3SigArg> for S3SignatureVersion {
+    fn from(v: S3SigArg) -> Self {
+        match v {
+            S3SigArg::Auto => Self::Auto,
+            S3SigArg::V4 => Self::V4,
+            S3SigArg::V2 => Self::V2,
+            S3SigArg::Anonymous => Self::Anonymous,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum S3StyleArg {
+    Auto,
+    Path,
+    VirtualHosted,
+}
+
+impl From<S3StyleArg> for S3AddressingStyle {
+    fn from(v: S3StyleArg) -> Self {
+        match v {
+            S3StyleArg::Auto => Self::Auto,
+            S3StyleArg::Path => Self::Path,
+            S3StyleArg::VirtualHosted => Self::VirtualHosted,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum S3ListApiArg {
+    Auto,
+    V2,
+    V1,
+}
+
+impl From<S3ListApiArg> for S3ListApiVersion {
+    fn from(v: S3ListApiArg) -> Self {
+        match v {
+            S3ListApiArg::Auto => Self::Auto,
+            S3ListApiArg::V2 => Self::V2,
+            S3ListApiArg::V1 => Self::V1,
+        }
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -493,27 +628,41 @@ async fn main() -> Result<()> {
         return handle_bookmark_cmd(&store, &b_args.action);
     }
 
-    let (profile, default_remote) = resolve_profile(&cli, &store)?;
+    let (profile, default_remote, mut s3_creds) = resolve_profile(&cli, &store)?;
     let cred_store = default_credential_store();
-    let key = sftp_account_key(
-        &profile.host,
-        profile.port.unwrap_or(22),
-        profile.username.as_deref().unwrap_or(""),
-    );
-    let saved_pw = cred_store.get_password(&key).ok().flatten();
-    let creds = AuthCredentials {
-        password: cli.password.clone().or(saved_pw),
-        passphrase: cli.passphrase.clone(),
-    };
 
     let interaction: Arc<dyn InteractionHandler> = Arc::new(CliInteractionHandler {
         tofu: cli.tofu,
-        password: creds.password.clone(),
-        passphrase: creds.passphrase.clone(),
+        password: cli.password.clone(),
+        passphrase: cli.passphrase.clone(),
     });
 
-    let pool = Arc::new(SftpPool::default());
-    let session = pool.acquire(&profile, &creds, Arc::clone(&interaction)).await?;
+    let session: Arc<dyn ProtocolSession> = if profile.is_s3() {
+        if s3_creds.secret_access_key.is_none() {
+            let key = s3_account_key(
+                &profile.host,
+                profile.effective_port(),
+                profile.username.as_deref().unwrap_or(""),
+            );
+            s3_creds.secret_access_key = cred_store.get_password(&key).ok().flatten();
+        }
+        Arc::new(proto_s3::connect_s3(&profile, &s3_creds).await?)
+    } else {
+        let key = sftp_account_key(
+            &profile.host,
+            profile.port.unwrap_or(22),
+            profile.username.as_deref().unwrap_or(""),
+        );
+        let saved_pw = cred_store.get_password(&key).ok().flatten();
+        let creds = AuthCredentials {
+            password: cli.password.clone().or(saved_pw),
+            passphrase: cli.passphrase.clone(),
+        };
+        let sftp_sess =
+            proto_sftp::connect_sftp(&profile, &creds, Arc::clone(&interaction)).await?;
+        Arc::new(sftp_sess)
+    };
+    let is_s3 = profile.is_s3();
     let limiter: Option<Arc<dyn RateLimiter>> = cli
         .limit
         .map(|bps| Arc::new(TokenBucketLimiter::new(Some(bps))) as Arc<dyn RateLimiter>);
@@ -526,7 +675,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Ls { long, all, remote } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             let mut rx = session.list_stream(&rpath, 256).await?;
             while let Some(batch) = rx.recv().await {
                 for entry in batch? {
@@ -564,11 +713,11 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Stat { remote } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             println!("{:#?}", session.stat(&rpath).await?);
         }
         Commands::Lstat { remote } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             println!("{:#?}", session.lstat(&rpath).await?);
         }
         Commands::Get {
@@ -578,7 +727,7 @@ async fn main() -> Result<()> {
             remote,
             local,
         } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             let opts = TransferOptions {
                 conflict_policy: if resume {
                     ConflictPolicy::Resume
@@ -608,7 +757,7 @@ async fn main() -> Result<()> {
             local,
             remote,
         } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             let opts = TransferOptions {
                 conflict_policy: if resume {
                     ConflictPolicy::Resume
@@ -639,7 +788,7 @@ async fn main() -> Result<()> {
             local,
             remote,
         } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             let opts = SyncOptions {
                 direction: direction.into(),
                 compare: compare.into(),
@@ -663,7 +812,7 @@ async fn main() -> Result<()> {
             mode,
             remote,
         } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             let mode_num = mode
                 .as_deref()
                 .map(|m| u32::from_str_radix(m, 8))
@@ -676,11 +825,11 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Touch { remote } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             session.touch(&rpath).await?;
         }
         Commands::Rm { recursive, remote } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             if recursive {
                 let n = session.remove_recursive(&rpath).await?;
                 println!("Removed {n} entry(ies).");
@@ -755,7 +904,7 @@ async fn main() -> Result<()> {
                 .await?;
         }
         Commands::Df { remote } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             match session.quota(&rpath).await? {
                 Some(q) => println!("{q:#?}"),
                 None => println!("Quota unavailable on server"),
@@ -773,9 +922,10 @@ async fn main() -> Result<()> {
             max_depth,
             remote,
         } => {
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             let entries = session
                 .find(
-                    &RemotePath::new(remote),
+                    &rpath,
                     &FindQuery {
                         name_glob: name,
                         min_size,
@@ -816,7 +966,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Edit { remote } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             let tmp = tempfile_dir()?;
             let mut editor = ExternalEditorSession::start(
                 session.as_ref(),
@@ -871,9 +1021,8 @@ async fn main() -> Result<()> {
             mount_dir,
             remote,
         } => {
-            let rpath = resolve_path(&remote, default_remote.as_deref());
-            let sess_arc: Arc<dyn ProtocolSession> =
-                Arc::new(proto_sftp::connect_sftp(&profile, &creds, Arc::clone(&interaction)).await?);
+            let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
+            let sess_arc: Arc<dyn ProtocolSession> = Arc::clone(&session);
             let label = rpath.file_name().unwrap_or("remote").to_string();
             let mount = mount_remote_folder(sess_arc, rpath.clone(), label, mount_dir).await?;
             println!(
@@ -942,7 +1091,7 @@ async fn main() -> Result<()> {
             let payload = vec![0xA5u8; total_bytes];
             std::fs::write(&local_src, &payload)?;
 
-            let rpath = resolve_path(&remote_dir, default_remote.as_deref())
+            let rpath = resolve_path(&remote_dir, default_remote.as_deref(), is_s3)
                 .join(format!("mysftp_bench_{}.bin", std::process::id()));
 
             let t0 = Instant::now();
@@ -990,29 +1139,78 @@ fn handle_bookmark_cmd(store: &AppStore, action: &BookmarkCmd) -> Result<()> {
     match action {
         BookmarkCmd::List => {
             for b in store.list_bookmarks()? {
+                let proto = match b.protocol {
+                    ProtocolKind::Sftp => "sftp",
+                    ProtocolKind::S3 => "s3",
+                };
                 println!(
-                    "{}\t{}@{}:{}",
+                    "[{proto}]\t{}\t{}@{}:{}",
                     b.nickname,
                     b.username.as_deref().unwrap_or(""),
                     b.host,
-                    b.port.unwrap_or(22)
+                    b.effective_port()
                 );
             }
         }
         BookmarkCmd::Add {
             nickname,
             host,
+            protocol,
             port,
             user,
             path,
             identity,
+            region,
+            bucket,
+            s3_sig,
+            s3_style,
+            s3_list_api,
+            s3_http,
+            s3_insecure,
+            secret_key,
         } => {
-            let mut p = SftpProfile::new(host);
+            let proto: ProtocolKind = (*protocol).into();
+            let mut p = match proto {
+                ProtocolKind::Sftp => SftpProfile::new(host),
+                ProtocolKind::S3 => SftpProfile::new_s3(host),
+            };
             p.nickname = nickname.clone();
             p.port = *port;
             p.username = user.clone();
             p.default_path = path.clone();
             p.identity_file = identity.clone();
+            if proto == ProtocolKind::S3 {
+                let mut s3 = S3Options::default();
+                if let Some(r) = region {
+                    s3.region = r.clone();
+                }
+                s3.bucket = bucket.clone();
+                if let Some(sig) = s3_sig {
+                    s3.signature_version = (*sig).into();
+                }
+                if let Some(st) = s3_style {
+                    s3.addressing_style = (*st).into();
+                }
+                if let Some(la) = s3_list_api {
+                    s3.list_api_version = (*la).into();
+                }
+                if *s3_http {
+                    s3.use_tls = false;
+                }
+                if *s3_insecure {
+                    s3.allow_invalid_certs = true;
+                }
+                p.s3 = Some(s3);
+                if let Some(sk) = secret_key {
+                    let cred_store = default_credential_store();
+                    let k = s3_account_key(
+                        &p.host,
+                        p.effective_port(),
+                        p.username.as_deref().unwrap_or(""),
+                    );
+                    let _ = cred_store.set_password(&k, sk);
+                }
+            }
             store.upsert_bookmark(&p)?;
             println!("Saved bookmark `{}` ({})", p.nickname, p.id);
         }
@@ -1041,13 +1239,35 @@ fn handle_bookmark_cmd(store: &AppStore, action: &BookmarkCmd) -> Result<()> {
     Ok(())
 }
 
-fn resolve_profile(cli: &Cli, store: &AppStore) -> Result<(SftpProfile, Option<String>)> {
-    let mut profile = if let Some(bm_name) = &cli.bookmark {
-        store
+fn resolve_profile(
+    cli: &Cli,
+    store: &AppStore,
+) -> Result<(SftpProfile, Option<String>, S3Credentials)> {
+    let has_s3_flags = cli.s3_endpoint.is_some()
+        || cli.s3_region.is_some()
+        || cli.s3_bucket.is_some()
+        || cli.s3_access_key.is_some()
+        || cli.s3_secret_key.is_some()
+        || cli.s3_session_token.is_some()
+        || cli.s3_profile.is_some()
+        || cli.s3_sig.is_some()
+        || cli.s3_style.is_some()
+        || cli.s3_list_api.is_some()
+        || cli.s3_http
+        || cli.s3_insecure;
+
+    let (mut profile, mut s3_creds) = if let Some(bm_name) = &cli.bookmark {
+        let b = store
             .find_bookmark_by_name(bm_name)?
-            .with_context(|| format!("bookmark not found: {bm_name}"))?
+            .with_context(|| format!("bookmark not found: {bm_name}"))?;
+        (b, S3Credentials::default())
     } else if let Some(target) = &cli.target {
-        if target.starts_with("sftp://") {
+        if target.starts_with("s3://")
+            || target.starts_with("s3+http://")
+            || target.starts_with("s3+https://")
+        {
+            parse_s3_uri(target)?
+        } else if target.starts_with("sftp://") {
             let url = Url::parse(target).context("invalid sftp:// URI")?;
             let host = url
                 .host_str()
@@ -1061,16 +1281,71 @@ fn resolve_profile(cli: &Cli, store: &AppStore) -> Result<(SftpProfile, Option<S
             if !url.path().is_empty() && url.path() != "/" {
                 p.default_path = Some(url.path().to_string());
             }
-            p
+            (p, S3Credentials::default())
+        } else if has_s3_flags {
+            (SftpProfile::new_s3(target), S3Credentials::default())
         } else {
-            SftpProfile::new(target)
+            (SftpProfile::new(target), S3Credentials::default())
         }
+    } else if has_s3_flags {
+        let ep = cli
+            .s3_endpoint
+            .as_deref()
+            .unwrap_or("s3.amazonaws.com");
+        (SftpProfile::new_s3(ep), S3Credentials::default())
     } else {
-        bail!("must specify --target <sftp://...|host> or --bookmark <name>");
+        bail!("must specify --target <sftp://...|s3://...|host> or --bookmark <name>");
     };
+
+    if has_s3_flags {
+        profile.protocol = ProtocolKind::S3;
+        let mut s3 = profile.s3.take().unwrap_or_default();
+        if let Some(ep) = &cli.s3_endpoint {
+            profile.host = ep.clone();
+        }
+        if let Some(r) = &cli.s3_region {
+            s3.region = r.clone();
+        }
+        if let Some(b) = &cli.s3_bucket {
+            s3.bucket = Some(b.clone());
+        }
+        if let Some(ak) = &cli.s3_access_key {
+            profile.username = Some(ak.clone());
+            s3_creds.access_key_id = Some(ak.clone());
+        }
+        if let Some(sk) = &cli.s3_secret_key {
+            s3_creds.secret_access_key = Some(sk.clone());
+        }
+        if let Some(tok) = &cli.s3_session_token {
+            s3.session_token = Some(tok.clone());
+            s3_creds.session_token = Some(tok.clone());
+        }
+        if let Some(prof) = &cli.s3_profile {
+            s3.aws_profile = Some(prof.clone());
+        }
+        if let Some(sig) = cli.s3_sig {
+            s3.signature_version = sig.into();
+        }
+        if let Some(style) = cli.s3_style {
+            s3.addressing_style = style.into();
+        }
+        if let Some(la) = cli.s3_list_api {
+            s3.list_api_version = la.into();
+        }
+        if cli.s3_http {
+            s3.use_tls = false;
+        }
+        if cli.s3_insecure {
+            s3.allow_invalid_certs = true;
+        }
+        profile.s3 = Some(s3);
+    }
 
     if let Some(u) = &cli.user {
         profile.username = Some(u.clone());
+        if profile.is_s3() && s3_creds.access_key_id.is_none() {
+            s3_creds.access_key_id = Some(u.clone());
+        }
     }
     if let Some(port) = cli.port {
         profile.port = Some(port);
@@ -1087,13 +1362,16 @@ fn resolve_profile(cli: &Cli, store: &AppStore) -> Result<(SftpProfile, Option<S
     profile.pipeline_depth = cli.pipeline;
     profile.chunk_size = cli.chunk_size;
     let default_remote = profile.default_path.clone();
-    Ok((profile, default_remote))
+    Ok((profile, default_remote, s3_creds))
 }
 
-fn resolve_path(arg: &str, default_remote: Option<&str>) -> RemotePath {
+fn resolve_path(arg: &str, default_remote: Option<&str>, is_s3: bool) -> RemotePath {
     if arg == "." {
         if let Some(def) = default_remote {
             return RemotePath::new(def);
+        }
+        if is_s3 {
+            return RemotePath::root();
         }
     }
     RemotePath::new(arg)

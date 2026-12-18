@@ -1,0 +1,1251 @@
+use crate::client::{ListCursor, NegotiatedProtocolInfo, S3Client, map_reqwest_error};
+use crate::config::{ResolvedS3Config, S3Credentials};
+use crate::signer::md5_base64;
+use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use bytes::{Bytes, BytesMut};
+use core_model::{
+    ArchiveFormat, Capabilities, ChecksumAlgo, CoreError, CoreResult, FileEntry, FileKind,
+    FileMetadata, QuotaInfo, RemotePath,
+};
+use core_proto::{
+    ChmodOptions, CommandOutput, FindQuery, ListBatch, ProtocolSession, RateLimiter,
+    TransferMetrics,
+};
+use futures::stream::{FuturesUnordered, StreamExt};
+use md5::Md5;
+use reqwest::StatusCode;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum S3Target {
+    ServiceRoot,
+    Bucket(String),
+    Object { bucket: String, key: String },
+}
+
+/// Live S3 protocol session implementing `ProtocolSession` for both modern (SigV4/V2/Multipart)
+/// and legacy (SigV2/V1/single-PUT/single-DELETE) S3 endpoints.
+pub struct S3SessionHandle {
+    client: Arc<S3Client>,
+}
+
+impl S3SessionHandle {
+    pub fn from_client(client: Arc<S3Client>) -> Self {
+        Self { client }
+    }
+
+    pub fn config(&self) -> &ResolvedS3Config {
+        &self.client.cfg
+    }
+
+    pub fn negotiated_info(&self) -> NegotiatedProtocolInfo {
+        self.client.negotiated_info()
+    }
+
+    /// Runs a lightweight initial probe to validate connectivity and complete protocol auto-negotiation.
+    pub async fn probe(&self, default_path: Option<&str>) -> CoreResult<()> {
+        if let Some(bucket) = &self.client.cfg.bucket {
+            self.client.head_bucket(bucket).await?;
+            return Ok(());
+        }
+        if let Some(p) = default_path.filter(|s| !s.trim().is_empty() && *s != "/") {
+            let target = self.resolve_target(&RemotePath::new(p))?;
+            match target {
+                S3Target::Bucket(b) => {
+                    self.client.head_bucket(&b).await?;
+                    return Ok(());
+                }
+                S3Target::Object { bucket, .. } => {
+                    self.client.head_bucket(&bucket).await?;
+                    return Ok(());
+                }
+                S3Target::ServiceRoot => {}
+            }
+        }
+        let _ = self.client.list_buckets().await?;
+        Ok(())
+    }
+
+    fn resolve_target(&self, path: &RemotePath) -> CoreResult<S3Target> {
+        let raw = path.as_str().trim();
+        let trimmed = raw.trim_matches('/');
+        if let Some(fixed_bucket) = &self.client.cfg.bucket {
+            if trimmed.is_empty() || trimmed == "." {
+                Ok(S3Target::Bucket(fixed_bucket.clone()))
+            } else {
+                Ok(S3Target::Object {
+                    bucket: fixed_bucket.clone(),
+                    key: trimmed.to_string(),
+                })
+            }
+        } else if trimmed.is_empty() || trimmed == "." {
+            Ok(S3Target::ServiceRoot)
+        } else if let Some((b, k)) = trimmed.split_once('/') {
+            let k_clean = k.trim_start_matches('/');
+            if k_clean.is_empty() {
+                Ok(S3Target::Bucket(b.to_string()))
+            } else {
+                Ok(S3Target::Object {
+                    bucket: b.to_string(),
+                    key: k_clean.to_string(),
+                })
+            }
+        } else {
+            Ok(S3Target::Bucket(trimmed.to_string()))
+        }
+    }
+
+    fn entry_path(&self, bucket: &str, key: &str) -> RemotePath {
+        let key_clean = key.trim_matches('/');
+        if self.client.cfg.bucket.is_some() {
+            if key_clean.is_empty() {
+                RemotePath::root()
+            } else {
+                RemotePath::new(format!("/{key_clean}"))
+            }
+        } else if key_clean.is_empty() {
+            RemotePath::new(format!("/{bucket}"))
+        } else {
+            RemotePath::new(format!("/{bucket}/{key_clean}"))
+        }
+    }
+
+    async fn list_all_object_keys(&self, bucket: &str, prefix: &str) -> CoreResult<Vec<String>> {
+        let mut keys = Vec::new();
+        let mut cursor: Option<ListCursor> = None;
+        loop {
+            let (page, next) = self
+                .client
+                .list_objects_page(bucket, prefix, None, 1000, cursor.as_ref())
+                .await?;
+            for obj in page.contents {
+                keys.push(obj.key);
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        Ok(keys)
+    }
+
+    async fn upload_multipart_from_file(
+        &self,
+        bucket: &str,
+        key: &str,
+        local: &Path,
+        file_size: u64,
+        reported_offset: u64,
+        metrics: Arc<TransferMetrics>,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+    ) -> CoreResult<u64> {
+        let upload_id = match self.client.initiate_multipart(bucket, key).await {
+            Ok(id) => id,
+            Err(CoreError::Unsupported(_)) => {
+                let uploaded = self
+                    .client
+                    .put_object_from_file_single(
+                        bucket,
+                        key,
+                        local,
+                        file_size,
+                        metrics,
+                        limiter,
+                        cancel,
+                    )
+                    .await?;
+                return Ok(uploaded.saturating_sub(reported_offset));
+            }
+            Err(e) => return Err(e),
+        };
+
+        let min_for_limit = file_size.div_ceil(10_000).max(5 * 1024 * 1024) as usize;
+        let part_size = self.client.cfg.multipart_chunk_size.max(min_for_limit);
+        let concurrency = self.client.cfg.multipart_concurrency.max(1);
+        let total_parts = file_size.div_ceil(part_size as u64).max(1) as u32;
+
+        metrics.set_total_bytes(file_size);
+
+        let local_path = local.to_path_buf();
+        let client = Arc::clone(&self.client);
+        let mut next_part = 1u32;
+        let mut in_flight = FuturesUnordered::new();
+        let mut completed: Vec<(u32, String)> = Vec::with_capacity(total_parts as usize);
+
+        let spawn_part = |part_num: u32| {
+            let path = local_path.clone();
+            let cli = Arc::clone(&client);
+            let uid = upload_id.clone();
+            let bkt = bucket.to_string();
+            let ky = key.to_string();
+            let lim = limiter.clone();
+            let tok = cancel.clone();
+            let m = Arc::clone(&metrics);
+            async move {
+                if tok.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                let start = u64::from(part_num - 1) * (part_size as u64);
+                let len = ((file_size - start) as usize).min(part_size);
+                let buf = tokio::task::spawn_blocking(move || -> CoreResult<Vec<u8>> {
+                    let mut f = std::fs::File::open(&path)?;
+                    f.seek(SeekFrom::Start(start))?;
+                    let mut data = vec![0u8; len];
+                    f.read_exact(&mut data)?;
+                    Ok(data)
+                })
+                .await
+                .map_err(|e| CoreError::Other(format!("multipart read join: {e}")))??;
+
+                if let Some(l) = &lim {
+                    l.acquire(buf.len(), &tok).await?;
+                }
+                let etag = cli
+                    .upload_part(&bkt, &ky, &uid, part_num, Bytes::from(buf))
+                    .await?;
+                m.add_bytes(len as u64);
+                Ok::<(u32, String), CoreError>((part_num, etag))
+            }
+        };
+
+        while in_flight.len() < concurrency && next_part <= total_parts {
+            in_flight.push(spawn_part(next_part));
+            next_part += 1;
+        }
+
+        let upload_res: CoreResult<()> = async {
+            while let Some(res) = in_flight.next().await {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                let part = res?;
+                completed.push(part);
+                if next_part <= total_parts {
+                    in_flight.push(spawn_part(next_part));
+                    next_part += 1;
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = upload_res {
+            let _ = self.client.abort_multipart(bucket, key, &upload_id).await;
+            return Err(err);
+        }
+
+        completed.sort_by_key(|(num, _)| *num);
+        if let Err(err) = self
+            .client
+            .complete_multipart(bucket, key, &upload_id, &completed)
+            .await
+        {
+            let _ = self.client.abort_multipart(bucket, key, &upload_id).await;
+            return Err(err);
+        }
+
+        Ok(file_size.saturating_sub(reported_offset))
+    }
+}
+
+#[async_trait]
+impl ProtocolSession for S3SessionHandle {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::LIST
+            | Capabilities::READ
+            | Capabilities::WRITE
+            | Capabilities::RESUME
+            | Capabilities::SERVER_COPY
+            | Capabilities::CHECKSUM
+            | Capabilities::FIND
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn home_dir(&self) -> CoreResult<RemotePath> {
+        Ok(RemotePath::root())
+    }
+
+    async fn canonicalize(&self, path: &RemotePath) -> CoreResult<RemotePath> {
+        let s = path.as_str().trim();
+        if s.is_empty() || s == "." {
+            Ok(RemotePath::root())
+        } else if s.starts_with('/') {
+            Ok(RemotePath::new(s))
+        } else {
+            Ok(RemotePath::new(format!("/{s}")))
+        }
+    }
+
+    async fn list_stream(
+        &self,
+        path: &RemotePath,
+        batch_size: usize,
+    ) -> CoreResult<mpsc::Receiver<CoreResult<ListBatch>>> {
+        let batch_size = batch_size.max(1);
+        let target = self.resolve_target(path)?;
+
+        let (tx, rx) = mpsc::channel(8);
+        let client = Arc::clone(&self.client);
+        let fixed_bucket = self.client.cfg.bucket.clone();
+
+        tokio::spawn(async move {
+            let res: CoreResult<()> = async {
+                match target {
+                    S3Target::ServiceRoot => {
+                        let buckets = client.list_buckets().await?;
+                        let mut buf = Vec::with_capacity(batch_size.min(buckets.len().max(1)));
+                        for b in buckets {
+                            let name = b.name;
+                            buf.push(FileEntry {
+                                path: RemotePath::new(format!("/{name}")),
+                                name,
+                                kind: FileKind::Directory,
+                                resolved_kind: Some(FileKind::Directory),
+                                metadata: FileMetadata {
+                                    mtime: b.creation_date,
+                                    ..Default::default()
+                                },
+                            });
+                            if buf.len() >= batch_size {
+                                let batch = std::mem::replace(
+                                    &mut buf,
+                                    Vec::with_capacity(batch_size),
+                                );
+                                if tx.send(Ok(batch)).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        if !buf.is_empty() {
+                            let _ = tx.send(Ok(buf)).await;
+                        }
+                    }
+                    S3Target::Bucket(_) | S3Target::Object { .. } => {
+                        let (bucket, prefix) = match target {
+                            S3Target::Bucket(b) => (b, String::new()),
+                            S3Target::Object { bucket, key } => {
+                                let trimmed = key.trim_matches('/');
+                                let p = if trimmed.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("{trimmed}/")
+                                };
+                                (bucket, p)
+                            }
+                            S3Target::ServiceRoot => unreachable!(),
+                        };
+
+                        let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+                        let mut buf = Vec::with_capacity(batch_size);
+                        let mut cursor: Option<ListCursor> = None;
+
+                        loop {
+                            let (page, next) = client
+                                .list_objects_page(
+                                    &bucket,
+                                    &prefix,
+                                    Some("/"),
+                                    1000,
+                                    cursor.as_ref(),
+                                )
+                                .await?;
+
+                            for cp in page.common_prefixes {
+                                let cp_clean = cp.trim_end_matches('/');
+                                if cp_clean.is_empty() || cp == prefix {
+                                    continue;
+                                }
+                                let rel_name = cp_clean
+                                    .strip_prefix(&prefix)
+                                    .unwrap_or(cp_clean)
+                                    .trim_matches('/');
+                                if rel_name.is_empty() || !seen_dirs.insert(rel_name.to_string()) {
+                                    continue;
+                                }
+                                let entry_path = if fixed_bucket.is_some() {
+                                    RemotePath::new(format!("/{cp_clean}"))
+                                } else {
+                                    RemotePath::new(format!("/{bucket}/{cp_clean}"))
+                                };
+                                buf.push(FileEntry {
+                                    path: entry_path,
+                                    name: rel_name.to_string(),
+                                    kind: FileKind::Directory,
+                                    resolved_kind: Some(FileKind::Directory),
+                                    metadata: FileMetadata::default(),
+                                });
+                                if buf.len() >= batch_size {
+                                    let batch = std::mem::replace(
+                                        &mut buf,
+                                        Vec::with_capacity(batch_size),
+                                    );
+                                    if tx.send(Ok(batch)).await.is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+
+                            for obj in page.contents {
+                                if obj.key == prefix {
+                                    continue;
+                                }
+                                if obj.key.ends_with('/') {
+                                    let dir_clean = obj.key.trim_end_matches('/');
+                                    let rel_name = dir_clean
+                                        .strip_prefix(&prefix)
+                                        .unwrap_or(dir_clean)
+                                        .trim_matches('/');
+                                    if rel_name.is_empty()
+                                        || !seen_dirs.insert(rel_name.to_string())
+                                    {
+                                        continue;
+                                    }
+                                    let entry_path = if fixed_bucket.is_some() {
+                                        RemotePath::new(format!("/{dir_clean}"))
+                                    } else {
+                                        RemotePath::new(format!("/{bucket}/{dir_clean}"))
+                                    };
+                                    buf.push(FileEntry {
+                                        path: entry_path,
+                                        name: rel_name.to_string(),
+                                        kind: FileKind::Directory,
+                                        resolved_kind: Some(FileKind::Directory),
+                                        metadata: FileMetadata {
+                                            mtime: obj.last_modified,
+                                            ..Default::default()
+                                        },
+                                    });
+                                } else {
+                                    let rel_name = obj
+                                        .key
+                                        .strip_prefix(&prefix)
+                                        .unwrap_or(&obj.key);
+                                    if rel_name.is_empty() {
+                                        continue;
+                                    }
+                                    let entry_path = if fixed_bucket.is_some() {
+                                        RemotePath::new(format!("/{}", obj.key.trim_start_matches('/')))
+                                    } else {
+                                        RemotePath::new(format!(
+                                            "/{bucket}/{}",
+                                            obj.key.trim_start_matches('/')
+                                        ))
+                                    };
+                                    buf.push(FileEntry {
+                                        path: entry_path,
+                                        name: rel_name.to_string(),
+                                        kind: FileKind::File,
+                                        resolved_kind: Some(FileKind::File),
+                                        metadata: FileMetadata {
+                                            size: Some(obj.size),
+                                            mtime: obj.last_modified,
+                                            checksum: obj.etag,
+                                            ..Default::default()
+                                        },
+                                    });
+                                }
+
+                                if buf.len() >= batch_size {
+                                    let batch = std::mem::replace(
+                                        &mut buf,
+                                        Vec::with_capacity(batch_size),
+                                    );
+                                    if tx.send(Ok(batch)).await.is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+
+                            match next {
+                                Some(c) => cursor = Some(c),
+                                None => break,
+                            }
+                        }
+
+                        if !buf.is_empty() {
+                            let _ = tx.send(Ok(buf)).await;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = res {
+                let _ = tx.send(Err(err)).await;
+            }
+        });
+
+        Ok(rx)
+    }
+
+    async fn stat(&self, path: &RemotePath) -> CoreResult<FileEntry> {
+        match self.resolve_target(path)? {
+            S3Target::ServiceRoot => Ok(FileEntry {
+                path: RemotePath::root(),
+                name: "/".to_string(),
+                kind: FileKind::Directory,
+                resolved_kind: Some(FileKind::Directory),
+                metadata: FileMetadata::default(),
+            }),
+            S3Target::Bucket(bucket) => {
+                self.client.head_bucket(&bucket).await?;
+                Ok(FileEntry {
+                    path: self.entry_path(&bucket, ""),
+                    name: bucket,
+                    kind: FileKind::Directory,
+                    resolved_kind: Some(FileKind::Directory),
+                    metadata: FileMetadata::default(),
+                })
+            }
+            S3Target::Object { bucket, key } => {
+                match self.client.head_object(&bucket, &key, false).await {
+                    Ok(head) => Ok(FileEntry {
+                        path: self.entry_path(&bucket, &key),
+                        name: key.rsplit('/').next().unwrap_or(&key).to_string(),
+                        kind: FileKind::File,
+                        resolved_kind: Some(FileKind::File),
+                        metadata: FileMetadata {
+                            size: Some(head.size),
+                            mtime: head.last_modified,
+                            checksum: head.etag,
+                            ..Default::default()
+                        },
+                    }),
+                    Err(CoreError::NotFound(_)) => {
+                        let prefix = format!("{}/", key.trim_end_matches('/'));
+                        let (page, _) = self
+                            .client
+                            .list_objects_page(&bucket, &prefix, Some("/"), 1, None)
+                            .await?;
+                        if !page.contents.is_empty() || !page.common_prefixes.is_empty() {
+                            Ok(FileEntry {
+                                path: self.entry_path(&bucket, &key),
+                                name: key.rsplit('/').next().unwrap_or(&key).to_string(),
+                                kind: FileKind::Directory,
+                                resolved_kind: Some(FileKind::Directory),
+                                metadata: FileMetadata::default(),
+                            })
+                        } else {
+                            Err(CoreError::NotFound(format!(
+                                "S3 object or prefix not found: {path}"
+                            )))
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    async fn lstat(&self, path: &RemotePath) -> CoreResult<FileEntry> {
+        self.stat(path).await
+    }
+
+    async fn exists(&self, path: &RemotePath) -> CoreResult<bool> {
+        match self.stat(path).await {
+            Ok(_) => Ok(true),
+            Err(CoreError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn touch(&self, path: &RemotePath) -> CoreResult<()> {
+        match self.resolve_target(path)? {
+            S3Target::Object { bucket, key } => {
+                self.client
+                    .put_object(&bucket, &key, Bytes::new(), None)
+                    .await
+            }
+            _ => Err(CoreError::InvalidPath(
+                "cannot touch service root or bucket; specify an object key".into(),
+            )),
+        }
+    }
+
+    async fn mkdir(&self, path: &RemotePath, _mode: Option<u32>) -> CoreResult<()> {
+        match self.resolve_target(path)? {
+            S3Target::ServiceRoot => Err(CoreError::InvalidPath("cannot mkdir service root".into())),
+            S3Target::Bucket(bucket) => self.client.create_bucket(&bucket).await,
+            S3Target::Object { bucket, key } => {
+                let marker = format!("{}/", key.trim_end_matches('/'));
+                self.client
+                    .put_object(
+                        &bucket,
+                        &marker,
+                        Bytes::new(),
+                        Some("application/x-directory"),
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn mkdir_all(&self, path: &RemotePath, _mode: Option<u32>) -> CoreResult<()> {
+        match self.resolve_target(path)? {
+            S3Target::ServiceRoot => Ok(()),
+            S3Target::Bucket(bucket) => {
+                if self.client.head_bucket(&bucket).await.is_ok() {
+                    Ok(())
+                } else {
+                    self.client.create_bucket(&bucket).await
+                }
+            }
+            S3Target::Object { bucket, key } => {
+                // Intentionally do NOT call create_bucket here so bucket-scoped IAM keys work cleanly.
+                let marker = format!("{}/", key.trim_end_matches('/'));
+                self.client
+                    .put_object(
+                        &bucket,
+                        &marker,
+                        Bytes::new(),
+                        Some("application/x-directory"),
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn remove_file(&self, path: &RemotePath) -> CoreResult<()> {
+        match self.resolve_target(path)? {
+            S3Target::Object { bucket, key } => self.client.delete_object(&bucket, &key).await,
+            _ => Err(CoreError::InvalidPath(
+                "remove_file requires an object key".into(),
+            )),
+        }
+    }
+
+    async fn remove_dir(&self, path: &RemotePath) -> CoreResult<()> {
+        match self.resolve_target(path)? {
+            S3Target::ServiceRoot => Err(CoreError::InvalidPath("cannot remove root".into())),
+            S3Target::Bucket(bucket) => self.client.delete_bucket(&bucket).await,
+            S3Target::Object { bucket, key } => {
+                let prefix = format!("{}/", key.trim_end_matches('/'));
+                let (page, _) = self
+                    .client
+                    .list_objects_page(&bucket, &prefix, Some("/"), 10, None)
+                    .await?;
+                let has_other_items = page.contents.iter().any(|o| o.key != prefix)
+                    || !page.common_prefixes.is_empty();
+                if has_other_items {
+                    return Err(CoreError::NotEmpty(format!("directory not empty: {path}")));
+                }
+                if page.contents.iter().any(|o| o.key == prefix) {
+                    self.client.delete_object(&bucket, &prefix).await?;
+                    Ok(())
+                } else {
+                    Err(CoreError::NotFound(format!("directory not found: {path}")))
+                }
+            }
+        }
+    }
+
+    async fn remove_recursive(&self, path: &RemotePath) -> CoreResult<u64> {
+        match self.resolve_target(path)? {
+            S3Target::ServiceRoot => Err(CoreError::InvalidPath("cannot remove service root".into())),
+            S3Target::Bucket(bucket) => {
+                let keys = self.list_all_object_keys(&bucket, "").await?;
+                let deleted = self.client.delete_objects_batch(&bucket, &keys).await?;
+                self.client.delete_bucket(&bucket).await?;
+                Ok(deleted + 1)
+            }
+            S3Target::Object { bucket, key } => {
+                let mut to_delete = Vec::new();
+                if self.client.head_object(&bucket, &key, false).await.is_ok() {
+                    to_delete.push(key.clone());
+                }
+                let prefix = format!("{}/", key.trim_end_matches('/'));
+                let prefix_keys = self.list_all_object_keys(&bucket, &prefix).await?;
+                for k in prefix_keys {
+                    if !to_delete.contains(&k) {
+                        to_delete.push(k);
+                    }
+                }
+                if to_delete.is_empty() {
+                    return Err(CoreError::NotFound(format!("not found: {path}")));
+                }
+                self.client.delete_objects_batch(&bucket, &to_delete).await
+            }
+        }
+    }
+
+    async fn rename(&self, from: &RemotePath, to: &RemotePath) -> CoreResult<()> {
+        if from == to {
+            return Ok(());
+        }
+        let src_t = self.resolve_target(from)?;
+        let dst_t = self.resolve_target(to)?;
+        match (&src_t, &dst_t) {
+            (S3Target::Object { .. }, S3Target::Object { .. }) => {
+                let is_file = match src_t {
+                    S3Target::Object { ref bucket, ref key } => {
+                        self.client.head_object(bucket, key, false).await.is_ok()
+                    }
+                    _ => false,
+                };
+                self.server_copy(from, to, true).await?;
+                if is_file {
+                    self.remove_file(from).await
+                } else {
+                    self.remove_recursive(from).await.map(|_| ())
+                }
+            }
+            _ => Err(CoreError::Unsupported(
+                "S3 rename/move only supports objects and prefixes, not buckets".into(),
+            )),
+        }
+    }
+
+    async fn symlink(&self, _link_path: &RemotePath, _target: &str) -> CoreResult<()> {
+        Err(CoreError::Unsupported("S3 does not support symlinks".into()))
+    }
+
+    async fn readlink(&self, _path: &RemotePath) -> CoreResult<String> {
+        Err(CoreError::Unsupported("S3 does not support symlinks".into()))
+    }
+
+    async fn hardlink(&self, _existing: &RemotePath, _new_link: &RemotePath) -> CoreResult<()> {
+        Err(CoreError::Unsupported("S3 does not support hardlinks".into()))
+    }
+
+    async fn chmod(&self, _path: &RemotePath, _opts: ChmodOptions) -> CoreResult<()> {
+        Err(CoreError::Unsupported(
+            "S3 does not support POSIX permissions".into(),
+        ))
+    }
+
+    async fn chown(&self, _path: &RemotePath, _uid: Option<u32>, _gid: Option<u32>) -> CoreResult<()> {
+        Err(CoreError::Unsupported("S3 does not support POSIX chown".into()))
+    }
+
+    async fn set_timestamps(
+        &self,
+        _path: &RemotePath,
+        _atime: Option<i64>,
+        _mtime: Option<i64>,
+    ) -> CoreResult<()> {
+        Err(CoreError::Unsupported(
+            "S3 does not support mutating object timestamps in-place".into(),
+        ))
+    }
+
+    async fn quota(&self, _path: &RemotePath) -> CoreResult<Option<QuotaInfo>> {
+        Ok(None)
+    }
+
+    async fn read_range(&self, path: &RemotePath, offset: u64, len: usize) -> CoreResult<Bytes> {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let S3Target::Object { bucket, key } = self.resolve_target(path)? else {
+            return Err(CoreError::InvalidPath("read_range requires an object".into()));
+        };
+        let end = offset.saturating_add(len as u64).saturating_sub(1);
+        let resp = match self
+            .client
+            .get_object_response(&bucket, &key, Some((offset, Some(end))))
+            .await
+        {
+            Ok(r) => r,
+            Err(CoreError::Protocol(msg)) if msg.contains("416") || msg.contains("InvalidRange") => {
+                return Ok(Bytes::new());
+            }
+            Err(e) => return Err(e),
+        };
+        let status = resp.status();
+        let data = resp.bytes().await.map_err(map_reqwest_error)?;
+        if status == StatusCode::PARTIAL_CONTENT {
+            Ok(data)
+        } else {
+            let start = (offset as usize).min(data.len());
+            let end_slice = start.saturating_add(len).min(data.len());
+            Ok(data.slice(start..end_slice))
+        }
+    }
+
+    async fn download_to_file(
+        &self,
+        remote: &RemotePath,
+        local: &Path,
+        offset: u64,
+        metrics: Arc<TransferMetrics>,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+    ) -> CoreResult<u64> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let S3Target::Object { bucket, key } = self.resolve_target(remote)? else {
+            return Err(CoreError::InvalidPath(
+                "download_to_file requires an object key".into(),
+            ));
+        };
+
+        if let Some(parent) = local.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+
+        let head = self.client.head_object(&bucket, &key, false).await?;
+        let total_size = head.size;
+        metrics.set_total_bytes(total_size);
+        metrics.set_bytes_transferred(offset.min(total_size));
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(offset == 0)
+            .open(local)?;
+        file.seek(SeekFrom::Start(offset))?;
+
+        if offset >= total_size {
+            return Ok(0);
+        }
+
+        let range = (offset > 0).then_some((offset, None));
+        let resp = match self
+            .client
+            .get_object_response(&bucket, &key, range)
+            .await
+        {
+            Ok(r) => r,
+            Err(CoreError::Protocol(msg)) if offset > 0 && (msg.contains("416") || msg.contains("InvalidRange")) => {
+                return Ok(0);
+            }
+            Err(e) => return Err(e),
+        };
+
+        let status = resp.status();
+        let mut to_skip = if offset > 0 && status == StatusCode::OK {
+            offset
+        } else {
+            0
+        };
+
+        let mut stream = resp.bytes_stream();
+        let mut written: u64 = 0;
+
+        while let Some(chunk_res) = stream.next().await {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let chunk = chunk_res.map_err(map_reqwest_error)?;
+            let slice = if to_skip > 0 {
+                if (chunk.len() as u64) <= to_skip {
+                    to_skip -= chunk.len() as u64;
+                    continue;
+                } else {
+                    let s = &chunk[to_skip as usize..];
+                    to_skip = 0;
+                    s
+                }
+            } else {
+                &chunk[..]
+            };
+
+            if slice.is_empty() {
+                continue;
+            }
+            if let Some(lim) = &limiter {
+                lim.acquire(slice.len(), &cancel).await?;
+            }
+            file.write_all(slice)?;
+            let n = slice.len() as u64;
+            written += n;
+            metrics.add_bytes(n);
+        }
+        file.flush()?;
+        Ok(written)
+    }
+
+    async fn upload_from_file(
+        &self,
+        local: &Path,
+        remote: &RemotePath,
+        offset: u64,
+        _mode: Option<u32>,
+        metrics: Arc<TransferMetrics>,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+    ) -> CoreResult<u64> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let S3Target::Object { bucket, key } = self.resolve_target(remote)? else {
+            return Err(CoreError::InvalidPath(
+                "upload_from_file requires an object key".into(),
+            ));
+        };
+
+        let file_size = std::fs::metadata(local)?.len();
+        metrics.set_total_bytes(file_size);
+
+        if file_size > self.client.cfg.multipart_threshold {
+            return self
+                .upload_multipart_from_file(
+                    &bucket,
+                    &key,
+                    local,
+                    file_size,
+                    offset,
+                    metrics,
+                    limiter,
+                    cancel,
+                )
+                .await;
+        }
+
+        let uploaded = self
+            .client
+            .put_object_from_file_single(
+                &bucket,
+                &key,
+                local,
+                file_size,
+                metrics,
+                limiter,
+                cancel,
+            )
+            .await?;
+        Ok(uploaded.saturating_sub(offset))
+    }
+
+    async fn server_copy(
+        &self,
+        src: &RemotePath,
+        dst: &RemotePath,
+        recursive: bool,
+    ) -> CoreResult<()> {
+        let src_t = self.resolve_target(src)?;
+        let dst_t = self.resolve_target(dst)?;
+        let (
+            S3Target::Object {
+                bucket: sb,
+                key: sk,
+            },
+            S3Target::Object {
+                bucket: db,
+                key: dk,
+            },
+        ) = (src_t, dst_t)
+        else {
+            return Err(CoreError::InvalidPath(
+                "server_copy requires source and destination object keys".into(),
+            ));
+        };
+
+        if self.client.head_object(&sb, &sk, false).await.is_ok() {
+            return self.client.copy_object(&sb, &sk, &db, &dk).await;
+        }
+
+        if !recursive {
+            return Err(CoreError::NotFound(format!("source object not found: {src}")));
+        }
+
+        let src_prefix = format!("{}/", sk.trim_end_matches('/'));
+        let dst_prefix = format!("{}/", dk.trim_end_matches('/'));
+        let keys = self.list_all_object_keys(&sb, &src_prefix).await?;
+        if keys.is_empty() {
+            return Err(CoreError::NotFound(format!("source prefix not found: {src}")));
+        }
+
+        let mut futs = FuturesUnordered::new();
+        let mut iter = keys.into_iter();
+        let copy_one = |k: String| {
+            let rel = k.strip_prefix(&src_prefix).unwrap_or(&k);
+            let target_key = format!("{dst_prefix}{rel}");
+            let sb_c = sb.clone();
+            let db_c = db.clone();
+            let cli = Arc::clone(&self.client);
+            async move { cli.copy_object(&sb_c, &k, &db_c, &target_key).await }
+        };
+
+        for _ in 0..4 {
+            if let Some(k) = iter.next() {
+                futs.push(copy_one(k));
+            }
+        }
+        while let Some(res) = futs.next().await {
+            res?;
+            if let Some(k) = iter.next() {
+                futs.push(copy_one(k));
+            }
+        }
+        Ok(())
+    }
+
+    async fn compress(
+        &self,
+        _sources: &[RemotePath],
+        _archive: &RemotePath,
+        _format: ArchiveFormat,
+    ) -> CoreResult<()> {
+        Err(CoreError::Unsupported(
+            "S3 does not support server-side archive compression".into(),
+        ))
+    }
+
+    async fn uncompress(&self, _archive: &RemotePath, _dest_dir: &RemotePath) -> CoreResult<()> {
+        Err(CoreError::Unsupported(
+            "S3 does not support server-side archive extraction".into(),
+        ))
+    }
+
+    async fn checksum(&self, path: &RemotePath, algo: ChecksumAlgo) -> CoreResult<String> {
+        let S3Target::Object { bucket, key } = self.resolve_target(path)? else {
+            return Err(CoreError::InvalidPath(
+                "checksum requires an object key".into(),
+            ));
+        };
+
+        let head = self.client.head_object(&bucket, &key, true).await?;
+        match algo {
+            ChecksumAlgo::Sha256 => {
+                if let Some(b64) = head.checksum_sha256_b64 {
+                    if let Ok(raw) = BASE64.decode(b64.trim()) {
+                        return Ok(hex::encode(raw));
+                    }
+                }
+            }
+            ChecksumAlgo::Sha1 => {
+                if let Some(b64) = head.checksum_sha1_b64 {
+                    if let Ok(raw) = BASE64.decode(b64.trim()) {
+                        return Ok(hex::encode(raw));
+                    }
+                }
+            }
+            ChecksumAlgo::Md5 => {
+                if let Some(etag) = head.etag {
+                    let clean = etag.trim().trim_matches('"');
+                    if clean.len() == 32
+                        && !clean.contains('-')
+                        && clean.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        return Ok(clean.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+
+        // Universal fallback (legacy servers, multipart ETags, or missing flexible checksums):
+        // stream object and compute locally.
+        let resp = self.client.get_object_response(&bucket, &key, None).await?;
+        let mut stream = resp.bytes_stream();
+        match algo {
+            ChecksumAlgo::Sha256 => {
+                let mut h = Sha256::new();
+                while let Some(chunk) = stream.next().await {
+                    h.update(&chunk.map_err(map_reqwest_error)?);
+                }
+                Ok(hex::encode(h.finalize()))
+            }
+            ChecksumAlgo::Sha1 => {
+                let mut h = Sha1::new();
+                while let Some(chunk) = stream.next().await {
+                    h.update(&chunk.map_err(map_reqwest_error)?);
+                }
+                Ok(hex::encode(h.finalize()))
+            }
+            ChecksumAlgo::Md5 => {
+                let mut h = Md5::new();
+                while let Some(chunk) = stream.next().await {
+                    h.update(&chunk.map_err(map_reqwest_error)?);
+                }
+                Ok(hex::encode(h.finalize()))
+            }
+        }
+    }
+
+    async fn find(&self, root: &RemotePath, query: &FindQuery) -> CoreResult<Vec<FileEntry>> {
+        let mut results = Vec::new();
+        let target = self.resolve_target(root)?;
+        let buckets_to_scan: Vec<(String, String)> = match target {
+            S3Target::ServiceRoot => self
+                .client
+                .list_buckets()
+                .await?
+                .into_iter()
+                .map(|b| (b.name, String::new()))
+                .collect(),
+            S3Target::Bucket(b) => vec![(b, String::new())],
+            S3Target::Object { bucket, key } => {
+                vec![(bucket, format!("{}/", key.trim_end_matches('/')))]
+            }
+        };
+
+        for (bucket, base_prefix) in buckets_to_scan {
+            let mut seen_dirs = BTreeSet::new();
+            let mut cursor: Option<ListCursor> = None;
+            loop {
+                let (page, next) = self
+                    .client
+                    .list_objects_page(&bucket, &base_prefix, None, 1000, cursor.as_ref())
+                    .await?;
+
+                for obj in page.contents {
+                    if obj.key == base_prefix {
+                        continue;
+                    }
+                    let rel = obj
+                        .key
+                        .strip_prefix(&base_prefix)
+                        .unwrap_or(&obj.key)
+                        .trim_end_matches('/');
+                    if rel.is_empty() {
+                        continue;
+                    }
+
+                    // Collect virtual intermediate directory entries when needed
+                    let parts: Vec<&str> = rel.split('/').collect();
+                    for depth_idx in 0..parts.len().saturating_sub(1) {
+                        let depth = depth_idx + 1;
+                        if query.max_depth.is_some_and(|m| depth > m) {
+                            continue;
+                        }
+                        let dir_rel = parts[..=depth_idx].join("/");
+                        if seen_dirs.insert(dir_rel.clone()) {
+                            let dir_key = if base_prefix.is_empty() {
+                                dir_rel
+                            } else {
+                                format!("{base_prefix}{dir_rel}")
+                            };
+                            let name = parts[depth_idx];
+                            if matches_find_query(name, FileKind::Directory, None, query) {
+                                results.push(FileEntry {
+                                    path: self.entry_path(&bucket, &dir_key),
+                                    name: name.to_string(),
+                                    kind: FileKind::Directory,
+                                    resolved_kind: Some(FileKind::Directory),
+                                    metadata: FileMetadata::default(),
+                                });
+                            }
+                        }
+                    }
+
+                    let depth = parts.len();
+                    if query.max_depth.is_some_and(|m| depth > m) {
+                        continue;
+                    }
+                    let is_dir_marker = obj.key.ends_with('/');
+                    let kind = if is_dir_marker {
+                        FileKind::Directory
+                    } else {
+                        FileKind::File
+                    };
+                    let name = parts.last().copied().unwrap_or(rel);
+                    if is_dir_marker && !seen_dirs.insert(rel.to_string()) {
+                        continue;
+                    }
+                    let size_opt = (!is_dir_marker).then_some(obj.size);
+                    if matches_find_query(name, kind, size_opt, query) {
+                        results.push(FileEntry {
+                            path: self.entry_path(&bucket, obj.key.trim_end_matches('/')),
+                            name: name.to_string(),
+                            kind,
+                            resolved_kind: Some(kind),
+                            metadata: FileMetadata {
+                                size: size_opt,
+                                mtime: obj.last_modified,
+                                checksum: obj.etag,
+                                ..Default::default()
+                            },
+                        });
+                    }
+                }
+
+                match next {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn exec_command(&self, _cmd: &str) -> CoreResult<CommandOutput> {
+        Err(CoreError::Unsupported(
+            "S3 does not support remote shell command execution".into(),
+        ))
+    }
+
+    fn open_terminal_args(&self, _path: &RemotePath) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+fn matches_find_query(
+    name: &str,
+    kind: FileKind,
+    size: Option<u64>,
+    query: &FindQuery,
+) -> bool {
+    if let Some(req_kind) = query.kind {
+        if req_kind != kind {
+            return false;
+        }
+    }
+    if let Some(min_sz) = query.min_size {
+        if size.unwrap_or(0) < min_sz {
+            return false;
+        }
+    }
+    if let Some(max_sz) = query.max_size {
+        if size.unwrap_or(0) > max_sz {
+            return false;
+        }
+    }
+    if let Some(glob) = &query.name_glob {
+        if !glob_match(glob, name) {
+            return false;
+        }
+    }
+    true
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[allow(dead_code)]
+fn _keep_unused_imports_quiet(_: (&S3Credentials, &BytesMut)) {
+    let _ = md5_base64;
+}

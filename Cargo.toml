@@ -4,6 +4,7 @@ members = [
     "crates/core-model",
     "crates/core-proto",
     "crates/proto-sftp",
+    "crates/proto-s3",
     "crates/core-pool",
     "crates/core-transfer",
     "crates/core-store",
@@ -20,6 +21,7 @@ edition = "2024"
 core-model = { path = "crates/core-model" }
 core-proto = { path = "crates/core-proto" }
 proto-sftp = { path = "crates/proto-sftp" }
+proto-s3 = { path = "crates/proto-s3" }
 core-pool = { path = "crates/core-pool" }
 core-transfer = { path = "crates/core-transfer" }
 core-store = { path = "crates/core-store" }
@@ -50,7 +52,9 @@ sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
 hex = "0.4"
+hmac = "0.12"
 quick-xml = "0.37"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "http2", "stream", "system-proxy"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 notify = "8"
 clap = { version = "4", features = ["derive"] }

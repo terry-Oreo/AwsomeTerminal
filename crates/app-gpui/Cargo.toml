@@ -16,6 +16,7 @@ core-vfs.workspace = true
 dirs.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+proto-s3.workspace = true
 proto-sftp.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
