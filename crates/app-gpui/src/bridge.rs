@@ -1,0 +1,675 @@
+use async_trait::async_trait;
+use core_model::{
+    ArchiveFormat, ChecksumAlgo, CoreError, CoreResult, FileEntry, QuotaInfo, RemotePath,
+    SftpProfile, TransferId, TransferOptions, TransferState,
+};
+use core_pool::SftpPool;
+use core_proto::{
+    ChmodOptions, ConflictContext, ConflictResolution, HostKeyDecision, HostKeyPrompt,
+    InteractionHandler, KeyboardInteractivePrompt, ProtocolSession, TransferSnapshot,
+};
+use core_store::{
+    AppStore, CredentialStore, default_db_path, import_duck_plist, sftp_account_key,
+};
+use core_transfer::{
+    EditorSyncEvent, ExternalEditorSession, TransferManager, run_editor_watch_loop,
+};
+use core_vfs::{
+    LazyFolderMount, LocalEditor, VfsActivityLog, VfsMetricsSnapshot, detect_local_editors,
+    mount_remote_folder, open_path_in_editor,
+};
+use proto_sftp::{AuthCredentials, SftpSessionHandle, connect_sftp};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub enum GuiInteractionRequest {
+    VerifyHostKey {
+        prompt: HostKeyPrompt,
+        reply: oneshot::Sender<HostKeyDecision>,
+    },
+    Password {
+        username: String,
+        host: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
+    Passphrase {
+        key_path: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
+    KeyboardInteractive {
+        name: String,
+        instructions: String,
+        prompts: Vec<KeyboardInteractivePrompt>,
+        reply: oneshot::Sender<Option<Vec<String>>>,
+    },
+    Conflict {
+        ctx: ConflictContext,
+        reply: oneshot::Sender<ConflictResolution>,
+    },
+}
+
+pub struct GuiInteractionHandler {
+    tx: mpsc::UnboundedSender<GuiInteractionRequest>,
+}
+
+#[async_trait]
+impl InteractionHandler for GuiInteractionHandler {
+    async fn verify_host_key(&self, prompt: HostKeyPrompt) -> CoreResult<HostKeyDecision> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(GuiInteractionRequest::VerifyHostKey { prompt, reply })
+            .map_err(|_| CoreError::Cancelled)?;
+        rx.await.map_err(|_| CoreError::Cancelled)
+    }
+
+    async fn prompt_password(&self, username: &str, host: &str) -> CoreResult<String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(GuiInteractionRequest::Password {
+                username: username.to_string(),
+                host: host.to_string(),
+                reply,
+            })
+            .map_err(|_| CoreError::Cancelled)?;
+        rx.await
+            .map_err(|_| CoreError::Cancelled)?
+            .ok_or_else(|| CoreError::AuthFailed("cancelled by user".into()))
+    }
+
+    async fn prompt_passphrase(&self, key_path: &str) -> CoreResult<String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(GuiInteractionRequest::Passphrase {
+                key_path: key_path.to_string(),
+                reply,
+            })
+            .map_err(|_| CoreError::Cancelled)?;
+        rx.await
+            .map_err(|_| CoreError::Cancelled)?
+            .ok_or_else(|| CoreError::AuthFailed("cancelled by user".into()))
+    }
+
+    async fn prompt_keyboard_interactive(
+        &self,
+        name: &str,
+        instructions: &str,
+        prompts: Vec<KeyboardInteractivePrompt>,
+    ) -> CoreResult<Vec<String>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(GuiInteractionRequest::KeyboardInteractive {
+                name: name.to_string(),
+                instructions: instructions.to_string(),
+                prompts,
+                reply,
+            })
+            .map_err(|_| CoreError::Cancelled)?;
+        rx.await
+            .map_err(|_| CoreError::Cancelled)?
+            .ok_or_else(|| CoreError::AuthFailed("cancelled by user".into()))
+    }
+
+    async fn resolve_conflict(&self, ctx: ConflictContext) -> CoreResult<ConflictResolution> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(GuiInteractionRequest::Conflict { ctx, reply })
+            .map_err(|_| CoreError::Cancelled)?;
+        rx.await.map_err(|_| CoreError::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SshConfigHost {
+    pub alias: String,
+    pub hostname: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MountedFolderInfo {
+    pub id: Uuid,
+    pub label: String,
+    pub remote_root: RemotePath,
+    pub mount_point: PathBuf,
+    pub port: u16,
+    pub metrics: VfsMetricsSnapshot,
+    pub recent_events: Vec<VfsActivityLog>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorWatchInfo {
+    pub id: Uuid,
+    pub remote_path: RemotePath,
+    pub status: String,
+}
+
+pub struct BackendBridge {
+    pub rt: Arc<tokio::runtime::Runtime>,
+    pub store: Arc<AppStore>,
+    pub _pool: Arc<SftpPool>,
+    pub manager: Arc<TransferManager>,
+    pub interaction: Arc<dyn InteractionHandler>,
+    pub interaction_rx: Mutex<Option<mpsc::UnboundedReceiver<GuiInteractionRequest>>>,
+    pub editors: Vec<LocalEditor>,
+    active_session: Mutex<Option<(SftpProfile, AuthCredentials, Arc<SftpSessionHandle>)>>,
+    mounts: Mutex<HashMap<Uuid, LazyFolderMount>>,
+    editor_watches: Arc<Mutex<HashMap<Uuid, (EditorWatchInfo, CancellationToken)>>>,
+}
+
+impl BackendBridge {
+    pub fn new() -> CoreResult<Arc<Self>> {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(4)
+                .build()
+                .map_err(|e| CoreError::Other(format!("tokio runtime: {e}")))?,
+        );
+        let db_path = default_db_path();
+        let store = Arc::new(AppStore::open(&db_path)?);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { tx });
+        let pool = Arc::new(SftpPool::default());
+        let manager = Arc::new(TransferManager::new(
+            4,
+            Some(Arc::clone(&store)),
+            Arc::clone(&interaction),
+        ));
+        let editors = detect_local_editors();
+
+        Ok(Arc::new(Self {
+            rt,
+            store,
+            _pool: pool,
+            manager,
+            interaction,
+            interaction_rx: Mutex::new(Some(rx)),
+            editors,
+            active_session: Mutex::new(None),
+            mounts: Mutex::new(HashMap::new()),
+            editor_watches: Arc::new(Mutex::new(HashMap::new())),
+        }))
+    }
+
+    pub fn take_interaction_rx(&self) -> Option<mpsc::UnboundedReceiver<GuiInteractionRequest>> {
+        self.interaction_rx.lock().unwrap().take()
+    }
+
+    pub fn list_bookmarks(&self) -> Vec<SftpProfile> {
+        self.store.list_bookmarks().unwrap_or_default()
+    }
+
+    pub fn save_bookmark(&self, profile: &SftpProfile) -> CoreResult<()> {
+        self.store.upsert_bookmark(profile)
+    }
+
+    pub fn delete_bookmark(&self, id: Uuid) -> CoreResult<bool> {
+        self.store.delete_bookmark(id)
+    }
+
+    pub fn import_duck_file(&self, path: &std::path::Path) -> CoreResult<SftpProfile> {
+        let xml = std::fs::read_to_string(path)?;
+        let p = import_duck_plist(&xml)?;
+        self.store.upsert_bookmark(&p)?;
+        Ok(p)
+    }
+
+    pub fn discover_ssh_config_hosts(&self) -> Vec<SshConfigHost> {
+        let Some(home) = dirs::home_dir() else {
+            return Vec::new();
+        };
+        let cfg_path = home.join(".ssh").join("config");
+        let Ok(content) = std::fs::read_to_string(&cfg_path) else {
+            return Vec::new();
+        };
+
+        let mut hosts = Vec::new();
+        let mut current: Option<SshConfigHost> = None;
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(key) = parts.next() else {
+                continue;
+            };
+            let rest: Vec<&str> = parts.collect();
+            if key.eq_ignore_ascii_case("Host") {
+                if let Some(prev) = current.take() {
+                    hosts.push(prev);
+                }
+                if let Some(alias) = rest.first()
+                    && !alias.contains('*')
+                    && !alias.contains('?')
+                    && !alias.starts_with('!')
+                {
+                    current = Some(SshConfigHost {
+                        alias: (*alias).to_string(),
+                        hostname: None,
+                        user: None,
+                        port: None,
+                    });
+                }
+            } else if let Some(ref mut cur) = current {
+                if key.eq_ignore_ascii_case("HostName") {
+                    cur.hostname = rest.first().map(|s| (*s).to_string());
+                } else if key.eq_ignore_ascii_case("User") {
+                    cur.user = rest.first().map(|s| (*s).to_string());
+                } else if key.eq_ignore_ascii_case("Port") {
+                    cur.port = rest.first().and_then(|s| s.parse().ok());
+                }
+            }
+        }
+        if let Some(last) = current {
+            hosts.push(last);
+        }
+        hosts
+    }
+
+    pub fn active_profile(&self) -> Option<SftpProfile> {
+        self.active_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(p, _, _)| p.clone())
+    }
+
+    pub fn current_session(&self) -> Option<Arc<SftpSessionHandle>> {
+        self.active_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, _, s)| Arc::clone(s))
+    }
+
+    pub async fn connect_async(
+        &self,
+        profile: SftpProfile,
+    ) -> CoreResult<(RemotePath, Vec<FileEntry>)> {
+        let creds = resolve_keychain_creds(&profile);
+        let sess = Arc::new(connect_sftp(&profile, &creds, Arc::clone(&self.interaction)).await?);
+        let initial_dir = match &profile.default_path {
+            Some(p) if !p.is_empty() => sess.canonicalize(&RemotePath::new(p)).await?,
+            _ => sess.home_dir().await?,
+        };
+        let entries = sess.list(&initial_dir).await?;
+        let _ = self.store.record_history(
+            Some(profile.id),
+            &profile.host,
+            profile.port.unwrap_or(22),
+            profile.username.as_deref().unwrap_or(""),
+            &initial_dir,
+        );
+        *self.active_session.lock().unwrap() = Some((profile, creds, sess));
+        Ok((initial_dir, entries))
+    }
+
+    pub fn disconnect(&self) {
+        *self.active_session.lock().unwrap() = None;
+    }
+
+    pub async fn list_dir(&self, path: &RemotePath) -> CoreResult<Vec<FileEntry>> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        sess.list(path).await
+    }
+
+    pub async fn mkdir(&self, path: &RemotePath) -> CoreResult<()> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        sess.mkdir_all(path, Some(0o755)).await
+    }
+
+    pub async fn touch(&self, path: &RemotePath) -> CoreResult<()> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        sess.touch(path).await
+    }
+
+    pub async fn rename(&self, from: &RemotePath, to: &RemotePath) -> CoreResult<()> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        sess.rename(from, to).await
+    }
+
+    pub async fn delete_entry(&self, entry: &FileEntry) -> CoreResult<()> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        if entry.is_dir_or_link_to_dir() {
+            sess.remove_recursive(&entry.path).await?;
+        } else {
+            sess.remove_file(&entry.path).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn chmod(&self, path: &RemotePath, opts: ChmodOptions) -> CoreResult<()> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        sess.chmod(path, opts).await
+    }
+
+    pub async fn server_copy(
+        &self,
+        src: &RemotePath,
+        dst: &RemotePath,
+        recursive: bool,
+    ) -> CoreResult<()> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        sess.server_copy(src, dst, recursive).await
+    }
+
+    pub async fn compress_tar_gz(&self, source: &RemotePath) -> CoreResult<RemotePath> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        let name = source.file_name().unwrap_or("archive");
+        let parent = source.parent().unwrap_or_else(RemotePath::root);
+        let archive = parent.join(format!("{name}.tar.gz"));
+        sess.compress(std::slice::from_ref(source), &archive, ArchiveFormat::TarGz)
+            .await?;
+        Ok(archive)
+    }
+
+    pub async fn uncompress(
+        &self,
+        archive: &RemotePath,
+        dest_dir: &RemotePath,
+    ) -> CoreResult<()> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        sess.uncompress(archive, dest_dir).await
+    }
+
+    pub async fn checksum(&self, path: &RemotePath, algo: ChecksumAlgo) -> CoreResult<String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        sess.checksum(path, algo).await
+    }
+
+    pub async fn quota(&self, path: &RemotePath) -> CoreResult<Option<QuotaInfo>> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        sess.quota(path).await
+    }
+
+    pub async fn preview_head(&self, path: &RemotePath, max_bytes: usize) -> CoreResult<String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        let data = sess.read_range(path, 0, max_bytes).await?;
+        Ok(String::from_utf8_lossy(&data).into_owned())
+    }
+
+    pub async fn download_to_downloads(&self, entry: &FileEntry) -> CoreResult<PathBuf> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        let dl_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+        let dest = dl_dir.join(&entry.name);
+        let opts = TransferOptions::default();
+        let cancel = CancellationToken::new();
+        if entry.is_dir_or_link_to_dir() {
+            self.manager
+                .download_dir(sess.as_ref(), &entry.path, &dest, &opts, None, cancel)
+                .await?;
+        } else {
+            self.manager
+                .download_file(sess.as_ref(), &entry.path, &dest, &opts, None, cancel)
+                .await?;
+        }
+        Ok(dest)
+    }
+
+    pub async fn upload_local_path(
+        &self,
+        local: PathBuf,
+        remote_dir: &RemotePath,
+    ) -> CoreResult<()> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        let name = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "upload".into());
+        let remote = remote_dir.join(name);
+        let opts = TransferOptions::default();
+        let cancel = CancellationToken::new();
+        if local.is_dir() {
+            self.manager
+                .upload_dir(sess.as_ref(), &local, &remote, &opts, None, cancel)
+                .await?;
+        } else {
+            self.manager
+                .upload_file(sess.as_ref(), &local, &remote, &opts, None, cancel)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Mounts a remote folder lazily (files download only when opened) and opens it in `editor`.
+    pub async fn mount_and_open_folder(
+        &self,
+        remote_dir: RemotePath,
+        editor: LocalEditor,
+    ) -> CoreResult<MountedFolderInfo> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        let label = remote_dir
+            .file_name()
+            .unwrap_or("remote")
+            .to_string();
+        let sess_trait: Arc<dyn ProtocolSession> = sess;
+        let mount = mount_remote_folder(sess_trait, remote_dir, label, None).await?;
+        open_path_in_editor(&editor, mount.mount_point())?;
+
+        let info = MountedFolderInfo {
+            id: mount.id,
+            label: mount.label.clone(),
+            remote_root: mount.remote_root.clone(),
+            mount_point: mount.mount_point.clone(),
+            port: mount.port,
+            metrics: mount.metrics_snapshot(),
+            recent_events: mount.recent_events(),
+        };
+        self.mounts.lock().unwrap().insert(mount.id, mount);
+        Ok(info)
+    }
+
+    /// Single-file edit: downloads to temp, launches `editor`, watches for saves, auto-uploads.
+    pub async fn edit_file_locally(
+        &self,
+        remote_file: RemotePath,
+        editor: LocalEditor,
+    ) -> CoreResult<EditorWatchInfo> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        let id = Uuid::new_v4();
+        let work_dir = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("MySftp")
+            .join("edits")
+            .join(id.to_string());
+
+        let sess_trait: Arc<dyn ProtocolSession> = sess;
+        let session_watch = ExternalEditorSession::start(
+            sess_trait.as_ref(),
+            &self.manager,
+            &remote_file,
+            &work_dir,
+        )
+        .await?;
+        let local_path = session_watch.local_path.clone();
+        open_path_in_editor(&editor, &local_path)?;
+
+        let info = EditorWatchInfo {
+            id,
+            remote_path: remote_file.clone(),
+            status: "已打开，保存即自动回传".to_string(),
+        };
+        let cancel = CancellationToken::new();
+        self.editor_watches
+            .lock()
+            .unwrap()
+            .insert(id, (info.clone(), cancel.clone()));
+
+        let watches_map = Arc::clone(&self.editor_watches);
+        let manager = Arc::clone(&self.manager);
+        self.rt.spawn(async move {
+            let _ = run_editor_watch_loop(session_watch, sess_trait, manager, cancel, move |ev| {
+                if let Ok(mut guard) = watches_map.lock()
+                    && let Some((w, _)) = guard.get_mut(&id)
+                {
+                    w.status = match ev {
+                        EditorSyncEvent::Uploaded { bytes, .. } => {
+                            format!("已回传 {bytes} B")
+                        }
+                        EditorSyncEvent::RemoteConflict { .. } => {
+                            "远端有冲突，已跳过自动覆盖".to_string()
+                        }
+                        EditorSyncEvent::Error(e) => format!("回传错误: {e}"),
+                    };
+                }
+            })
+            .await;
+        });
+
+        Ok(info)
+    }
+
+    pub fn mounted_folders_snapshot(&self) -> Vec<MountedFolderInfo> {
+        self.mounts
+            .lock()
+            .unwrap()
+            .values()
+            .map(|m| MountedFolderInfo {
+                id: m.id,
+                label: m.label.clone(),
+                remote_root: m.remote_root.clone(),
+                mount_point: m.mount_point.clone(),
+                port: m.port,
+                metrics: m.metrics_snapshot(),
+                recent_events: m.recent_events(),
+            })
+            .collect()
+    }
+
+    pub fn editor_watches_snapshot(&self) -> Vec<EditorWatchInfo> {
+        self.editor_watches
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(info, _)| info.clone())
+            .collect()
+    }
+
+    pub fn stop_editor_watch(&self, id: Uuid) {
+        if let Some((_, cancel)) = self.editor_watches.lock().unwrap().remove(&id) {
+            cancel.cancel();
+        }
+    }
+
+    pub async fn flush_mount(&self, id: Uuid) -> CoreResult<usize> {
+        let mount = {
+            let mut guard = self.mounts.lock().unwrap();
+            guard.remove(&id)
+        };
+        if let Some(m) = mount {
+            let res = m.flush_all().await;
+            self.mounts.lock().unwrap().insert(id, m);
+            res
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub async fn unmount_folder(&self, id: Uuid) -> CoreResult<()> {
+        let mount = self.mounts.lock().unwrap().remove(&id);
+        if let Some(m) = mount {
+            m.unmount().await?;
+        }
+        Ok(())
+    }
+
+    pub fn open_mount_in_editor(&self, id: Uuid, editor: &LocalEditor) -> CoreResult<()> {
+        let guard = self.mounts.lock().unwrap();
+        let mount = guard
+            .get(&id)
+            .ok_or_else(|| CoreError::NotFound("mount not found".into()))?;
+        open_path_in_editor(editor, mount.mount_point())
+    }
+
+    pub fn unmount_all_sync(&self) {
+        let mounts: Vec<LazyFolderMount> = {
+            let mut guard = self.mounts.lock().unwrap();
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        if mounts.is_empty() {
+            return;
+        }
+        self.rt.block_on(async {
+            for m in mounts {
+                let _ = m.unmount().await;
+            }
+        });
+    }
+
+    pub fn transfer_snapshots(&self) -> Vec<(TransferId, TransferState, TransferSnapshot)> {
+        self.manager.snapshot_all()
+    }
+
+    pub fn open_terminal_for_dir(&self, dir: &RemotePath) -> CoreResult<()> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        let args = sess.open_terminal_args(dir);
+        let cmd = format!("ssh {}", args.join(" "));
+        let apple_script = format!(
+            "tell application \"Terminal\" to do script \"{}\"\ntell application \"Terminal\" to activate",
+            cmd.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(apple_script)
+            .spawn()?;
+        Ok(())
+    }
+}
+
+fn resolve_keychain_creds(profile: &SftpProfile) -> AuthCredentials {
+    #[cfg(target_os = "macos")]
+    let cred_store = core_store::MacOsKeychainStore::default();
+    #[cfg(not(target_os = "macos"))]
+    let cred_store = core_store::MemoryCredentialStore::default();
+
+    let key = sftp_account_key(
+        &profile.host,
+        profile.port.unwrap_or(22),
+        profile.username.as_deref().unwrap_or(""),
+    );
+    let password = cred_store.get_password(&key).ok().flatten();
+    AuthCredentials {
+        password,
+        passphrase: None,
+    }
+}

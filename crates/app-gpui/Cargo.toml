@@ -1,0 +1,25 @@
+[package]
+name = "app-gpui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+core-pool.workspace = true
+core-proto.workspace = true
+core-store.workspace = true
+core-transfer.workspace = true
+core-vfs.workspace = true
+dirs.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+proto-sftp.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
