@@ -2845,6 +2845,7 @@ impl Render for MySftpApp {
             .flex_col()
             .bg(theme::bg_base())
             .text_color(theme::text_primary())
+            .font_family(".SystemUIFont")
             .child(self.render_toolbar(cx))
             .child(
                 div()
