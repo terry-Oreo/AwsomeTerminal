@@ -497,6 +497,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "chrono",
  "core-model",
  "core-proto",
  "core-store",
@@ -2364,6 +2365,7 @@ name = "sftp-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "core-model",
@@ -2377,6 +2379,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,25 @@
+[package]
+name = "core-transfer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+core-proto.workspace = true
+core-store.workspace = true
+hex.workspace = true
+md-5.workspace = true
+notify.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proto-sftp.workspace = true
+tempfile.workspace = true

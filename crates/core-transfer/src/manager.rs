@@ -1,0 +1,713 @@
+use chrono::Utc;
+use core_model::{
+    ChecksumAlgo, ConflictPolicy, CoreError, CoreResult, FileKind, RemotePath, TransferDirection,
+    TransferId, TransferOptions, TransferRecord, TransferState,
+};
+use core_proto::{
+    ChmodOptions, ConflictContext, ConflictResolution, InteractionHandler, ProtocolSession,
+    RateLimiter, TransferMetrics, TransferSnapshot,
+};
+use core_store::AppStore;
+use md5::Md5;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+struct ActiveTransfer {
+    metrics: Arc<TransferMetrics>,
+    cancel: CancellationToken,
+    record: Mutex<TransferRecord>,
+}
+
+/// Manages concurrent transfers, atomic `.part` download resume, conflict resolution,
+/// local checksum verification, and optional SQLite journal persistence.
+pub struct TransferManager {
+    concurrency: Arc<Semaphore>,
+    active: Mutex<HashMap<TransferId, Arc<ActiveTransfer>>>,
+    store: Option<Arc<AppStore>>,
+    interaction: Arc<dyn InteractionHandler>,
+}
+
+impl TransferManager {
+    pub fn new(
+        max_concurrent: usize,
+        store: Option<Arc<AppStore>>,
+        interaction: Arc<dyn InteractionHandler>,
+    ) -> Self {
+        Self {
+            concurrency: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            active: Mutex::new(HashMap::new()),
+            store,
+            interaction,
+        }
+    }
+
+    /// Snapshots all tracked transfers for 60/120Hz GPU UI polling without channel overhead.
+    pub fn snapshot_all(&self) -> Vec<(TransferId, TransferState, TransferSnapshot)> {
+        let guard = self.active.lock().expect("active mutex poisoned");
+        guard
+            .iter()
+            .map(|(id, item)| {
+                let state = item.record.lock().expect("rec mutex poisoned").state;
+                (*id, state, item.metrics.snapshot())
+            })
+            .collect()
+    }
+
+    pub fn snapshot(&self, id: TransferId) -> Option<(TransferState, TransferSnapshot)> {
+        let guard = self.active.lock().expect("active mutex poisoned");
+        guard.get(&id).map(|item| {
+            let state = item.record.lock().expect("rec mutex poisoned").state;
+            (state, item.metrics.snapshot())
+        })
+    }
+
+    pub fn cancel(&self, id: TransferId) -> bool {
+        let guard = self.active.lock().expect("active mutex poisoned");
+        if let Some(item) = guard.get(&id) {
+            item.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn download_file(
+        &self,
+        session: &dyn ProtocolSession,
+        remote: &RemotePath,
+        local: &Path,
+        options: &TransferOptions,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+    ) -> CoreResult<TransferRecord> {
+        let _permit = Arc::clone(&self.concurrency)
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::Cancelled)?;
+
+        let remote_entry = session.stat(remote).await?;
+        let remote_size = remote_entry.metadata.size.unwrap_or(0);
+        let id = Uuid::new_v4();
+        let metrics = Arc::new(TransferMetrics::new(remote_size));
+        let now = Utc::now();
+
+        let mut target_local = local.to_path_buf();
+        let part_path = part_file_path(&target_local);
+
+        let mut offset = 0u64;
+        if target_local.exists() {
+            let local_meta = std::fs::metadata(&target_local)?;
+            let local_size = local_meta.len();
+            let local_mtime = local_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            let remote_mtime = remote_entry.metadata.mtime.map(|dt| dt.timestamp());
+
+            let resolution = self
+                .resolve_policy(
+                    options.conflict_policy,
+                    ConflictContext {
+                        local_path: target_local.clone(),
+                        remote_path: remote.clone(),
+                        local_size: Some(local_size),
+                        remote_size: Some(remote_size),
+                        local_mtime,
+                        remote_mtime,
+                    },
+                )
+                .await?;
+
+            match resolution {
+                ConflictResolution::Skip => {
+                    return Ok(self.finish_record(
+                        id,
+                        TransferDirection::Download,
+                        TransferState::Completed,
+                        target_local,
+                        remote.clone(),
+                        remote_size,
+                        0,
+                        None,
+                        now,
+                    ));
+                }
+                ConflictResolution::Cancel => return Err(CoreError::Cancelled),
+                ConflictResolution::Rename => {
+                    target_local = unique_local_path(&target_local);
+                }
+                ConflictResolution::Resume => {
+                    if part_path.exists() {
+                        offset = std::fs::metadata(&part_path)?.len().min(remote_size);
+                    } else if local_size < remote_size {
+                        std::fs::copy(&target_local, &part_path)?;
+                        offset = local_size;
+                    }
+                }
+                ConflictResolution::Overwrite => {}
+            }
+        } else if options.conflict_policy == ConflictPolicy::Resume && part_path.exists() {
+            offset = std::fs::metadata(&part_path)?.len().min(remote_size);
+        }
+
+        let active_part = if target_local != local {
+            part_file_path(&target_local)
+        } else {
+            part_path
+        };
+
+        let record = TransferRecord {
+            id,
+            bookmark_id: None,
+            direction: TransferDirection::Download,
+            state: TransferState::Running,
+            local_path: target_local.clone(),
+            remote_path: remote.clone(),
+            total_bytes: remote_size,
+            transferred_bytes: offset,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.register_active(id, Arc::clone(&metrics), cancel.clone(), record);
+
+        let dl_res = session
+            .download_to_file(
+                remote,
+                &active_part,
+                offset,
+                Arc::clone(&metrics),
+                limiter,
+                cancel.clone(),
+            )
+            .await;
+
+        let transferred = match dl_res {
+            Ok(n) => offset + n,
+            Err(err) => {
+                let state = if matches!(err, CoreError::Cancelled) {
+                    TransferState::Cancelled
+                } else {
+                    TransferState::Failed
+                };
+                let snap = metrics.snapshot();
+                self.update_active_state(id, state, snap.bytes_transferred, Some(err.to_string()));
+                return Err(err);
+            }
+        };
+
+        if let Some(algo) = options.verify_checksum {
+            let expected = session.checksum(remote, algo).await?;
+            let actual = compute_local_checksum(&active_part, algo)?;
+            if actual != expected {
+                let msg = format!("checksum mismatch ({algo:?}): expected {expected}, got {actual}");
+                self.update_active_state(id, TransferState::Failed, transferred, Some(msg.clone()));
+                return Err(CoreError::Protocol(msg));
+            }
+        }
+
+        if target_local.exists() {
+            let _ = std::fs::remove_file(&target_local);
+        }
+        std::fs::rename(&active_part, &target_local)?;
+
+        if options.preserve_permissions {
+            #[cfg(unix)]
+            if let Some(perms) = remote_entry.metadata.permissions {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &target_local,
+                    std::fs::Permissions::from_mode(perms.mode_bits()),
+                );
+            }
+        }
+
+        let final_rec = self.finish_record(
+            id,
+            TransferDirection::Download,
+            TransferState::Completed,
+            target_local,
+            remote.clone(),
+            remote_size,
+            transferred,
+            None,
+            now,
+        );
+        Ok(final_rec)
+    }
+
+    pub async fn upload_file(
+        &self,
+        session: &dyn ProtocolSession,
+        local: &Path,
+        remote: &RemotePath,
+        options: &TransferOptions,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+    ) -> CoreResult<TransferRecord> {
+        let _permit = Arc::clone(&self.concurrency)
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::Cancelled)?;
+
+        let local_meta = std::fs::metadata(local)?;
+        let local_size = local_meta.len();
+        let id = Uuid::new_v4();
+        let metrics = Arc::new(TransferMetrics::new(local_size));
+        let now = Utc::now();
+
+        let mut target_remote = remote.clone();
+        let mut offset = 0u64;
+
+        if session.exists(&target_remote).await? {
+            let remote_entry = session.stat(&target_remote).await?;
+            let remote_size = remote_entry.metadata.size.unwrap_or(0);
+            let local_mtime = local_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            let remote_mtime = remote_entry.metadata.mtime.map(|dt| dt.timestamp());
+
+            let resolution = self
+                .resolve_policy(
+                    options.conflict_policy,
+                    ConflictContext {
+                        local_path: local.to_path_buf(),
+                        remote_path: target_remote.clone(),
+                        local_size: Some(local_size),
+                        remote_size: Some(remote_size),
+                        local_mtime,
+                        remote_mtime,
+                    },
+                )
+                .await?;
+
+            match resolution {
+                ConflictResolution::Skip => {
+                    return Ok(self.finish_record(
+                        id,
+                        TransferDirection::Upload,
+                        TransferState::Completed,
+                        local.to_path_buf(),
+                        target_remote,
+                        local_size,
+                        0,
+                        None,
+                        now,
+                    ));
+                }
+                ConflictResolution::Cancel => return Err(CoreError::Cancelled),
+                ConflictResolution::Rename => {
+                    target_remote = unique_remote_path(session, &target_remote).await?;
+                }
+                ConflictResolution::Resume => {
+                    if remote_size < local_size {
+                        offset = remote_size;
+                    } else if remote_size == local_size {
+                        return Ok(self.finish_record(
+                            id,
+                            TransferDirection::Upload,
+                            TransferState::Completed,
+                            local.to_path_buf(),
+                            target_remote,
+                            local_size,
+                            local_size,
+                            None,
+                            now,
+                        ));
+                    }
+                }
+                ConflictResolution::Overwrite => {}
+            }
+        }
+
+        if let Some(parent) = target_remote.parent() {
+            if !parent.is_root() && parent.as_str() != "." {
+                session.mkdir_all(&parent, None).await?;
+            }
+        }
+
+        let mode = if options.preserve_permissions {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                Some(local_meta.permissions().mode() & 0o7777)
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        } else {
+            None
+        };
+
+        let record = TransferRecord {
+            id,
+            bookmark_id: None,
+            direction: TransferDirection::Upload,
+            state: TransferState::Running,
+            local_path: local.to_path_buf(),
+            remote_path: target_remote.clone(),
+            total_bytes: local_size,
+            transferred_bytes: offset,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.register_active(id, Arc::clone(&metrics), cancel.clone(), record);
+
+        let ul_res = session
+            .upload_from_file(
+                local,
+                &target_remote,
+                offset,
+                mode,
+                Arc::clone(&metrics),
+                limiter,
+                cancel,
+            )
+            .await;
+
+        let transferred = match ul_res {
+            Ok(n) => offset + n,
+            Err(err) => {
+                let state = if matches!(err, CoreError::Cancelled) {
+                    TransferState::Cancelled
+                } else {
+                    TransferState::Failed
+                };
+                let snap = metrics.snapshot();
+                self.update_active_state(id, state, snap.bytes_transferred, Some(err.to_string()));
+                return Err(err);
+            }
+        };
+
+        if let Some(m) = mode {
+            let _ = session.chmod(&target_remote, ChmodOptions::single(m)).await;
+        }
+        if options.preserve_timestamps {
+            if let Ok(mtime) = local_meta.modified() {
+                if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                    let _ = session
+                        .set_timestamps(&target_remote, None, Some(dur.as_secs() as i64))
+                        .await;
+                }
+            }
+        }
+
+        if let Some(algo) = options.verify_checksum {
+            let expected = compute_local_checksum(local, algo)?;
+            let actual = session.checksum(&target_remote, algo).await?;
+            if actual != expected {
+                let msg = format!("upload checksum mismatch ({algo:?}): expected {expected}, got {actual}");
+                self.update_active_state(id, TransferState::Failed, transferred, Some(msg.clone()));
+                return Err(CoreError::Protocol(msg));
+            }
+        }
+
+        Ok(self.finish_record(
+            id,
+            TransferDirection::Upload,
+            TransferState::Completed,
+            local.to_path_buf(),
+            target_remote,
+            local_size,
+            transferred,
+            None,
+            now,
+        ))
+    }
+
+    pub async fn download_dir(
+        &self,
+        session: &dyn ProtocolSession,
+        remote_dir: &RemotePath,
+        local_dir: &Path,
+        options: &TransferOptions,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+    ) -> CoreResult<Vec<TransferRecord>> {
+        tokio::fs::create_dir_all(local_dir).await?;
+        let mut records = Vec::new();
+        let mut stack = vec![(remote_dir.clone(), local_dir.to_path_buf())];
+
+        while let Some((r_dir, l_dir)) = stack.pop() {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let mut rx = session.list_stream(&r_dir, 128).await?;
+            while let Some(batch) = rx.recv().await {
+                for entry in batch? {
+                    let l_child = l_dir.join(&entry.name);
+                    if entry.is_dir_or_link_to_dir() {
+                        tokio::fs::create_dir_all(&l_child).await?;
+                        stack.push((entry.path, l_child));
+                    } else if entry.kind == FileKind::File || entry.kind == FileKind::Symlink {
+                        let rec = self
+                            .download_file(
+                                session,
+                                &entry.path,
+                                &l_child,
+                                options,
+                                limiter.clone(),
+                                cancel.clone(),
+                            )
+                            .await?;
+                        records.push(rec);
+                    }
+                }
+            }
+        }
+
+        Ok(records)
+    }
+
+    pub async fn upload_dir(
+        &self,
+        session: &dyn ProtocolSession,
+        local_dir: &Path,
+        remote_dir: &RemotePath,
+        options: &TransferOptions,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+    ) -> CoreResult<Vec<TransferRecord>> {
+        session.mkdir_all(remote_dir, None).await?;
+        let mut records = Vec::new();
+        let mut stack = vec![(local_dir.to_path_buf(), remote_dir.clone())];
+
+        while let Some((l_dir, r_dir)) = stack.pop() {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            for item in std::fs::read_dir(&l_dir)? {
+                let item = item?;
+                let name = item.file_name().to_string_lossy().into_owned();
+                let l_path = item.path();
+                let r_path = r_dir.join(&name);
+                let ft = item.file_type()?;
+                if ft.is_dir() {
+                    session.mkdir_all(&r_path, None).await?;
+                    stack.push((l_path, r_path));
+                } else if ft.is_file() {
+                    let rec = self
+                        .upload_file(
+                            session,
+                            &l_path,
+                            &r_path,
+                            options,
+                            limiter.clone(),
+                            cancel.clone(),
+                        )
+                        .await?;
+                    records.push(rec);
+                }
+            }
+        }
+
+        Ok(records)
+    }
+
+    async fn resolve_policy(
+        &self,
+        policy: ConflictPolicy,
+        ctx: ConflictContext,
+    ) -> CoreResult<ConflictResolution> {
+        match policy {
+            ConflictPolicy::Overwrite => Ok(ConflictResolution::Overwrite),
+            ConflictPolicy::Resume => Ok(ConflictResolution::Resume),
+            ConflictPolicy::Skip => Ok(ConflictResolution::Skip),
+            ConflictPolicy::Rename => Ok(ConflictResolution::Rename),
+            ConflictPolicy::CompareSize => {
+                if ctx.local_size == ctx.remote_size {
+                    Ok(ConflictResolution::Skip)
+                } else {
+                    Ok(ConflictResolution::Overwrite)
+                }
+            }
+            ConflictPolicy::CompareNewer => {
+                // Skip if destination is at least as new as source; caller context handles direction.
+                match (ctx.local_mtime, ctx.remote_mtime) {
+                    (Some(l), Some(r)) if l == r && ctx.local_size == ctx.remote_size => {
+                        Ok(ConflictResolution::Skip)
+                    }
+                    _ => Ok(ConflictResolution::Overwrite),
+                }
+            }
+            ConflictPolicy::Ask => self.interaction.resolve_conflict(ctx).await,
+        }
+    }
+
+    fn register_active(
+        &self,
+        id: TransferId,
+        metrics: Arc<TransferMetrics>,
+        cancel: CancellationToken,
+        record: TransferRecord,
+    ) {
+        if let Some(store) = &self.store {
+            let _ = store.upsert_transfer(&record);
+        }
+        let item = Arc::new(ActiveTransfer {
+            metrics,
+            cancel,
+            record: Mutex::new(record),
+        });
+        let mut guard = self.active.lock().expect("active mutex poisoned");
+        guard.insert(id, item);
+    }
+
+    fn update_active_state(
+        &self,
+        id: TransferId,
+        state: TransferState,
+        transferred: u64,
+        error: Option<String>,
+    ) {
+        let updated_rec = {
+            let guard = self.active.lock().expect("active mutex poisoned");
+            guard.get(&id).map(|item| {
+                let mut rec = item.record.lock().expect("rec mutex poisoned");
+                rec.state = state;
+                rec.transferred_bytes = transferred;
+                rec.error = error;
+                rec.updated_at = Utc::now();
+                rec.clone()
+            })
+        };
+        if let (Some(store), Some(rec)) = (&self.store, updated_rec) {
+            let _ = store.upsert_transfer(&rec);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_record(
+        &self,
+        id: TransferId,
+        direction: TransferDirection,
+        state: TransferState,
+        local_path: PathBuf,
+        remote_path: RemotePath,
+        total_bytes: u64,
+        transferred_bytes: u64,
+        error: Option<String>,
+        created_at: chrono::DateTime<Utc>,
+    ) -> TransferRecord {
+        let rec = TransferRecord {
+            id,
+            bookmark_id: None,
+            direction,
+            state,
+            local_path,
+            remote_path,
+            total_bytes,
+            transferred_bytes,
+            error: error.clone(),
+            created_at,
+            updated_at: Utc::now(),
+        };
+        if let Some(store) = &self.store {
+            let _ = store.upsert_transfer(&rec);
+        }
+        self.update_active_state(id, state, transferred_bytes, error);
+        rec
+    }
+}
+
+pub fn part_file_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| format!("{}.mysftp.part", n.to_string_lossy()))
+        .unwrap_or_else(|| "download.mysftp.part".into());
+    dest.with_file_name(name)
+}
+
+fn unique_local_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+    for i in 1..10000 {
+        let candidate_name = match &ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let candidate = path.with_file_name(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.with_file_name(format!("{stem}-{}", Uuid::new_v4()))
+}
+
+async fn unique_remote_path(
+    session: &dyn ProtocolSession,
+    path: &RemotePath,
+) -> CoreResult<RemotePath> {
+    let name = path.file_name().unwrap_or("file");
+    let parent = path.parent().unwrap_or_else(RemotePath::root);
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (name, None),
+    };
+    for i in 1..10000 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let candidate = parent.join(candidate_name);
+        if !session.exists(&candidate).await? {
+            return Ok(candidate);
+        }
+    }
+    Ok(parent.join(format!("{stem}-{}", Uuid::new_v4())))
+}
+
+pub fn compute_local_checksum(path: &Path, algo: ChecksumAlgo) -> CoreResult<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    match algo {
+        ChecksumAlgo::Sha256 => {
+            let mut h = Sha256::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+            Ok(hex::encode(h.finalize()))
+        }
+        ChecksumAlgo::Sha1 => {
+            let mut h = Sha1::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+            Ok(hex::encode(h.finalize()))
+        }
+        ChecksumAlgo::Md5 => {
+            let mut h = Md5::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+            Ok(hex::encode(h.finalize()))
+        }
+    }
+}
