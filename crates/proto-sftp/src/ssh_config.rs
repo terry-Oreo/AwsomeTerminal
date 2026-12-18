@@ -1,0 +1,358 @@
+use core_model::{CoreError, CoreResult, SftpProfile};
+use ssh2_config::{ParseRule, SshConfig};
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A parsed hop from `ProxyJump` (`[user@]host[:port]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpHop {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl JumpHop {
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err(CoreError::Config("empty ProxyJump hop".into()));
+        }
+        let (user, host_port) = match s.split_once('@') {
+            Some((u, hp)) => (Some(u.to_string()), hp),
+            None => (None, s),
+        };
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            let (h, p_part) = rest
+                .split_once(']')
+                .ok_or_else(|| CoreError::Config(format!("invalid IPv6 hop: {raw}")))?;
+            let port = if let Some(p_str) = p_part.strip_prefix(':') {
+                Some(
+                    p_str
+                        .parse::<u16>()
+                        .map_err(|_| CoreError::Config(format!("invalid jump port: {raw}")))?,
+                )
+            } else {
+                None
+            };
+            (h.to_string(), port)
+        } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+            let port = p_str
+                .parse::<u16>()
+                .map_err(|_| CoreError::Config(format!("invalid jump port: {raw}")))?;
+            (h.to_string(), Some(port))
+        } else {
+            (host_port.to_string(), None)
+        };
+        Ok(Self { user, host, port })
+    }
+}
+
+/// Fully resolved SFTP connection configuration after merging `SftpProfile` with `~/.ssh/config`.
+#[derive(Debug, Clone)]
+pub struct ResolvedSftpConfig {
+    pub original_host: String,
+    pub hostname: String,
+    pub port: u16,
+    pub username: String,
+    pub default_path: Option<String>,
+    pub identity_files: Vec<PathBuf>,
+    pub identities_only: bool,
+    pub use_ssh_agent: bool,
+    pub identity_agent: Option<String>,
+    pub proxy_jump: Vec<JumpHop>,
+    pub proxy_command: Option<String>,
+    pub preferred_auths: Vec<String>,
+    pub known_hosts_path: PathBuf,
+    pub connect_timeout: Duration,
+    pub keepalive_interval: Option<Duration>,
+    pub keepalive_max: usize,
+    pub compression: bool,
+    pub pipeline_depth: usize,
+    pub chunk_size: usize,
+    pub max_connections: usize,
+    pub bandwidth_limit_up_bps: Option<u64>,
+    pub bandwidth_limit_down_bps: Option<u64>,
+    pub follow_symlinks: bool,
+    pub ssh_config_path: Option<PathBuf>,
+}
+
+impl ResolvedSftpConfig {
+    pub fn from_profile(profile: &SftpProfile) -> CoreResult<Self> {
+        let ssh_cfg = if profile.use_ssh_config {
+            load_ssh_config(profile.ssh_config_path.as_deref())?
+        } else {
+            None
+        };
+
+        let params = ssh_cfg.as_ref().map(|c| c.query(&profile.host));
+
+        let hostname = params
+            .as_ref()
+            .and_then(|p| p.host_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| profile.host.clone());
+
+        let port = profile
+            .port
+            .or_else(|| params.as_ref().and_then(|p| p.port))
+            .unwrap_or(22);
+
+        let username = profile
+            .username
+            .clone()
+            .filter(|u| !u.is_empty())
+            .or_else(|| params.as_ref().and_then(|p| p.user.clone()))
+            .or_else(|| std::env::var("USER").ok())
+            .or_else(|| std::env::var("USERNAME").ok())
+            .unwrap_or_else(|| "root".to_string());
+
+        let mut identity_files = Vec::new();
+        if let Some(explicit) = &profile.identity_file {
+            identity_files.push(expand_tilde(explicit));
+        }
+        if let Some(cfg_files) = params.as_ref().and_then(|p| p.identity_file.as_ref()) {
+            for f in cfg_files {
+                let expanded = expand_tilde(f);
+                if !identity_files.contains(&expanded) {
+                    identity_files.push(expanded);
+                }
+            }
+        }
+
+        let identities_only = profile.identities_only
+            || params
+                .as_ref()
+                .and_then(|p| p.identities_only)
+                .unwrap_or(false);
+
+        if !identities_only {
+            for default_name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+                if let Some(home) = dirs::home_dir() {
+                    let candidate = home.join(".ssh").join(default_name);
+                    if candidate.exists() && !identity_files.contains(&candidate) {
+                        identity_files.push(candidate);
+                    }
+                }
+            }
+        }
+
+        let identity_agent = params
+            .as_ref()
+            .and_then(|p| p.identity_agent.clone())
+            .map(|s| expand_tilde_str(&s))
+            .or_else(|| std::env::var("SSH_AUTH_SOCK").ok());
+
+        let use_ssh_agent = profile.use_ssh_agent
+            && !matches!(identity_agent.as_deref(), Some("none") | Some("NONE"));
+
+        let mut proxy_jump = Vec::new();
+        if let Some(pj) = &profile.proxy_jump {
+            for item in pj.split(',') {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                    proxy_jump.push(JumpHop::parse(trimmed)?);
+                }
+            }
+        } else if let Some(cfg_pj) = params.as_ref().and_then(|p| p.proxy_jump.as_ref()) {
+            for entry in cfg_pj {
+                for item in entry.split(',') {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                        proxy_jump.push(JumpHop::parse(trimmed)?);
+                    }
+                }
+            }
+        }
+
+        let proxy_command = profile
+            .proxy_command
+            .clone()
+            .or_else(|| params.as_ref().and_then(|p| p.proxy_command.clone()))
+            .filter(|c| !c.eq_ignore_ascii_case("none") && !c.trim().is_empty());
+
+        let preferred_auths = if !profile.preferred_auths.is_empty() {
+            profile.preferred_auths.clone()
+        } else if let Some(pref) = params
+            .as_ref()
+            .and_then(|p| p.preferred_authentications.as_ref())
+        {
+            pref.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            vec![
+                "publickey".to_string(),
+                "keyboard-interactive".to_string(),
+                "password".to_string(),
+            ]
+        };
+
+        let known_hosts_path = profile
+            .known_hosts_path
+            .as_ref()
+            .map(|p| expand_tilde(p))
+            .or_else(|| {
+                params
+                    .as_ref()
+                    .and_then(|p| p.user_known_hosts_file.as_ref())
+                    .and_then(|v| v.first())
+                    .map(|s| PathBuf::from(expand_tilde_str(s)))
+            })
+            .unwrap_or_else(default_known_hosts_path);
+
+        let connect_timeout = params
+            .as_ref()
+            .and_then(|p| p.connect_timeout)
+            .unwrap_or_else(|| Duration::from_secs(profile.connect_timeout_secs.max(1)));
+
+        let keepalive_interval = params
+            .as_ref()
+            .and_then(|p| p.server_alive_interval)
+            .or_else(|| {
+                (profile.keepalive_interval_secs > 0)
+                    .then(|| Duration::from_secs(profile.keepalive_interval_secs))
+            });
+
+        let keepalive_max = params
+            .as_ref()
+            .and_then(|p| p.server_alive_count_max)
+            .unwrap_or(3);
+
+        let compression = params
+            .as_ref()
+            .and_then(|p| p.compression)
+            .unwrap_or(false);
+
+        Ok(Self {
+            original_host: profile.host.clone(),
+            hostname,
+            port,
+            username,
+            default_path: profile.default_path.clone(),
+            identity_files,
+            identities_only,
+            use_ssh_agent,
+            identity_agent,
+            proxy_jump,
+            proxy_command,
+            preferred_auths,
+            known_hosts_path,
+            connect_timeout,
+            keepalive_interval,
+            keepalive_max,
+            compression,
+            pipeline_depth: profile.pipeline_depth.clamp(1, 128),
+            chunk_size: profile.chunk_size.clamp(4096, 256 * 1024),
+            max_connections: profile.max_connections.max(1),
+            bandwidth_limit_up_bps: profile.bandwidth_limit_up_bps,
+            bandwidth_limit_down_bps: profile.bandwidth_limit_down_bps,
+            follow_symlinks: profile.follow_symlinks,
+            ssh_config_path: profile.ssh_config_path.clone(),
+        })
+    }
+
+    /// Creates a `ResolvedSftpConfig` for an intermediate `ProxyJump` hop, respecting `~/.ssh/config`.
+    pub fn for_jump_hop(&self, hop: &JumpHop) -> CoreResult<Self> {
+        let mut hop_profile = SftpProfile::new(&hop.host);
+        hop_profile.port = hop.port;
+        hop_profile.username = hop.user.clone();
+        hop_profile.known_hosts_path = Some(self.known_hosts_path.clone());
+        hop_profile.ssh_config_path = self.ssh_config_path.clone();
+        hop_profile.use_ssh_agent = self.use_ssh_agent;
+        hop_profile.connect_timeout_secs = self.connect_timeout.as_secs().max(1);
+        Self::from_profile(&hop_profile)
+    }
+}
+
+fn load_ssh_config(override_path: Option<&Path>) -> CoreResult<Option<SshConfig>> {
+    let path = match override_path {
+        Some(p) => {
+            if !p.exists() {
+                return Err(CoreError::Config(format!(
+                    "ssh config not found: {}",
+                    p.display()
+                )));
+            }
+            p.to_path_buf()
+        }
+        None => {
+            let Some(home) = dirs::home_dir() else {
+                return Ok(None);
+            };
+            let p = home.join(".ssh").join("config");
+            if !p.exists() {
+                return Ok(None);
+            }
+            p
+        }
+    };
+
+    let file = File::open(&path)?;
+    let mut reader = BufReader::new(file);
+    let cfg = SshConfig::default()
+        .parse(&mut reader, ParseRule::ALLOW_UNKNOWN_FIELDS)
+        .map_err(|e| CoreError::Config(format!("failed to parse {}: {e}", path.display())))?;
+    Ok(Some(cfg))
+}
+
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    PathBuf::from(expand_tilde_str(&s))
+}
+
+pub fn expand_tilde_str(s: &str) -> String {
+    if s == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home.to_string_lossy().into_owned();
+        }
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    s.to_string()
+}
+
+pub fn default_known_hosts_path() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".ssh")
+        .join("known_hosts")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn resolves_ssh_config_alias_and_jump() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            "Host prod-alias\n  HostName 10.20.30.40\n  Port 2222\n  User deploy\n  IdentityFile ~/.ssh/id_prod\n  IdentitiesOnly yes\n  ProxyJump bastion@jump.internal:2200\n  PreferredAuthentications publickey,password\n"
+        )
+        .unwrap();
+
+        let mut profile = SftpProfile::new("prod-alias");
+        profile.ssh_config_path = Some(f.path().to_path_buf());
+        let resolved = ResolvedSftpConfig::from_profile(&profile).unwrap();
+
+        assert_eq!(resolved.hostname, "10.20.30.40");
+        assert_eq!(resolved.port, 2222);
+        assert_eq!(resolved.username, "deploy");
+        assert!(resolved.identities_only);
+        assert_eq!(resolved.proxy_jump.len(), 1);
+        assert_eq!(resolved.proxy_jump[0].host, "jump.internal");
+        assert_eq!(resolved.proxy_jump[0].port, Some(2200));
+        assert_eq!(resolved.proxy_jump[0].user.as_deref(), Some("bastion"));
+        assert_eq!(
+            resolved.preferred_auths,
+            vec!["publickey".to_string(), "password".to_string()]
+        );
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "core-model"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

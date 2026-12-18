@@ -1,0 +1,11 @@
+[package]
+name = "core-proto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+core-model.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
