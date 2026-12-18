@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn shell_quote_escapes_injection() {
-        let p = RemotePath::new("/tmp/a'b; rm -rf /");
-        assert_eq!(p.shell_quote(), "'/tmp/a'\\''b; rm -rf /'");
+        let p = RemotePath::new("/tmp/a'b; rm -rf /etc");
+        assert_eq!(p.shell_quote(), "'/tmp/a'\\''b; rm -rf /etc'");
     }
 }

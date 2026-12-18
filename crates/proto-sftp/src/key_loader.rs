@@ -22,7 +22,7 @@ pub async fn load_identity(
 
     let key = match decode_secret_key(&content, None) {
         Ok(k) => k,
-        Err(err) if is_encrypted_err(&err) => {
+        Err(err) if is_encrypted_err(&err) || looks_encrypted(&content) => {
             if let Some(pass) = preset_passphrase {
                 match decode_secret_key(&content, Some(pass)) {
                     Ok(k) => k,
@@ -72,6 +72,17 @@ pub async fn load_identity(
 fn is_encrypted_err(err: &russh::keys::Error) -> bool {
     matches!(
         err,
-        russh::keys::Error::KeyIsEncrypted | russh::keys::Error::SshKey(russh::keys::ssh_key::Error::Encrypted)
+        russh::keys::Error::KeyIsEncrypted
+            | russh::keys::Error::SshKey(russh::keys::ssh_key::Error::Encrypted)
     ) || err.to_string().to_lowercase().contains("encrypted")
+}
+
+fn looks_encrypted(content: &str) -> bool {
+    content.contains("BEGIN ENCRYPTED PRIVATE KEY")
+        || content.contains("Proc-Type: 4,ENCRYPTED")
+        || content.contains("DEK-Info:")
+        || (content.contains("PuTTY-User-Key-File-")
+            && content
+                .lines()
+                .any(|l| l.starts_with("Encryption:") && !l.trim().ends_with("none")))
 }
