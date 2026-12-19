@@ -7,6 +7,12 @@ case "$profile" in
     release) cargo build --locked --release -p app-gpui ;;
     *) echo 'Usage: scripts/build-macos.sh [debug|release]' >&2; exit 2 ;;
 esac
+version=${APP_VERSION:-$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{print $2; exit}' Cargo.toml)}
+version=${version#v}
+if [ -z "$version" ]; then
+    echo "Failed to determine app version" >&2
+    exit 1
+fi
 target=${CARGO_TARGET_DIR:-target}
 bundle="$target/OreoTerm.app"
 rm -rf "$target/MySftp.app"
@@ -18,7 +24,7 @@ if [ ! -f "ui-design/icon/AppIcon.icns" ]; then
     exit 1
 fi
 cp "ui-design/icon/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
-cat > "$bundle/Contents/Info.plist" <<'PLIST'
+cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -29,7 +35,7 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
