@@ -43,6 +43,7 @@ pub struct Preferences {
     selected: usize,
     shortcuts: Shortcuts,
     pub restore: bool,
+    pub debug_mode: bool,
 }
 
 struct Pane {
@@ -82,6 +83,7 @@ pub struct Workspace {
     files: Vec<Entity<MySftpApp>>,
     file_index: usize,
     activity: Option<Entity<Activity>>,
+    debug: Option<Entity<crate::debug::DebugMonitor>>,
     settings: Option<Settings>,
     show_files: bool,
     prefs: Preferences,
@@ -145,6 +147,7 @@ enum Action {
     Close,
     Files,
     Progress,
+    DebugMode,
     Settings,
     Toggle,
     Blur,
@@ -169,6 +172,7 @@ impl Workspace {
             files: Vec::new(),
             file_index: 0,
             activity: None,
+            debug: None,
             settings: None,
             show_files: false,
             tabs: vec![],
@@ -206,6 +210,7 @@ impl Workspace {
             this.checkpoint(window);
         }
         this.prefs.apply(window);
+        this.sync_debug_monitor(window, cx);
         cx.observe_window_bounds(window, |s, w, cx| {
             s.checkpoint(w);
             cx.notify();
@@ -382,7 +387,7 @@ impl Workspace {
                                             auto_profile = matched;
                                         }
                                     }
-                                    None if !t.starts_with("MySftp/") => {
+                                    None if !t.starts_with("OreoTerm/") && !t.starts_with("MySftp/") => {
                                         s.tabs[tab_idx].panes[pane_idx].title =
                                             t.chars().filter(|c| !c.is_control()).take(80).collect();
                                     }
@@ -424,8 +429,9 @@ impl Workspace {
                             "命令已完成 (退出码 {code} · {}s): {cmd}",
                             dur.as_secs()
                         );
+                        tracing::info!(target: "app_gpui::terminal", exit_code = code, secs = dur.as_secs(), "command finished: {cmd}");
                         s.error = Some(msg.clone());
-                        send_macos_notification("MySftp", &msg);
+                        send_macos_notification("OreoTerm", &msg);
                     }
                     if !s.show_files && tab_idx == s.active {
                         cx.notify();
@@ -461,8 +467,39 @@ impl Workspace {
 
     fn save(&mut self) {
         if let Err(e) = self.prefs.save() {
+            tracing::error!(target: "app_gpui", "failed to save terminal settings: {e}");
             self.error = Some(format!("无法保存终端设置 · {e}"));
         }
+    }
+
+    fn sync_debug_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.debug_mode {
+            if self.debug.is_none() {
+                let mon = cx.new(crate::debug::DebugMonitor::new);
+                cx.observe(&mon, |_, _, cx| cx.notify()).detach();
+                cx.subscribe_in(
+                    &mon,
+                    window,
+                    |s, _, event: &crate::debug::DebugMonitorEvent, w, cx| match event {
+                        crate::debug::DebugMonitorEvent::DisableDebug => {
+                            if s.prefs.debug_mode {
+                                s.action(Action::DebugMode, w, cx);
+                            }
+                        }
+                    },
+                )
+                .detach();
+                self.debug = Some(mon);
+            }
+        } else {
+            self.debug = None;
+        }
+    }
+
+    pub(super) fn debug_search_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.debug
+            .as_ref()
+            .is_some_and(|d| d.read(cx).search_focused(window, cx))
     }
 
     fn backend(&mut self, cx: &mut Context<Self>) -> Option<Arc<BackendBridge>> {
@@ -471,10 +508,12 @@ impl Workspace {
         }
         match BackendBridge::new() {
             Ok(bridge) => {
+                tracing::info!(target: "app_gpui", "backend bridge initialized");
                 let _ = self.bridge.set(bridge.clone());
                 Some(bridge)
             }
             Err(e) => {
+                tracing::error!(target: "app_gpui", "backend bridge init failed: {e}");
                 self.error = Some(format!("文件传输初始化失败 · {e}"));
                 cx.notify();
                 None
@@ -673,6 +712,7 @@ impl Workspace {
                 | Action::Mix(_)
                 | Action::Fit
                 | Action::Restore
+                | Action::DebugMode
         );
         match action {
             Action::Profile(index) => {
@@ -822,6 +862,15 @@ impl Workspace {
                 self.prefs.opacity = self.prefs.opacity.saturating_add_signed(d).min(100)
             }
             Action::Restore => self.toggle_restore(),
+            Action::DebugMode => {
+                self.prefs.debug_mode = !self.prefs.debug_mode;
+                self.sync_debug_monitor(window, cx);
+                tracing::info!(
+                    target: "app_gpui",
+                    enabled = self.prefs.debug_mode,
+                    "debug mode toggled"
+                );
+            }
             Action::Maximize => {
                 self.maximized = !self.maximized;
                 self.settings = None;
@@ -839,6 +888,7 @@ impl Workspace {
                         .active_remote_cwd()
                         .map(|d| d.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "/".into());
+                    tracing::info!(target: "app_gpui", host = %remote.host, path = %dir, "opening remote path in file browser");
                     let Some(bridge) = self.backend(cx) else {
                         return;
                     };
@@ -905,6 +955,7 @@ impl Workspace {
             Action::Tab | Action::Restart(_) | Action::Ssh(..) | Action::Split(_) => {
                 match self.open_pane(&action, None, cx) {
                     Ok(pane) => {
+                        tracing::debug!(target: "app_gpui::terminal", pane_id = pane.id, title = %pane.title, "opened terminal pane");
                         self.maximized = false;
                         self.show_files = false;
                         self.settings = None;
@@ -930,7 +981,10 @@ impl Workspace {
                             });
                         }
                     }
-                    Err(e) => self.error = Some(format!("Shell 启动失败 · {e}")),
+                    Err(e) => {
+                        tracing::error!(target: "app_gpui::terminal", "shell launch failed: {e}");
+                        self.error = Some(format!("Shell 启动失败 · {e}"));
+                    }
                 }
             }
             Action::Select(n) => {
@@ -942,7 +996,9 @@ impl Workspace {
             Action::Close => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     self.maximized = false;
-                    tab.panes.remove(tab.active).session.close();
+                    let removed = tab.panes.remove(tab.active);
+                    tracing::debug!(target: "app_gpui::terminal", pane_id = removed.id, title = %removed.title, "closed terminal pane");
+                    removed.session.close();
                     tab.layout = tab
                         .layout
                         .clone()
@@ -1164,6 +1220,9 @@ impl Workspace {
                 Action::Files,
                 cx,
             ))
+            .when_some(self.debug.as_ref(), |d, debug| {
+                d.child(crate::debug::toolbar_pill(debug, cx))
+            })
     }
 }
 
@@ -1172,6 +1231,30 @@ impl Render for Workspace {
         if std::mem::take(&mut self.cwd_changed) {
             self.checkpoint(window);
         }
+        let debug_probe = self.debug.as_ref().map(|debug| {
+            let mon = debug.read(cx);
+            let tracker = mon.tracker();
+            let runtime = mon.runtime();
+            let vsync_probe = mon.vsync_probe();
+            let panes = self.tabs.iter().map(|t| t.panes.len()).sum();
+            let mounts = self
+                .bridge
+                .get()
+                .map(|b| b.mounted_folders_snapshot().len())
+                .unwrap_or(0);
+            let vp = window.viewport_size();
+            *runtime.lock().unwrap_or_else(|e| e.into_inner()) = crate::debug::RuntimeStats {
+                tabs: self.tabs.len(),
+                panes,
+                file_tabs: self.files.len(),
+                mounts,
+                viewport_w: f32::from(vp.width).round().max(0.0) as u32,
+                viewport_h: f32::from(vp.height).round().max(0.0) as u32,
+                scale_factor: window.scale_factor(),
+            };
+            tracker.lock().unwrap_or_else(|e| e.into_inner()).begin_render();
+            (tracker, vsync_probe)
+        });
         let mut root = div()
             .id("workspace")
             .relative()
@@ -1179,6 +1262,9 @@ impl Render for Workspace {
                 if s.settings.is_none() {
                     s.action(Action::Settings, w, cx)
                 }
+            }))
+            .on_action(cx.listener(|s, _: &settings::ToggleDebugMode, w, cx| {
+                s.action(Action::DebugMode, w, cx)
             }))
             .size_full()
             .flex()
@@ -1237,8 +1323,31 @@ impl Render for Workspace {
         if let Some(tool) = self.tool {
             root = root.child(self.tool_view(tool, cx));
         }
+        if let Some(debug) = &self.debug
+            && debug.read(cx).is_expanded()
+            && self.settings.is_none()
+        {
+            root = root.child(debug.clone());
+        }
         if let Some(settings) = &self.settings {
             root = root.child(self.settings_view(settings, window, cx));
+        }
+        if let Some((tracker, vsync_probe)) = debug_probe {
+            root = root.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, w, _| {
+                        tracker.lock().unwrap_or_else(|e| e.into_inner()).end_paint();
+                        if vsync_probe {
+                            w.refresh();
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(0.)),
+            );
         }
         root
     }
@@ -1346,7 +1455,8 @@ impl Workspace {
                             |_, _, _| (),
                             move |bounds, _, w, cx| {
                                 view.update(cx, |s, cx| {
-                                    if focused && s.settings.is_none() {
+                                    let debug_search = s.debug_search_focused(w, cx);
+                                    if focused && s.settings.is_none() && !debug_search {
                                         w.handle_input(
                                             &s.focus,
                                             ElementInputHandler::new(bounds, cx.entity()),
@@ -1367,7 +1477,8 @@ impl Workspace {
                                             && !pane.exited
                                             && w.is_window_active()
                                             && s.settings.is_none()
-                                            && s.tool.is_none(),
+                                            && s.tool.is_none()
+                                            && !debug_search,
                                         if s.search.is_some() || s.tool.is_some() {
                                             ""
                                         } else {

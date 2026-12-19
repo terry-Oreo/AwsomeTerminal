@@ -155,6 +155,7 @@ impl Default for Preferences {
             selected: 0,
             shortcuts: Shortcuts::default(),
             restore: false,
+            debug_mode: false,
         }
     }
 }
@@ -417,5 +418,16 @@ mod tests {
         assert!(p.remove_profile(2));
         assert!(p.remove_profile(1));
         assert!(!p.remove_profile(0));
+    }
+
+    #[test]
+    fn debug_mode_defaults_false_and_round_trips() {
+        let legacy = Preferences::decode(br#"{"transparency":22}"#).unwrap();
+        assert!(!legacy.debug_mode);
+
+        let mut p = Preferences::default();
+        p.debug_mode = true;
+        let decoded = Preferences::decode(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert!(decoded.debug_mode);
     }
 }

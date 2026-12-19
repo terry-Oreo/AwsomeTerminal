@@ -83,6 +83,7 @@ enum ModalState {
         files_only: bool,
     },
     SaveBookmark {
+        editing_id: Option<Uuid>,
         protocol: ProtocolKind,
         nickname: Entity<TextInput>,
         host: Entity<TextInput>,
@@ -104,6 +105,27 @@ enum ModalState {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BookmarkCategory {
+    All,
+    Sftp,
+    S3,
+    SshConfig,
+}
+
+fn partition_bookmarks(bookmarks: &[SftpProfile]) -> (Vec<SftpProfile>, Vec<SftpProfile>) {
+    let mut sftp = Vec::new();
+    let mut s3 = Vec::new();
+    for bm in bookmarks {
+        if bm.is_s3() {
+            s3.push(bm.clone());
+        } else {
+            sftp.push(bm.clone());
+        }
+    }
+    (sftp, s3)
+}
+
 pub struct OpenSshTerminal(pub Vec<String>, pub core_model::SftpProfile, pub RemotePath);
 impl gpui::EventEmitter<OpenSshTerminal> for MySftpApp {}
 
@@ -118,6 +140,7 @@ pub struct MySftpApp {
     mounts: Vec<MountedFolderInfo>,
     editor_watches: Vec<EditorWatchInfo>,
     bookmarks_open: bool,
+    bookmark_category: BookmarkCategory,
     bookmark_updates: Option<gpui::Task<()>>,
     navigation: usize,
     pending_uploads: Vec<PathBuf>,
@@ -177,6 +200,7 @@ impl MySftpApp {
             mounts: Vec::new(),
             editor_watches: Vec::new(),
             bookmarks_open: false,
+            bookmark_category: BookmarkCategory::All,
             bookmark_updates: None,
             navigation: 0,
             pending_uploads: Vec::new(),
@@ -321,7 +345,13 @@ impl MySftpApp {
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
-        self.status_message = msg.into();
+        let msg = msg.into();
+        if is_error {
+            tracing::warn!(target: "app_gpui::sftp", "{msg}");
+        } else {
+            tracing::debug!(target: "app_gpui::sftp", "{msg}");
+        }
+        self.status_message = msg;
         self.status_is_error = is_error;
         cx.notify();
     }
@@ -462,6 +492,14 @@ impl MySftpApp {
         } else {
             profile.nickname.clone()
         };
+        tracing::info!(
+            target: "app_gpui::sftp",
+            label = %label,
+            host = %profile.host,
+            port = profile.effective_port(),
+            s3 = profile.is_s3(),
+            "connecting"
+        );
         self.set_status(format!("正在连接 {label}..."), false, cx);
 
         // Keep the URI hint free of passwords, tokens and S3 access keys.
@@ -512,15 +550,24 @@ impl MySftpApp {
                             false,
                             cx,
                         );
+                        tracing::info!(
+                            target: "app_gpui::sftp",
+                            label = %label,
+                            dir = %dir,
+                            entries = app.browser.entries.len(),
+                            "connected"
+                        );
                         if !app.pending_uploads.is_empty() {
                             let paths = std::mem::take(&mut app.pending_uploads);
                             app.upload_local_paths(paths, cx);
                         }
                     }
                     Ok(Err(err)) => {
+                        tracing::error!(target: "app_gpui::sftp", label = %label, "connection failed: {err}");
                         app.set_status(format!("连接失败: {err}"), true, cx);
                     }
                     Err(e) => {
+                        tracing::error!(target: "app_gpui::sftp", label = %label, "connection task error: {e}");
                         app.set_status(format!("内部任务异常: {e}"), true, cx);
                     }
                 }
@@ -1076,18 +1123,545 @@ impl MySftpApp {
             )
     }
 
+    fn open_bookmark_modal(
+        &mut self,
+        preset_protocol: ProtocolKind,
+        editing: Option<&SftpProfile>,
+        prefill_ssh: Option<&SshConfigHost>,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.bridge.active_profile();
+        let (
+            editing_id,
+            protocol,
+            nick_v,
+            host_v,
+            port_v,
+            user_v,
+            path_v,
+            s3_opts,
+            secret_placeholder,
+        ) = if let Some(bm) = editing {
+            (
+                Some(bm.id),
+                bm.protocol,
+                bm.nickname.clone(),
+                bm.host.clone(),
+                bm.port.map(|p| p.to_string()).unwrap_or_default(),
+                bm.username.clone().unwrap_or_default(),
+                bm.default_path.clone().unwrap_or_default(),
+                bm.s3_options(),
+                "Secret Access Key (留空保留原密钥)",
+            )
+        } else if let Some(h) = prefill_ssh {
+            (
+                None,
+                ProtocolKind::Sftp,
+                h.alias.clone(),
+                h.alias.clone(),
+                h.port.map(|p| p.to_string()).unwrap_or_default(),
+                h.user.clone().unwrap_or_default(),
+                String::new(),
+                S3Options::default(),
+                "Secret Access Key (存入钥匙串)",
+            )
+        } else {
+            let matching = active.as_ref().filter(|p| p.protocol == preset_protocol);
+            (
+                None,
+                preset_protocol,
+                matching.map(|p| p.nickname.clone()).unwrap_or_default(),
+                matching.map(|p| p.host.clone()).unwrap_or_default(),
+                matching
+                    .and_then(|p| p.port)
+                    .map(|p| p.to_string())
+                    .unwrap_or_default(),
+                matching
+                    .and_then(|p| p.username.clone())
+                    .unwrap_or_default(),
+                matching
+                    .map(|_| self.browser.current_dir.as_str().to_string())
+                    .unwrap_or_default(),
+                matching.map(|p| p.s3_options()).unwrap_or_default(),
+                "Secret Access Key (存入钥匙串)",
+            )
+        };
+
+        let nickname = cx.new(|cx| TextInput::new("书签名称", cx).with_value(nick_v));
+        let host = cx.new(|cx| TextInput::new("主机 / S3 Endpoint", cx).with_value(host_v));
+        let port = cx.new(|cx| TextInput::new("端口 (22 / 443 / 9000)", cx).with_value(port_v));
+        let user = cx.new(|cx| TextInput::new("用户名 / Access Key ID", cx).with_value(user_v));
+        let path = cx.new(|cx| TextInput::new("默认远程目录", cx).with_value(path_v));
+        let s3_region = cx
+            .new(|cx| TextInput::new("Region (如 us-east-1)", cx).with_value(s3_opts.region.clone()));
+        let s3_bucket = cx.new(|cx| {
+            TextInput::new("Bucket (可选，留空列全部桶)", cx)
+                .with_value(s3_opts.bucket.clone().unwrap_or_default())
+        });
+        let s3_secret = cx.new(|cx| TextInput::new(secret_placeholder, cx).masked(true));
+
+        self.modal = Some(ModalState::SaveBookmark {
+            editing_id,
+            protocol,
+            nickname,
+            host,
+            port,
+            user,
+            path,
+            s3_region,
+            s3_bucket,
+            s3_secret,
+            s3_use_tls: s3_opts.use_tls,
+            s3_allow_invalid_certs: s3_opts.allow_invalid_certs,
+            s3_sig: s3_opts.signature_version,
+            s3_style: s3_opts.addressing_style,
+            s3_list_api: s3_opts.list_api_version,
+        });
+        cx.notify();
+    }
+
+    fn render_protocol_header(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        count: usize,
+        color: gpui::Rgba,
+        add_protocol: Option<ProtocolKind>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .mt(px(4.))
+            .mb(px(2.))
+            .px(px(6.))
+            .h(px(26.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .child(format!("{title} ({count})")),
+                    ),
+            )
+            .when_some(add_protocol, |el, proto| {
+                el.child(tiny_btn(
+                    id,
+                    "+ 新建",
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_bookmark_modal(proto, None, None, cx);
+                    }),
+                ))
+            })
+    }
+
+    fn render_bookmark_row(
+        &self,
+        bm: SftpProfile,
+        current_id: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let base_title = if bm.nickname.is_empty() {
+            bm.host.clone()
+        } else {
+            bm.nickname.clone()
+        };
+        let (tag, color) = if bm.is_s3() {
+            ("S3", theme::accent_cyan())
+        } else {
+            ("SFTP", theme::badge_dir())
+        };
+        let active = current_id == Some(bm.id);
+        let sub = if bm.is_s3() {
+            let s3 = bm.s3_options();
+            match &s3.bucket {
+                Some(b) => format!("{}/{b} · {}", bm.host, s3.region),
+                None => format!("{}:{} · {}", bm.host, bm.effective_port(), s3.region),
+            }
+        } else {
+            format!(
+                "{}@{}:{}",
+                bm.username.as_deref().unwrap_or(""),
+                bm.host,
+                bm.effective_port()
+            )
+        };
+        let bm_click = bm.clone();
+        let bm_edit = bm.clone();
+        let bm_id = bm.id;
+        div()
+            .id(SharedString::from(format!("bm-{bm_id}")))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .flex_none()
+            .relative()
+            .when(active, |d| {
+                d.bg(theme::bg_selected()).child(selection_bar())
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::bg_hover()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.connect_profile(bm_click.clone(), cx);
+                }),
+            )
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text_primary())
+                            .flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(color)
+                                    .child(tag),
+                            )
+                            .child(div().min_w_0().truncate().child(base_title)),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::text_secondary())
+                            .font_family(theme::mono_font())
+                            .text_size(px(11.))
+                            .truncate()
+                            .child(sub),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(tiny_btn(
+                        SharedString::from(format!("edit-bm-{bm_id}")),
+                        "编辑",
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_bookmark_modal(bm_edit.protocol, Some(&bm_edit), None, cx);
+                        }),
+                    ))
+                    .child(theme::ghost_danger_btn(
+                        SharedString::from(format!("del-bm-{bm_id}")),
+                        "×",
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this.bridge.delete_bookmark(bm_id);
+                            this.bookmarks = this.bridge.list_bookmarks();
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    fn render_ssh_host_row(
+        &self,
+        i: usize,
+        h: SshConfigHost,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let alias = h.alias.clone();
+        let host_for_save = h.clone();
+        let sub = match (&h.user, &h.hostname) {
+            (Some(u), Some(hn)) => format!("{u}@{hn}"),
+            (_, Some(hn)) => hn.clone(),
+            (Some(u), None) => format!("{u}@{}", h.alias),
+            (None, None) => "SSH Alias".into(),
+        };
+        div()
+            .id(("ssh-host", i))
+            .px(px(10.))
+            .h(px(44.))
+            .flex_none()
+            .relative()
+            .pl(px(23.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::bg_hover()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.connect_profile(SftpProfile::new(&alias), cx);
+                }),
+            )
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(18.))
+                    .child(theme::dot(active)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text_primary())
+                            .truncate()
+                            .child(h.alias),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::text_secondary())
+                            .font_family(theme::mono_font())
+                            .text_size(px(11.))
+                            .truncate()
+                            .child(sub),
+                    ),
+            )
+            .child(tiny_btn(
+                SharedString::from(format!("save-ssh-{i}")),
+                "收藏",
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_bookmark_modal(ProtocolKind::Sftp, None, Some(&host_for_save), cx);
+                }),
+            ))
+    }
+
     fn render_bookmarks(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bookmarks = self.bookmarks.clone();
+        let (sftp_bookmarks, s3_bookmarks) = partition_bookmarks(&self.bookmarks);
         let ssh_hosts = self.ssh_hosts.clone();
         let mounts = self.mounts.clone();
         let watches = self.editor_watches.clone();
         let default_ed = self.default_folder_editor();
-        let popup_height = (window.viewport_size().height - px(140.)).clamp(px(320.), px(560.));
+        let popup_height = (window.viewport_size().height - px(140.)).clamp(px(340.), px(580.));
 
         let current = self.bridge.active_profile();
+        let current_id = current.as_ref().map(|p| p.id);
+        let current_host = current.as_ref().map(|p| p.host.clone());
+        let category = self.bookmark_category;
+        let total_count = sftp_bookmarks.len() + s3_bookmarks.len() + ssh_hosts.len();
+        let add_default_proto = match category {
+            BookmarkCategory::S3 => ProtocolKind::S3,
+            BookmarkCategory::Sftp | BookmarkCategory::SshConfig => ProtocolKind::Sftp,
+            BookmarkCategory::All => current
+                .as_ref()
+                .map(|p| p.protocol)
+                .unwrap_or(ProtocolKind::Sftp),
+        };
+
+        let mut list = div()
+            .id("sidebar-hosts")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+
+        match category {
+            BookmarkCategory::All => {
+                if total_count == 0 {
+                    list = list.child(
+                        div()
+                            .p(px(18.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(theme::text_secondary())
+                                    .child("还没有书签。按协议添加连接，或导入 .duck 文件。"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(small_btn(
+                                        "empty-add-sftp",
+                                        "+ 新建 SFTP 书签",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_bookmark_modal(
+                                                ProtocolKind::Sftp,
+                                                None,
+                                                None,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(small_btn(
+                                        "empty-add-s3",
+                                        "+ 新建 S3 书签",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_bookmark_modal(
+                                                ProtocolKind::S3,
+                                                None,
+                                                None,
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            ),
+                    );
+                } else {
+                    if !sftp_bookmarks.is_empty() {
+                        list = list
+                            .child(self.render_protocol_header(
+                                "add-sftp-bm",
+                                "SFTP 书签",
+                                sftp_bookmarks.len(),
+                                theme::badge_dir(),
+                                Some(ProtocolKind::Sftp),
+                                cx,
+                            ))
+                            .children(
+                                sftp_bookmarks
+                                    .into_iter()
+                                    .map(|bm| self.render_bookmark_row(bm, current_id, cx)),
+                            );
+                    }
+                    if !s3_bookmarks.is_empty() {
+                        list = list
+                            .child(self.render_protocol_header(
+                                "add-s3-bm",
+                                "S3 对象存储",
+                                s3_bookmarks.len(),
+                                theme::accent_cyan(),
+                                Some(ProtocolKind::S3),
+                                cx,
+                            ))
+                            .children(
+                                s3_bookmarks
+                                    .into_iter()
+                                    .map(|bm| self.render_bookmark_row(bm, current_id, cx)),
+                            );
+                    }
+                    if !ssh_hosts.is_empty() {
+                        list = list
+                            .child(self.render_protocol_header(
+                                "ssh-config-hdr",
+                                "~/.ssh/config",
+                                ssh_hosts.len(),
+                                theme::accent_green(),
+                                None,
+                                cx,
+                            ))
+                            .children(ssh_hosts.into_iter().enumerate().map(|(i, h)| {
+                                let active = current_host.as_deref() == Some(h.alias.as_str());
+                                self.render_ssh_host_row(i, h, active, cx)
+                            }));
+                    }
+                }
+            }
+            BookmarkCategory::Sftp => {
+                list = list.child(self.render_protocol_header(
+                    "add-sftp-bm",
+                    "SFTP 书签",
+                    sftp_bookmarks.len(),
+                    theme::badge_dir(),
+                    Some(ProtocolKind::Sftp),
+                    cx,
+                ));
+                if sftp_bookmarks.is_empty() {
+                    list = list.child(
+                        div()
+                            .p(px(14.))
+                            .text_size(px(12.5))
+                            .text_color(theme::text_secondary())
+                            .child("暂无 SFTP 书签。点击右上角「+ 新建」添加，或从 SSH Config 收藏。"),
+                    );
+                } else {
+                    list = list.children(
+                        sftp_bookmarks
+                            .into_iter()
+                            .map(|bm| self.render_bookmark_row(bm, current_id, cx)),
+                    );
+                }
+            }
+            BookmarkCategory::S3 => {
+                list = list.child(self.render_protocol_header(
+                    "add-s3-bm",
+                    "S3 对象存储",
+                    s3_bookmarks.len(),
+                    theme::accent_cyan(),
+                    Some(ProtocolKind::S3),
+                    cx,
+                ));
+                if s3_bookmarks.is_empty() {
+                    list = list.child(
+                        div()
+                            .p(px(14.))
+                            .text_size(px(12.5))
+                            .text_color(theme::text_secondary())
+                            .child("暂无 S3 书签。点击右上角「+ 新建」配置 AWS S3 或兼容对象存储。"),
+                    );
+                } else {
+                    list = list.children(
+                        s3_bookmarks
+                            .into_iter()
+                            .map(|bm| self.render_bookmark_row(bm, current_id, cx)),
+                    );
+                }
+            }
+            BookmarkCategory::SshConfig => {
+                list = list.child(self.render_protocol_header(
+                    "ssh-config-hdr",
+                    "~/.ssh/config",
+                    ssh_hosts.len(),
+                    theme::accent_green(),
+                    None,
+                    cx,
+                ));
+                if ssh_hosts.is_empty() {
+                    list = list.child(
+                        div()
+                            .p(px(14.))
+                            .text_size(px(12.5))
+                            .text_color(theme::text_secondary())
+                            .child("未在 ~/.ssh/config 中发现可用主机别名。"),
+                    );
+                } else {
+                    list = list.children(ssh_hosts.into_iter().enumerate().map(|(i, h)| {
+                        let active = current_host.as_deref() == Some(h.alias.as_str());
+                        self.render_ssh_host_row(i, h, active, cx)
+                    }));
+                }
+            }
+        }
+
         let card = div()
             .id("bookmarks-popup")
-            .w(px(460.))
+            .w(px(520.))
             .h(popup_height)
             .rounded(px(12.))
             .bg(theme::bg_sidebar())
@@ -1104,27 +1678,22 @@ impl MySftpApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(8.))
-                    .h(px(36.))
+                    .px(px(12.))
+                    .h(px(40.))
                     .flex_none()
                     .border_b_1()
                     .border_color(theme::border())
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::text_secondary())
+                            .text_color(theme::text_primary())
                             .child("书签与连接"),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(4.))
-                            .child(tiny_btn(
-                                "close-bookmarks",
-                                "×",
-                                cx.listener(|s, _, _, cx| s.toggle_bookmarks(cx)),
-                            ))
                             .child(tiny_btn(
                                 "btn-import-duck",
                                 ".duck",
@@ -1133,254 +1702,67 @@ impl MySftpApp {
                             .child(tiny_btn(
                                 "btn-add-bm",
                                 "+保存",
-                                cx.listener(|this, _, _, cx| {
-                                    let active = this.bridge.active_profile();
-                                    let protocol = active
-                                        .as_ref()
-                                        .map(|p| p.protocol)
-                                        .unwrap_or(ProtocolKind::Sftp);
-                                    let s3_opts =
-                                        active.as_ref().map(|p| p.s3_options()).unwrap_or_default();
-                                    let nickname = cx.new(|cx| {
-                                        TextInput::new("书签名称", cx).with_value(
-                                            active
-                                                .as_ref()
-                                                .map(|p| p.nickname.clone())
-                                                .unwrap_or_default(),
-                                        )
-                                    });
-                                    let host = cx.new(|cx| {
-                                        TextInput::new("主机 / S3 Endpoint", cx).with_value(
-                                            active
-                                                .as_ref()
-                                                .map(|p| p.host.clone())
-                                                .unwrap_or_default(),
-                                        )
-                                    });
-                                    let port = cx.new(|cx| {
-                                        TextInput::new("端口 (22 / 443 / 9000)", cx).with_value(
-                                            active
-                                                .as_ref()
-                                                .and_then(|p| p.port)
-                                                .map(|port| port.to_string())
-                                                .unwrap_or_default(),
-                                        )
-                                    });
-                                    let user = cx.new(|cx| {
-                                        TextInput::new("用户名 / Access Key ID", cx).with_value(
-                                            active
-                                                .as_ref()
-                                                .and_then(|p| p.username.clone())
-                                                .unwrap_or_default(),
-                                        )
-                                    });
-                                    let path = cx.new(|cx| {
-                                        TextInput::new("默认远程目录", cx).with_value(
-                                            this.browser.current_dir.as_str().to_string(),
-                                        )
-                                    });
-                                    let s3_region = cx.new(|cx| {
-                                        TextInput::new("Region (如 us-east-1)", cx)
-                                            .with_value(s3_opts.region.clone())
-                                    });
-                                    let s3_bucket = cx.new(|cx| {
-                                        TextInput::new("Bucket (可选，留空列全部桶)", cx)
-                                            .with_value(s3_opts.bucket.clone().unwrap_or_default())
-                                    });
-                                    let s3_secret = cx.new(|cx| {
-                                        TextInput::new("Secret Access Key (存入钥匙串)", cx)
-                                            .masked(true)
-                                    });
-                                    this.modal = Some(ModalState::SaveBookmark {
-                                        protocol,
-                                        nickname,
-                                        host,
-                                        port,
-                                        user,
-                                        path,
-                                        s3_region,
-                                        s3_bucket,
-                                        s3_secret,
-                                        s3_use_tls: s3_opts.use_tls,
-                                        s3_allow_invalid_certs: s3_opts.allow_invalid_certs,
-                                        s3_sig: s3_opts.signature_version,
-                                        s3_style: s3_opts.addressing_style,
-                                        s3_list_api: s3_opts.list_api_version,
-                                    });
-                                    cx.notify();
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_bookmark_modal(add_default_proto, None, None, cx);
                                 }),
+                            ))
+                            .child(tiny_btn(
+                                "close-bookmarks",
+                                "×",
+                                cx.listener(|s, _, _, cx| s.toggle_bookmarks(cx)),
                             )),
                     ),
             )
             .child(
-                // Scrollable bookmarks + ssh config list
+                // Protocol category tabs
                 div()
-                    .id("sidebar-hosts")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p(px(8.))
+                    .h(px(34.))
+                    .flex_none()
+                    .px(px(12.))
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap(px(4.))
-                    .when(bookmarks.is_empty() && ssh_hosts.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(theme::text_secondary())
-                                .p(px(14.))
-                                .child("还没有书签。点击「+保存」添加连接，或导入 .duck 文件。"),
-                        )
-                    })
-                    .children(bookmarks.into_iter().map(|bm| {
-                        let base_title = if bm.nickname.is_empty() {
-                            bm.host.clone()
-                        } else {
-                            bm.nickname.clone()
-                        };
-                        let (tag, color) = if bm.is_s3() {
-                            ("S3", theme::accent_cyan())
-                        } else {
-                            ("SFTP", theme::badge_dir())
-                        };
-                        let active = current.as_ref().is_some_and(|p| p.id == bm.id);
-                        let sub = if bm.is_s3() {
-                            let s3 = bm.s3_options();
-                            match &s3.bucket {
-                                Some(b) => format!("{}/{b} · {}", bm.host, s3.region),
-                                None => {
-                                    format!("{}:{} · {}", bm.host, bm.effective_port(), s3.region)
-                                }
-                            }
-                        } else {
-                            format!(
-                                "{}@{}:{}",
-                                bm.username.as_deref().unwrap_or(""),
-                                bm.host,
-                                bm.effective_port()
-                            )
-                        };
-                        let bm_click = bm.clone();
-                        let bm_id = bm.id;
-                        div()
-                            .id(SharedString::from(format!("bm-{bm_id}")))
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(8.))
-                            .flex_none()
-                            .relative()
-                            .when(active, |d| {
-                                d.bg(theme::bg_selected()).child(selection_bar())
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.connect_profile(bm_click.clone(), cx);
-                                }),
-                            )
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(theme::text_primary())
-                                            .flex()
-                                            .gap(px(6.))
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.))
-                                                    .text_color(color)
-                                                    .child(tag),
-                                            )
-                                            .child(div().truncate().child(base_title)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme::text_secondary())
-                                            .font_family(theme::mono_font())
-                                            .text_size(px(11.))
-                                            .truncate()
-                                            .child(sub),
-                                    ),
-                            )
-                            .child(theme::ghost_danger_btn(
-                                SharedString::from(format!("del-bm-{bm_id}")),
-                                "×",
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = this.bridge.delete_bookmark(bm_id);
-                                    this.bookmarks = this.bridge.list_bookmarks();
-                                    cx.notify();
-                                }),
-                            ))
-                    }))
-                    .when(!ssh_hosts.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .mt(px(8.))
-                                .mb(px(2.))
-                                .px(px(4.))
-                                .text_size(px(10.5))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text_muted())
-                                .child("~/.ssh/config"),
-                        )
-                        .children(ssh_hosts.into_iter().enumerate().map(|(i, h)| {
-                            let active = current.as_ref().is_some_and(|p| p.host == h.alias);
-                            let alias = h.alias.clone();
-                            let sub = h.hostname.clone().unwrap_or_else(|| "SSH Alias".into());
-                            div()
-                                .id(("ssh-host", i))
-                                .px(px(8.))
-                                .h(px(44.))
-                                .flex_none()
-                                .relative()
-                                .justify_center()
-                                .pl(px(23.))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(8.))
-                                        .top(px(18.))
-                                        .child(theme::dot(active)),
-                                )
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_hover()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.connect_profile(SftpProfile::new(&alias), cx);
-                                    }),
-                                )
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme::text_primary())
-                                        .truncate()
-                                        .child(h.alias),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(theme::text_secondary())
-                                        .font_family(theme::mono_font())
-                                        .text_size(px(11.))
-                                        .truncate()
-                                        .child(sub),
-                                )
-                        }))
-                    }),
+                    .bg(theme::bg_surface())
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(tab_btn(
+                        "bm-cat-all",
+                        format!("全部 ({total_count})"),
+                        category == BookmarkCategory::All,
+                        cx.listener(|this, _, _, cx| {
+                            this.bookmark_category = BookmarkCategory::All;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(tab_btn(
+                        "bm-cat-sftp",
+                        format!("SFTP ({})", self.bookmarks.iter().filter(|b| !b.is_s3()).count()),
+                        category == BookmarkCategory::Sftp,
+                        cx.listener(|this, _, _, cx| {
+                            this.bookmark_category = BookmarkCategory::Sftp;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(tab_btn(
+                        "bm-cat-s3",
+                        format!("S3 ({})", self.bookmarks.iter().filter(|b| b.is_s3()).count()),
+                        category == BookmarkCategory::S3,
+                        cx.listener(|this, _, _, cx| {
+                            this.bookmark_category = BookmarkCategory::S3;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(tab_btn(
+                        "bm-cat-ssh",
+                        format!("SSH Config ({})", self.ssh_hosts.len()),
+                        category == BookmarkCategory::SshConfig,
+                        cx.listener(|this, _, _, cx| {
+                            this.bookmark_category = BookmarkCategory::SshConfig;
+                            cx.notify();
+                        }),
+                    )),
             )
+            .child(list)
             // Active Lazy Folder Mounts section
             .child(
                 div()
@@ -2818,6 +3200,7 @@ impl MySftpApp {
                 )
             }
             ModalState::SaveBookmark {
+                editing_id,
                 protocol,
                 nickname,
                 host,
@@ -2834,16 +3217,18 @@ impl MySftpApp {
                 s3_list_api,
             } => {
                 let is_s3 = *protocol == ProtocolKind::S3;
+                let is_editing = editing_id.is_some();
                 let tls_on = *s3_use_tls;
                 let insecure = *s3_allow_invalid_certs;
                 let sig = *s3_sig;
                 let style = *s3_style;
                 let list_api = *s3_list_api;
                 modal_card(
-                    if is_s3 {
-                        "保存 S3 书签 (支持新老版本 S3)"
-                    } else {
-                        "保存 SFTP 书签"
+                    match (is_editing, is_s3) {
+                        (true, true) => "编辑 S3 书签",
+                        (true, false) => "编辑 SFTP 书签",
+                        (false, true) => "保存 S3 书签 (支持新老版本 S3)",
+                        (false, false) => "保存 SFTP 书签",
                     },
                     div()
                         .flex()
@@ -3096,6 +3481,7 @@ impl MySftpApp {
                     }),
                     cx.listener(|this, _, _, cx| {
                         if let Some(ModalState::SaveBookmark {
+                            editing_id,
                             protocol,
                             nickname,
                             host,
@@ -3123,6 +3509,9 @@ impl MySftpApp {
                                     ProtocolKind::Sftp => SftpProfile::new(&ep),
                                     ProtocolKind::S3 => SftpProfile::new_s3(&ep),
                                 };
+                                if let Some(id) = editing_id {
+                                    p.id = id;
+                                }
                                 let nick_v = nickname.read(cx).value().trim().to_string();
                                 p.nickname = if nick_v.is_empty() { ep } else { nick_v };
                                 p.port = port.read(cx).value().trim().parse::<u16>().ok();
@@ -3163,6 +3552,15 @@ impl MySftpApp {
                                     this.set_status(format!("保存书签失败: {e}"), true, cx);
                                 } else {
                                     this.bookmarks = this.bridge.list_bookmarks();
+                                    let expected_cat = match p.protocol {
+                                        ProtocolKind::Sftp => BookmarkCategory::Sftp,
+                                        ProtocolKind::S3 => BookmarkCategory::S3,
+                                    };
+                                    if this.bookmark_category != BookmarkCategory::All
+                                        && this.bookmark_category != expected_cat
+                                    {
+                                        this.bookmark_category = expected_cat;
+                                    }
                                     this.set_status(
                                         format!("已保存书签 {}", p.nickname),
                                         false,
@@ -3566,4 +3964,20 @@ fn modal_card(
                     on_ok,
                 )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_bookmarks_splits_sftp_and_s3() {
+        let mut sftp = SftpProfile::new("web.example.com");
+        sftp.nickname = "Web".into();
+        let mut s3 = SftpProfile::new_s3("s3.amazonaws.com");
+        s3.nickname = "Assets".into();
+        let (sftp_list, s3_list) = partition_bookmarks(&[sftp.clone(), s3.clone()]);
+        assert_eq!(sftp_list, vec![sftp]);
+        assert_eq!(s3_list, vec![s3]);
+    }
 }

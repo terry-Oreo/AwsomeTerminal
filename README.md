@@ -1,6 +1,6 @@
-# MySftp
+# OreoTerm
 
-MySftp is a Rust terminal for macOS with an integrated SFTP and S3 browser. The desktop app opens a local login shell in a PTY. Each tab or split owns its own process and scrollback. The file browser and its backend are initialized when you open **文件传输**.
+OreoTerm is a Rust terminal for macOS with an integrated SFTP and S3 browser. The desktop app opens a local login shell in a PTY. Each tab or split owns its own process and scrollback. The file browser and its backend are initialized when you open **文件传输**.
 
 ## Run on macOS
 
@@ -8,11 +8,11 @@ MySftp is a Rust terminal for macOS with an integrated SFTP and S3 browser. The 
 cargo run --locked -p app-gpui
 ```
 
-Use `scripts/build-macos.sh` to create a locally signed debug bundle at `target/MySftp.app`. Pass `release` for an optimized build. The bundle is for local use and is not notarized.
+Use `scripts/build-macos.sh` to create a locally signed debug bundle at `target/OreoTerm.app`. Pass `release` for an optimized build. The bundle is for local use and is not notarized.
 
 ## Terminal controls
 
-Open **MySftp → 设置…** (⌘,) in the macOS menu bar. **外观与分屏** houses transparency/blur strength, color schemes, background images, ANSI background opacity, font family & non-ASCII font picker (with live search and monospace filter), font size, configurable scrollback (`1,000`–`200,000` lines), cursor style/blink, side-by-side / vertical split controls, independent profiles (defaults: **本地**, **远端**, **演示**; add, rename, or delete custom profiles), host/path auto-matching rules, and session restoration. **快捷键** lets you customize eight commands using ⌘ or ⌘⇧ plus a letter.
+Open **OreoTerm → 设置…** (⌘,) in the macOS menu bar. **外观与分屏** houses transparency/blur strength, color schemes, background images, ANSI background opacity, font family & non-ASCII font picker (with live search and monospace filter), font size, configurable scrollback (`1,000`–`200,000` lines), cursor style/blink, side-by-side / vertical split controls, independent profiles (defaults: **本地**, **远端**, **演示**; add, rename, or delete custom profiles), host/path auto-matching rules, and session restoration. **快捷键** lets you customize eight commands using ⌘ or ⌘⇧ plus a letter.
 
 The **背景透明度** slider ranges from 0% (opaque) to 100% (clear). The default is 22%. Text, the cursor, and explicit ANSI background colors retain their opacity by default. **背景磨砂** enables macOS background blur with adjustable strength. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
 
@@ -45,7 +45,7 @@ See the [iTerm2 feature comparison and priorities](docs/iterm2-gap-analysis.md) 
 
 ## File transfer tabs
 
-Use **＋ 新连接** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **书签** opens saved SFTP and S3 connections, SSH config aliases and active mounts. Select a host to connect in the current tab, or press Esc to dismiss the popup.
+Use **＋ 新连接** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **书签** opens a categorized popup for saved **SFTP** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Select a host to connect in the current tab, or press Esc to dismiss the popup.
 
 **传输进度** shows all running file transfers and up to 40 recent results across tabs. Hide the panel, switch to the terminal or close a transfer tab to leave started transfers running while the app remains open. Use **取消** on a running file to cancel its transfer. The window also shows **挂载动态**. Concurrent GUI downloads targeting the same local name are rejected while the first download is active.
 

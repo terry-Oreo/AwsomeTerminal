@@ -357,6 +357,24 @@ impl Workspace {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let m = ks.modifiers;
+        if self.debug_search_focused(w, cx) {
+            if key == "escape" {
+                if let Some(debug) = self.debug.clone() {
+                    let cleared = debug.update(cx, |d, cx| d.clear_search(cx));
+                    if !cleared {
+                        debug.update(cx, |d, cx| d.collapse(cx));
+                        self.focus_page(w, cx);
+                    }
+                }
+                cx.stop_propagation();
+                w.prevent_default();
+            } else if m.platform && m.alt && !m.shift && !m.control && key == "i" {
+                self.action(Action::DebugMode, w, cx);
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+            return;
+        }
         if self.settings.is_some() {
             if self.marked.is_empty() {
                 self.settings_key(ks, w, cx);
@@ -431,6 +449,7 @@ impl Workspace {
             } else {
                 match key {
                     "," => Action::Settings,
+                    "i" if m.alt && !m.shift && !m.control => Action::DebugMode,
                     "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                         Action::Select(key.parse::<usize>().unwrap() - 1)
                     }

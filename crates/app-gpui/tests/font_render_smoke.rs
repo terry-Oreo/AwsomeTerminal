@@ -14,7 +14,7 @@ fn main() {
         .font_id(&Font::default())
         .expect("resolve .SystemUIFont");
 
-    let text = "连接 MySftp";
+    let text = "连接 OreoTerm";
     let layout = ts.layout_line(
         text,
         px(14.0),
@@ -54,7 +54,7 @@ fn main() {
     let (cjk_font_id, cjk_glyph_id) =
         cjk_glyph.expect("expected at least one CJK glyph for '连接'");
     let (ascii_font_id, ascii_glyph_id) =
-        ascii_glyph.expect("expected at least one ASCII glyph for 'MySftp'");
+        ascii_glyph.expect("expected at least one ASCII glyph for 'OreoTerm'");
 
     for (label, gid_font, gid) in [
         ("CJK", cjk_font_id, cjk_glyph_id),

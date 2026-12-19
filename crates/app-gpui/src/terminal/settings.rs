@@ -6,18 +6,20 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
-gpui::actions!(mysftp, [ShowSettings, Quit]);
+gpui::actions!(oreoterm, [ShowSettings, ToggleDebugMode, Quit]);
 
 pub fn install_menu(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-,", ShowSettings, None),
+        KeyBinding::new("cmd-alt-i", ToggleDebugMode, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.set_menus([Menu::new("MySftp").items([
+    cx.set_menus([Menu::new("OreoTerm").items([
         MenuItem::action("设置…", ShowSettings),
+        MenuItem::action("调试模式", ToggleDebugMode),
         MenuItem::separator(),
-        MenuItem::action("退出 MySftp", Quit),
+        MenuItem::action("退出 OreoTerm", Quit),
     ])]);
 }
 
@@ -348,7 +350,7 @@ impl Workspace {
             div()
                 .text_size(px(12.))
                 .text_color(theme::text_secondary())
-                .child("⌘⇧↑/↓ 跳转提示符　⌘⇧L 选命令输出　⌘⇧I Shell 集成　⌘⇧O 打开当前目录"),
+                .child("⌘⇧↑/↓ 跳转提示符　⌘⇧L 选命令输出　⌘⇧I Shell 集成　⌘⇧O 打开当前目录　⌥⌘I 调试模式"),
         )
     }
 
@@ -567,6 +569,8 @@ impl Workspace {
                 .child(self.button("max",if self.maximized{"还原"}else{"放大"},false,Action::Maximize,cx)))
             .child(row("恢复终端会话与窗口布局").child(self.button("restore",state(p.restore),p.restore,Action::Restore,cx)))
             .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child("启用后，退出应用会保留后台终端进程和最近输出，最长 24 小时。关闭单个分屏仍会结束它的进程。"))
+            .child(row("调试模式 (Debug)").child(self.button("debug-mode",state(p.debug_mode),p.debug_mode,Action::DebugMode,cx)))
+            .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child("开启后在窗口右上角显示 CPU、内存、FPS 等性能指标，并可点击下拉展开实时日志（快捷键 ⌥⌘I）。"))
             .when(!self.show_files,|d|d.child(row("终端工具")
                 .child(self.button("global","全局搜索",false,Action::Tool(Tool::Global),cx))
                 .child(self.button("hist","历史",false,Action::Tool(Tool::History),cx))

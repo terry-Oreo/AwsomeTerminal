@@ -2,6 +2,7 @@ mod activity;
 mod app;
 mod bridge;
 mod browser_state;
+mod debug;
 mod sparkline;
 mod terminal;
 mod text_input;
@@ -10,7 +11,55 @@ mod theme;
 use gpui::{Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use std::sync::Arc;
 use terminal::{Preferences, Workspace};
-use tracing_subscriber::EnvFilter;
+
+fn debug_flag_enabled() -> bool {
+    if std::env::args().skip(1).any(|arg| arg == "--debug") {
+        return true;
+    }
+    let env_val = std::env::var("OREOTERM_DEBUG")
+        .or_else(|_| std::env::var("MYSFTP_DEBUG"))
+        .ok();
+    matches!(
+        env_val.as_deref().map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn install_app_icon() {
+    let in_bundle = std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"));
+    if in_bundle {
+        return;
+    }
+    const ICON_PNG: &[u8] = include_bytes!("../../../ui-design/icon/AppIcon-1024x1024.png");
+    unsafe {
+        use objc2::{class, msg_send, runtime::AnyObject};
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return;
+        }
+        let data: *mut AnyObject = msg_send![
+            class!(NSData),
+            dataWithBytes: ICON_PNG.as_ptr(),
+            length: ICON_PNG.len()
+        ];
+        if data.is_null() {
+            return;
+        }
+        let alloc: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        if alloc.is_null() {
+            return;
+        }
+        let image: *mut AnyObject = msg_send![alloc, initWithData: data];
+        if image.is_null() {
+            return;
+        }
+        let _: () = msg_send![app, setApplicationIconImage: image];
+        let _: () = msg_send![image, release];
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--pty-host") {
@@ -20,10 +69,8 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .with_target(false)
-        .init();
+    debug::init_tracing();
+    let force_debug = debug_flag_enabled();
 
     let bridge = Arc::new(std::sync::OnceLock::new());
     let bridge_cleanup = Arc::clone(&bridge);
@@ -32,8 +79,19 @@ fn main() -> anyhow::Result<()> {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             terminal::install_menu(cx);
+            #[cfg(target_os = "macos")]
+            install_app_icon();
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let preferences = Preferences::load();
+            let mut preferences = Preferences::load();
+            if force_debug {
+                preferences.debug_mode = true;
+            }
+            tracing::info!(
+                target: "app_gpui",
+                version = env!("CARGO_PKG_VERSION"),
+                debug_mode = preferences.debug_mode,
+                "OreoTerm initialized"
+            );
             let bounds = if preferences.restore {
                 terminal::restore::bounds()
                     .filter(|b| {
@@ -51,7 +109,7 @@ fn main() -> anyhow::Result<()> {
                 window_background: preferences.appearance(),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("MySftp · Terminal".into()),
+                    title: Some("OreoTerm · Terminal".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(gpui::point(px(12.), px(12.))),
                 }),
@@ -65,7 +123,8 @@ fn main() -> anyhow::Result<()> {
 
             cx.spawn(async move |cx| {
                 if let Err(err) = opening.await {
-                    eprintln!("failed to open MySftp window: {err}");
+                    tracing::error!(target: "app_gpui", "failed to open OreoTerm window: {err}");
+                    eprintln!("failed to open OreoTerm window: {err}");
                     cx.update(|cx| cx.quit());
                 }
             })

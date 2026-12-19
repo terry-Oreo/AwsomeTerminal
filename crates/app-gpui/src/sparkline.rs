@@ -3,13 +3,34 @@ use gpui::{IntoElement, PathBuilder, Styled, canvas, point, px};
 
 /// GPU-accelerated Metal sparkline rendering recent transfer throughput samples (bytes/sec).
 pub fn speed_sparkline(samples: Vec<f64>) -> impl IntoElement {
+    metric_sparkline(
+        samples,
+        theme::accent_cyan(),
+        gpui::rgba(0x22d3ee30),
+        gpui::rgba(0x22d3ee00),
+        1024.0,
+        px(140.),
+        px(20.),
+    )
+}
+
+/// GPU-accelerated Metal sparkline for numeric telemetry series.
+pub fn metric_sparkline(
+    samples: Vec<f64>,
+    stroke_color: gpui::Rgba,
+    fill_top: gpui::Rgba,
+    fill_bottom: gpui::Rgba,
+    min_scale: f64,
+    width: gpui::Pixels,
+    height: gpui::Pixels,
+) -> impl IntoElement {
     canvas(
         move |_bounds, _window, _cx| samples,
         move |bounds, samples, window, _cx| {
             if samples.len() < 2 {
                 return;
             }
-            let max_v = samples.iter().copied().fold(1024.0_f64, f64::max);
+            let max_v = samples.iter().copied().fold(min_scale.max(1.0), f64::max);
             let w = f32::from(bounds.size.width).max(1.0);
             let h = f32::from(bounds.size.height).max(1.0);
             let step = w / ((samples.len() - 1) as f32);
@@ -35,16 +56,16 @@ pub fn speed_sparkline(samples: Vec<f64>) -> impl IntoElement {
                     path,
                     gpui::linear_gradient(
                         180.,
-                        gpui::linear_color_stop(gpui::rgba(0x22d3ee30), 0.),
-                        gpui::linear_color_stop(gpui::rgba(0x22d3ee00), 1.),
+                        gpui::linear_color_stop(fill_top, 0.),
+                        gpui::linear_color_stop(fill_bottom, 1.),
                     ),
                 );
             }
             if let Ok(path) = stroke.build() {
-                window.paint_path(path, theme::accent_cyan());
+                window.paint_path(path, stroke_color);
             }
         },
     )
-    .w(px(140.))
-    .h(px(20.))
+    .w(width)
+    .h(height)
 }

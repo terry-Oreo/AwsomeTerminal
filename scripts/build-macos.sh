@@ -8,17 +8,25 @@ case "$profile" in
     *) echo 'Usage: scripts/build-macos.sh [debug|release]' >&2; exit 2 ;;
 esac
 target=${CARGO_TARGET_DIR:-target}
-bundle="$target/MySftp.app"
-mkdir -p "$bundle/Contents/MacOS"
-cp "$target/$profile/app-gpui" "$bundle/Contents/MacOS/MySftp.new"
-mv "$bundle/Contents/MacOS/MySftp.new" "$bundle/Contents/MacOS/MySftp"
+bundle="$target/OreoTerm.app"
+rm -rf "$target/MySftp.app"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+cp "$target/$profile/app-gpui" "$bundle/Contents/MacOS/OreoTerm.new"
+mv "$bundle/Contents/MacOS/OreoTerm.new" "$bundle/Contents/MacOS/OreoTerm"
+if [ ! -f "ui-design/icon/AppIcon.icns" ]; then
+    echo "Missing required app icon: ui-design/icon/AppIcon.icns" >&2
+    exit 1
+fi
+cp "ui-design/icon/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>local.mysftp.terminal</string>
-<key>CFBundleExecutable</key><string>MySftp</string>
-<key>CFBundleName</key><string>MySftp</string>
+<key>CFBundleIdentifier</key><string>local.oreoterm.app</string>
+<key>CFBundleExecutable</key><string>OreoTerm</string>
+<key>CFBundleName</key><string>OreoTerm</string>
+<key>CFBundleDisplayName</key><string>OreoTerm</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>

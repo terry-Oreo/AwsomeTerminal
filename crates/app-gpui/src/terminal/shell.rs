@@ -8,10 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const COMMON: &str = r#"_ms_emit() { local x; x=$(printf '%s' "$2" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;MySftp/%s/%s\007' "$1" "$x"; }"#;
+const COMMON: &str = r#"_ms_emit() { local x; x=$(printf '%s' "$2" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;OreoTerm/%s/%s\007' "$1" "$x"; }"#;
 const ZSH: &str = r#"_ms_before() { [[ "$1" == ' '* ]] || _ms_emit cmd "$1"; }; _ms_prompt() { local rc=$?; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; autoload -Uz add-zsh-hook; add-zsh-hook preexec _ms_before; add-zsh-hook precmd _ms_prompt"#;
 const BASH: &str = r#"_ms_prompt() { local rc=$? line; line=$(HISTTIMEFORMAT= builtin history 1); if [[ -n "${_ms_last+x}" && "$line" != "$_ms_last" ]]; then _ms_emit cmd "$(builtin fc -ln -1 | sed 's/^[[:space:]]*//')"; fi; _ms_last=$line; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; PROMPT_COMMAND="_ms_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}""#;
-const FISH: &str = r#"function _ms_emit; set -l x (printf '%s' "$argv[2]" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;MySftp/%s/%s\007' "$argv[1]" "$x"; end; function _ms_preexec --on-event fish_preexec; _ms_emit cmd "$argv[1]"; end; function _ms_postexec --on-event fish_postexec; set -l rc $status; _ms_emit host "$USER@"(hostname -s 2>/dev/null || hostname); _ms_emit $rc "$PWD"; end"#;
+const FISH: &str = r#"function _ms_emit; set -l x (printf '%s' "$argv[2]" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;OreoTerm/%s/%s\007' "$argv[1]" "$x"; end; function _ms_preexec --on-event fish_preexec; _ms_emit cmd "$argv[1]"; end; function _ms_postexec --on-event fish_postexec; set -l rc $status; _ms_emit host "$USER@"(hostname -s 2>/dev/null || hostname); _ms_emit $rc "$PWD"; end"#;
 
 pub fn integration() -> String {
     format!(
@@ -37,7 +37,7 @@ pub fn launch(ssh: Option<&[String]>, cwd: Option<PathBuf>) -> io::Result<Launch
     let mut env = HashMap::from([
         ("TERM".into(), "xterm-256color".into()),
         ("COLORTERM".into(), "truecolor".into()),
-        ("TERM_PROGRAM".into(), "MySftp".into()),
+        ("TERM_PROGRAM".into(), "OreoTerm".into()),
     ]);
     if let Some(args) = ssh {
         return Ok(Launch {
@@ -270,7 +270,9 @@ pub struct ShellState {
 }
 impl ShellState {
     pub fn observe(&mut self, title: &str) -> Option<ShellEvent> {
-        let rest = title.strip_prefix("MySftp/")?;
+        let rest = title
+            .strip_prefix("OreoTerm/")
+            .or_else(|| title.strip_prefix("MySftp/"))?;
         let (kind, raw) = rest.split_once('/')?;
         if raw.len() > 16384 {
             return None;
@@ -427,13 +429,13 @@ mod tests {
     fn command_directory_and_exit_status() {
         let mut s = ShellState::default();
         assert_eq!(
-            s.observe("MySftp/cmd/6c73"),
+            s.observe("OreoTerm/cmd/6c73"),
             Some(ShellEvent::Cmd("ls".into()))
         );
         assert!(s.busy);
         assert_eq!(s.history, ["ls"]);
         assert_eq!(
-            s.observe("MySftp/1/2f746d70"),
+            s.observe("OreoTerm/1/2f746d70"),
             Some(ShellEvent::Prompt {
                 status: 1,
                 cwd: "/tmp".into()
@@ -442,12 +444,19 @@ mod tests {
         assert_eq!(s.cwd, Some("/tmp".into()));
         assert_eq!(s.status, Some(1));
         assert_eq!(s.dirs, [PathBuf::from("/tmp")]);
-        assert!(s.observe("MySftp/0/2f0a").is_none());
+        assert!(s.observe("OreoTerm/0/2f0a").is_none());
         assert_eq!(s.cwd, Some("/tmp".into()));
         assert!(matches!(
-            s.observe(&format!("MySftp/host/{}", hex::encode("alice@web01.example.com"))),
+            s.observe(&format!("OreoTerm/host/{}", hex::encode("alice@web01.example.com"))),
             Some(ShellEvent::Host { user, host }) if user == "alice" && host == "web01"
         ));
+        assert_eq!(
+            s.observe("MySftp/0/2f746d70"),
+            Some(ShellEvent::Prompt {
+                status: 0,
+                cwd: "/tmp".into()
+            })
+        );
     }
 
     #[test]
