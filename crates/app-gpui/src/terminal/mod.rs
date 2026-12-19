@@ -13,6 +13,7 @@ use layout::{Divider, Layout};
 use restore::Remote;
 mod input;
 mod paint;
+mod resources;
 mod session;
 mod settings;
 
@@ -94,6 +95,7 @@ pub struct Workspace {
     settings_marked: String,
     show_files: bool,
     ssh_sidebar: Option<sidebar::Hosts>,
+    monitor: resources::Monitor,
     prefs: Preferences,
     tabs: Vec<Tab>,
     active: usize,
@@ -189,6 +191,7 @@ impl Workspace {
             settings_marked: String::new(),
             show_files: false,
             ssh_sidebar: None,
+            monitor: resources::Monitor::default(),
             tabs: vec![],
             active: 0,
             next_id: 0,
@@ -225,6 +228,7 @@ impl Workspace {
         }
         this.prefs.apply(window);
         this.sync_debug_monitor(window, cx);
+        Self::start_monitor(cx);
         cx.observe_window_bounds(window, |s, w, cx| {
             s.checkpoint(w);
             cx.notify();
@@ -1444,13 +1448,14 @@ impl Workspace {
             for (i, b) in rects {
                 let view = cx.entity();
                 let focused = i == tab.active;
+                let chart_h = px(36.).min((b.size.height - px(44.)).max(px(0.)));
                 let pane = div()
                     .id(("pane", i))
                     .absolute()
                     .left(b.left() - left)
                     .top(b.top() - px(38.))
                     .w(b.size.width)
-                    .h(b.size.height)
+                    .h(b.size.height - chart_h)
                     .overflow_hidden()
                     .p(px(10.))
                     .cursor_text()
@@ -1541,7 +1546,14 @@ impl Workspace {
                         )
                         .size_full(),
                     );
-                panes = panes.child(pane);
+                panes = panes.child(pane).child(
+                    self.charts(&tab.panes[i], b.size.width)
+                        .absolute()
+                        .left(b.left() - left)
+                        .top(b.bottom() - px(38.) - chart_h)
+                        .w(b.size.width)
+                        .h(chart_h),
+                );
             }
             for (n, divider) in bars.into_iter().enumerate() {
                 let b = divider.bar;

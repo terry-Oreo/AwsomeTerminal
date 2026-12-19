@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const SSH_HOOK: &str = include_str!("ssh-hook.sh");
 const COMMON: &str = r#"_ms_emit() { local x; x=$(printf '%s' "$2" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;OreoTerm/%s/%s\007' "$1" "$x"; }"#;
 const ZSH: &str = r#"_ms_before() { [[ "$1" == ' '* ]] || _ms_emit cmd "$1"; }; _ms_prompt() { local rc=$?; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; autoload -Uz add-zsh-hook; add-zsh-hook preexec _ms_before; add-zsh-hook precmd _ms_prompt"#;
 const BASH: &str = r#"_ms_prompt() { local rc=$? line; line=$(HISTTIMEFORMAT= builtin history 1); if [[ -n "${_ms_last+x}" && "$line" != "$_ms_last" ]]; then _ms_emit cmd "$(builtin fc -ln -1 | sed 's/^[[:space:]]*//')"; fi; _ms_last=$line; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; PROMPT_COMMAND="_ms_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}""#;
@@ -69,7 +70,7 @@ pub fn launch(ssh: Option<&[String]>, cwd: Option<PathBuf>) -> io::Result<Launch
             // Keep normal login startup files, including a custom ZDOTDIR.
             for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
                 let tail = if name == ".zlogin" {
-                    format!("{COMMON}\n{ZSH}")
+                    format!("{COMMON}\n{ZSH}\n{SSH_HOOK}")
                 } else {
                     "_MS_DOT=$ZDOTDIR; ZDOTDIR=$_MS_HOOK".into()
                 };
@@ -95,6 +96,7 @@ pub fn launch(ssh: Option<&[String]>, cwd: Option<PathBuf>) -> io::Result<Launch
 for f in ~/.bash_profile ~/.bash_login ~/.profile; do if [[ -r "$f" ]]; then source "$f"; break; fi; done
 {COMMON}
 {BASH}
+{SSH_HOOK}
 "#
                 ),
             )?;

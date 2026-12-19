@@ -331,6 +331,8 @@ fn english_label(label: &str) -> &str {
         "填满" => "Fill",
         "适应" => "Fit",
         "拉伸" => "Stretch",
+        "资源不可用" => "Metrics unavailable",
+        "正在采样…" => "Sampling…",
         "本地" => "Local",
         "远端" => "Remote",
         "演示" => "Presentation",

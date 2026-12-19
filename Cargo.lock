@@ -256,6 +256,7 @@ dependencies = [
  "gpui_platform",
  "hex",
  "libc",
+ "mach2",
  "objc2 0.6.5",
  "proto-s3",
  "proto-sftp",

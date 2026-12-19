@@ -90,7 +90,20 @@ pub fn launch(opts: &Launch) -> io::Result<(Uuid, UnixStream)> {
 }
 
 pub fn main(id: Uuid) -> io::Result<()> {
-    let opts: Launch = serde_json::from_reader(io::stdin().lock())?;
+    let mut opts: Launch = serde_json::from_reader(io::stdin().lock())?;
+    let path = socket(id)?;
+    let control = path.with_extension("ssh");
+    let control_path = control.to_string_lossy().into_owned();
+    if opts.program == "/usr/bin/ssh" {
+        opts.args.splice(0..0, [
+            "-oControlMaster=yes".into(),
+            "-oControlPersist=no".into(),
+            "-S".into(),
+            control_path,
+        ]);
+    } else {
+        opts.env.insert("OREOTERM_CONTROL".into(), control_path);
+    }
     let mut pty = tty::new(
         &tty::Options {
             shell: Some(tty::Shell::new(opts.program, opts.args)),
@@ -101,11 +114,11 @@ pub fn main(id: Uuid) -> io::Result<()> {
         DEFAULT_SIZE,
         0,
     )?;
-    let path = socket(id)?;
     let listener = UnixListener::bind(&path)?;
     println!("ready");
     let result = serve(&mut pty, &listener);
     let _ = fs::remove_file(path);
+    let _ = fs::remove_file(control);
     result
 }
 
