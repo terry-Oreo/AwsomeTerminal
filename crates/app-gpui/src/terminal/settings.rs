@@ -102,6 +102,7 @@ enum Page {
     Text,
     Sessions,
     Shortcuts,
+    Mcp,
 }
 
 #[derive(Default)]
@@ -113,6 +114,7 @@ pub(super) struct Settings {
     pub(super) editing_field: Option<(RuleKind, String)>,
     page: Page,
     recording: Option<usize>,
+    mcp_copied: Option<bool>,
     warning: Option<&'static str>,
 }
 
@@ -870,6 +872,139 @@ impl Workspace {
                 .child(self.button("paste-hist",tr("粘贴历史"),false,Action::Tool(Tool::PasteHistory),cx))
                 .child(self.button("copy-mode",tr("复制模式"),false,Action::CopyMode,cx)))))
     }
+    fn mcp_settings(&self, settings: &Settings, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use super::mcp::Access;
+        let mut config = row(tr("客户端配置")).child("stdio");
+        for (toml, label) in [(true, tr("复制 Codex 配置")), (false, tr("复制 JSON"))] {
+            config = config.child(
+                    div()
+                        .id(label)
+                        .px(px(9.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(theme::bg_elevated())
+                        .text_color(theme::accent_cyan())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgba(0x213048ff)))
+                        .child(if settings.mcp_copied == Some(toml) { tr("已复制") } else { label })
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |s,_,_,cx| {
+                            match std::env::current_exe() {
+                                Ok(exe) => {
+                                    let path = exe.to_string_lossy();
+                                    let config = if toml {
+                                        format!("[mcp_servers.oreoterm]\ncommand = {}\nargs = [\"--mcp\"]\n",serde_json::json!(path))
+                                    } else {
+                                        serde_json::json!({"mcpServers":{"oreoterm":{"command":path,"args":["--mcp"]}}}).to_string()
+                                    };
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(config));
+                                    if let Some(st) = &mut s.settings {
+                                        st.mcp_copied = Some(toml);
+                                    }
+                                    s.error = None;
+                                }
+                                Err(e) => s.error = Some(e.to_string()),
+                            }
+                            cx.notify();
+                        })),
+                );
+        }
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(config)
+            .child(rule())
+            .child(tr("选择允许 AI 访问的终端分屏"))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_secondary())
+                    .child(tr(
+                        "共享后，本机同一用户的程序可以读取屏幕和回滚记录，包括共享前的内容。",
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::accent_amber())
+                    .child(tr(
+                        "读写允许直接执行命令，包括在 SSH 会话中。请仅共享可信分屏。",
+                    )),
+            )
+            .child(rule());
+        let mut count = 0;
+        for (ti, tab) in self.tabs.iter().enumerate() {
+            for (pi, pane) in tab.panes.iter().enumerate().filter(|(_, p)| !p.exited) {
+                count += 1;
+                let id = pane.id;
+                let current = pane.mcp.as_ref().map_or(Access::Off, |g| g.access);
+                let target = pane
+                    .active_remote()
+                    .map(|r| format!("SSH · {}", r.host))
+                    .unwrap_or_else(|| tr("本地").into());
+                let mut line = div()
+                    .id(("mcp", id))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_h(px(36.))
+                    .child(
+                        div()
+                            .font_family(theme::mono_font())
+                            .text_color(if ti == self.active && pi == tab.active {
+                                theme::accent_cyan()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .child(format!("{}.{}", ti + 1, pi + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{target}   {}", pane.title)),
+                    );
+                for (access, label) in [
+                    (Access::Off, tr("不共享")),
+                    (Access::ReadOnly, tr("只读")),
+                    (Access::ReadWrite, tr("读写")),
+                ] {
+                    line = line.child(
+                        div()
+                            .id(label)
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .px(px(9.))
+                            .py(px(5.))
+                            .text_color(theme::text_secondary())
+                            .when(access == current, |d| {
+                                if access == Access::ReadWrite {
+                                    d.bg(rgba(0xf59e0b22)).text_color(theme::accent_amber())
+                                } else {
+                                    d.bg(rgba(0x22d3ee18)).text_color(theme::accent_cyan())
+                                }
+                            })
+                            .hover(|d| d.bg(rgba(0xffffff14)))
+                            .child(label)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, _, _, cx| {
+                                    s.error = s
+                                        .set_mcp_access(id, access, cx)
+                                        .err()
+                                        .map(|e| format!("MCP · {e}"));
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                }
+                body = body.child(line);
+            }
+        }
+        body.when(count == 0, |d| d.child(tr("没有运行中的终端会话")))
+    }
+
     pub(super) fn settings_view(
         &self,
         settings: &Settings,
@@ -1003,6 +1138,8 @@ impl Workspace {
                         )
                 }))
                 .into_any_element()
+        } else if settings.page == Page::Mcp {
+            self.mcp_settings(settings, cx).into_any_element()
         } else if keys {
             self.shortcut_list(settings, cx).into_any_element()
         } else {
@@ -1020,6 +1157,7 @@ impl Workspace {
             (Page::Text, tr("字体与光标")),
             (Page::Sessions, tr("分屏与会话")),
             (Page::Shortcuts, tr("快捷键")),
+            (Page::Mcp, "MCP"),
         ] {
             header = header.child(
                 div()
@@ -1054,6 +1192,8 @@ impl Workspace {
                 .warning
                 .unwrap_or(if keys {
                     tr("点击组合键后按 ⌘ 或 ⌘⇧ 加字母，Esc 取消。")
+                } else if settings.page == Page::Mcp {
+                    tr("仅本次共享。关闭分屏或退出应用后，需重新授权。")
                 } else if settings.font.is_some() {
                     tr("输入字体名称搜索，按 Esc 返回。")
                 } else {
@@ -1075,7 +1215,7 @@ impl Workspace {
                     .id((
                         "settings-body",
                         if settings.font.is_some() {
-                            4usize
+                            5usize
                         } else {
                             settings.page as usize
                         },

@@ -1,5 +1,9 @@
 //! The MCP client launches this binary with --mcp. Discovery works even while
 //! the GUI is closed. Only individual tool calls cross the private local socket.
+mod server;
+mod sessions;
+pub(super) use sessions::{Access, Grant};
+
 use super::host;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -92,9 +96,13 @@ fn tools() -> Value {
 
 fn forward(tool: Tool) -> Reply {
     let path = host::private_dir().map_err(|e| e.to_string())?.join(SOCKET);
+    exchange(&path, tool)
+}
+
+fn exchange(path: &std::path::Path, tool: Tool) -> Reply {
     let mut socket = UnixStream::connect(path)
         .map_err(|e| format!("Open OreoTerm and share a live pane in Settings → MCP ({e})."))?;
-    let exchange = || -> io::Result<Reply> {
+    let request = || -> io::Result<Reply> {
         let timeout = Some(Duration::from_secs(5));
         socket.set_read_timeout(timeout)?;
         socket.set_write_timeout(timeout)?;
@@ -104,7 +112,7 @@ fn forward(tool: Tool) -> Reply {
         socket.take(MAX_REPLY + 1).read_to_end(&mut bytes)?;
         Ok(serde_json::from_slice(&bytes)?)
     };
-    exchange().map_err(|e| {
+    request().map_err(|e| {
         format!("MCP connection interrupted ({e}). Check the pane before retrying input.")
     })?
 }

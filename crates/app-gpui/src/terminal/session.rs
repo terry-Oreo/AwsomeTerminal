@@ -126,7 +126,7 @@ impl Session {
         Self::connect(id, stream, keep, scrollback)
     }
 
-    fn connect(
+    pub(super) fn connect(
         id: Uuid,
         mut stream: UnixStream,
         keep: bool,
@@ -244,12 +244,17 @@ impl Session {
         self.send_bytes(text.as_bytes());
     }
     pub fn send_bytes(&self, text: &[u8]) {
+        let _ = self.try_send_bytes(text);
+    }
+
+    pub(super) fn try_send_bytes(&self, text: &[u8]) -> std::io::Result<()> {
         for chunk in text.chunks(u16::MAX as usize) {
             let mut msg = vec![1];
             msg.extend((chunk.len() as u16).to_be_bytes());
             msg.extend(chunk);
-            let _ = self.tx.send(msg);
+            self.tx.send(msg).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
         }
+        Ok(())
     }
 
     pub fn input(&self, text: String) {
@@ -370,6 +375,7 @@ mod tests {
         let mut pane = Pane {
             id: 1,
             session,
+            mcp: None,
             shell: Default::default(),
             remote: Some(Remote::from_profile(&core_model::SftpProfile::new("demo"))),
             inferred_remote: None,

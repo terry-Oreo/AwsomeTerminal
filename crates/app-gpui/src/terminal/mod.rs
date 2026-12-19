@@ -56,6 +56,7 @@ pub struct Preferences {
 struct Pane {
     id: usize,
     session: Session,
+    mcp: Option<mcp::Grant>,
     shell: shell::ShellState,
     remote: Option<Remote>,
     inferred_remote: Option<Remote>,
@@ -421,7 +422,10 @@ impl Workspace {
                                 s.tabs[tab_idx].panes[pane_idx].title = title.clone()
                             }
                             Event::Exit | Event::ChildExit(_) => {
-                                s.tabs[tab_idx].panes[pane_idx].exited = true
+                                let p = &mut s.tabs[tab_idx].panes[pane_idx];
+                                p.exited = true;
+                                p.mcp = None;
+                                cx.notify();
                             }
                             Event::PtyWrite(t) => s.tabs[tab_idx].panes[pane_idx].session.send(t),
                             Event::TextAreaSizeRequest(reply) => {
@@ -438,8 +442,14 @@ impl Workspace {
                             _ => {}
                         }
                     }
+                    let pane = &mut s.tabs[tab_idx].panes[pane_idx];
+                    let changed_host = was_remote != pane.active_remote().is_some();
+                    if changed_host {
+                        pane.mcp = None;
+                        cx.notify();
+                    }
                     if tab_idx == s.active && pane_idx == s.tabs[tab_idx].active
-                        && was_remote != s.tabs[tab_idx].panes[pane_idx].active_remote().is_some()
+                        && changed_host
                         && matches!(s.tool, Some(tools::Tool::History | tools::Tool::PasteHistory | tools::Tool::PasteEdit))
                     {
                         s.tool = None;
@@ -480,6 +490,7 @@ impl Workspace {
         Ok(Pane {
             id,
             session,
+            mcp: None,
             title: initial_title,
             remote,
             inferred_remote: None,
@@ -1222,6 +1233,15 @@ impl Workspace {
                             .child(format!("{}", i + 1)),
                     )
                     .child(div().max_w(px(150.)).truncate().child(title))
+                    .when(!self.show_files, |d| {
+                        let mut grants = self.tabs[i].panes.iter().filter_map(|p| p.mcp.as_ref());
+                        let writable = grants.clone().any(|g| g.access == mcp::Access::ReadWrite);
+                        d.when(grants.next().is_some(), |d| d.child(
+                            div().text_size(px(10.))
+                                .text_color(if writable { theme::accent_amber() } else { theme::accent_cyan() })
+                                .child(if writable { "MCP RW" } else { "MCP R" })
+                        ))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, _, w, cx| {
