@@ -142,6 +142,7 @@ fn english_label(label: &str) -> &str {
         "运行中" => "Running",
         "确认当前是空白 zsh / bash 提示符，按 ↵ 插入脚本，再按 ↵ 执行" => "At an empty zsh or bash prompt, press ↵ to insert the script, then ↵ to run it.",
         "全部终端" => "All Terminals",
+        "↑↓ 选择 · ↵ 填入" => "↑↓ Select · ↵ Insert",
         "命令历史" => "Command History",
         "历史目录 (↵ 填入 cd 命令)" => "Directory History (↵ inserts cd)",
         "自动补全" => "Autocomplete",

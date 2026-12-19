@@ -46,7 +46,14 @@ The **Background transparency** slider ranges from 0% (opaque) to 100% (clear). 
 | ⌘+Click | Open URLs, local files/paths, or remote paths in SFTP |
 | ⌘⇧I / ⌘⇧O | Insert shell integration hook on SSH / open current remote directory in SFTP |
 | ⌘⇧F | Switch between terminal and file transfer |
+| ⌥⌘S | Toggle the SSH sidebar on either page |
 | ⌘J | Show or hide transfer progress on either page |
+
+**SSH sidebar** opens on the left by default. Move it to the right in Settings → Panes & Sessions. Both pages share SFTP bookmarks and `~/.ssh/config` aliases. Choose SSH or SFTP next to a host to open a new tab. Choose Manage to edit bookmarks. System OpenSSH may prompt for separate authentication.
+
+**Resource charts** show CPU, RAM and swap usage plus network receive and transmit rates under each visible pane. Sampling runs every three seconds. Linux and macOS hosts must allow an extra command channel on the existing SSH connection. Open a terminal from the sidebar or SFTP, or use a standard interactive system `ssh` login from local zsh or bash. Custom SSH wrappers or multiplexing restrictions may make metrics unavailable.
+
+**Session history** opens at the cursor with ⌘R for commands or ⌘⇧H for pastes. Type to filter, switch lists with Tab, select with ↑↓, insert with Return or dismiss with Esc. Review multiline pastes before sending with ⌘↵. Each pane keeps up to 300 commands and 50 pastes in memory. Without shell integration, remote history relies on common prompts and echoed commands. If a custom prompt causes missed entries, press ⌘⇧I at an empty remote zsh or bash prompt and follow the instructions.
 
 Drag to select, double-click to select a word, or triple-click to select a line. Hold Shift while selecting/scrolling to override mouse reporting in Vim/tmux. Drag local files onto a local pane to insert shell-quoted paths, or onto an SSH pane to upload to the remote working directory. Inferred SSH sessions or an unknown directory require confirmation. Dropping onto the file browser uses its displayed directory.
 

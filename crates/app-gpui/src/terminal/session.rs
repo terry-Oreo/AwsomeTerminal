@@ -168,7 +168,12 @@ impl Session {
                 if n == 0 {
                     break;
                 }
-                advance_and_track_scroll(&mut parser, &mut *grid.lock(), &buf[..n], &scroll_counter);
+                advance_and_track_scroll(
+                    &mut parser,
+                    &mut *grid.lock(),
+                    &buf[..n],
+                    &scroll_counter,
+                );
                 if send.send(Event::Wakeup).is_err() {
                     break;
                 }
@@ -184,6 +189,10 @@ impl Session {
         };
         session.persist(keep);
         Ok((session, rx))
+    }
+
+    pub fn scrolled(&self) -> i32 {
+        self.scrolled.load(Ordering::Relaxed) as i32
     }
 
     pub fn take_scrolled(&self) -> i32 {
@@ -353,6 +362,50 @@ mod tests {
     }
 
     #[test]
+    fn unintegrated_ssh_uses_completed_echo_and_skips_passwords() {
+        use super::super::{Pane, restore::Remote};
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&0u32.to_be_bytes()).unwrap();
+        let (session, mut rx) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
+        let mut pane = Pane {
+            id: 1,
+            session,
+            shell: Default::default(),
+            remote: Some(Remote::from_profile(&core_model::SftpProfile::new("demo"))),
+            inferred_remote: None,
+            saved_local_profile: None,
+            title: String::new(),
+            exited: false,
+            bounds: Default::default(),
+            cursor: Default::default(),
+            wheel: 0.,
+            mouse_down: None,
+        };
+        assert!(matches!(rx.blocking_recv(), Some(Event::Wakeup)));
+        let mut echo = |bytes: &[u8]| {
+            peer.write_all(bytes).unwrap();
+            assert!(matches!(rx.blocking_recv(), Some(Event::Wakeup)));
+        };
+        echo(b"Password: ");
+        pane.record_paste("secret");
+        pane.begin_submission();
+        echo(b"\r\nuser@demo:~$ ");
+        pane.finish_submission();
+        assert!(pane.shell.records.commands.is_empty());
+        assert!(pane.shell.records.pastes.is_empty());
+        pane.record_paste("echo hello");
+        echo(b"echo he");
+        pane.begin_submission();
+        echo(b"llo\r\nhello\r\nuser@demo:~$ ");
+        pane.finish_submission();
+        assert_eq!(pane.shell.records.commands, ["echo hello"]);
+        assert_eq!(pane.shell.records.pastes, ["echo hello"]);
+        echo(b"\x1b[?1049h$ ");
+        pane.record_paste("editor data");
+        assert_eq!(pane.shell.records.pastes, ["echo hello"]);
+    }
+
+    #[test]
     fn interactive_pty_resize_color_and_unicode() {
         let id = Uuid::new_v4();
         let listener = std::os::unix::net::UnixListener::bind(host::socket(id).unwrap()).unwrap();
@@ -370,7 +423,8 @@ mod tests {
             host::serve(&mut pty, &listener).unwrap();
             let _ = std::fs::remove_file(host::socket(id).unwrap());
         });
-        let (mut session, _rx) = Session::connect(id, host::attach(id).unwrap(), true, 10_000).unwrap();
+        let (mut session, _rx) =
+            Session::connect(id, host::attach(id).unwrap(), true, 10_000).unwrap();
         session.resize(WindowSize {
             num_cols: 85,
             num_lines: 25,

@@ -1,5 +1,5 @@
-use crate::i18n::tr;
 use super::*;
+use crate::i18n::tr;
 use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Direction, Line, Point, Side},
@@ -60,12 +60,13 @@ impl Workspace {
     }
     pub(super) fn refresh_tool(&mut self) {
         self.tool_index = 0;
+        let query = self.tool_query.to_lowercase();
         self.hits = match self.tool {
             Some(Tool::History) => self
                 .current()
                 .into_iter()
-                .flat_map(|p| p.shell.history.iter().rev())
-                .filter(|cmd| cmd.contains(&self.tool_query))
+                .flat_map(|p| p.shell.records.commands.iter().rev())
+                .filter(|cmd| cmd.to_lowercase().contains(&query))
                 .map(|cmd| Hit {
                     label: cmd.clone(),
                     value: None,
@@ -77,7 +78,7 @@ impl Workspace {
                 .into_iter()
                 .flat_map(|p| p.shell.dirs.iter().rev())
                 .map(|d| d.to_string_lossy().into_owned())
-                .filter(|d| self.tool_query.is_empty() || d.to_lowercase().contains(&self.tool_query.to_lowercase()))
+                .filter(|d| self.tool_query.is_empty() || d.to_lowercase().contains(&query))
                 .map(|d| {
                     let quoted = core_model::shell_quote_str(&d);
                     Hit {
@@ -88,13 +89,10 @@ impl Workspace {
                 })
                 .collect(),
             Some(Tool::PasteHistory) => self
-                .paste_history
-                .iter()
-                .rev()
-                .filter(|t| {
-                    self.tool_query.is_empty()
-                        || t.to_lowercase().contains(&self.tool_query.to_lowercase())
-                })
+                .current()
+                .into_iter()
+                .flat_map(|p| p.shell.records.pastes.iter().rev())
+                .filter(|t| self.tool_query.is_empty() || t.to_lowercase().contains(&query))
                 .map(|t| {
                     let lines = t.lines().count();
                     let first = t.lines().next().unwrap_or("").trim();
@@ -120,7 +118,8 @@ impl Workspace {
                     );
                     for candidate in text.rsplit(|c| !word(c)).chain(
                         p.shell
-                            .history
+                            .records
+                            .commands
                             .iter()
                             .rev()
                             .flat_map(|s| s.split(|c| !word(c))),
@@ -210,8 +209,8 @@ impl Workspace {
         if self.tool == Some(Tool::PasteEdit) {
             let text = self.tool_query.clone();
             if !text.is_empty() {
-                self.record_paste(&text);
-                if let Some(p) = self.current() {
+                if let Some(p) = self.current_mut() {
+                    p.record_paste(&text);
                     p.session.paste(&text);
                 }
             }
@@ -223,6 +222,14 @@ impl Workspace {
         let Some(hit) = self.hits.get(i).cloned() else {
             return;
         };
+        if self.tool == Some(Tool::PasteHistory)
+            && let Some(value) = hit.value.as_ref()
+            && value.contains(['\n', '\r', '\t'])
+        {
+            self.start_paste_edit(value.clone());
+            cx.notify();
+            return;
+        }
         if let Some((t, p, a, b)) = hit.target {
             self.commit_settings_field();
             self.active = t;
@@ -272,6 +279,21 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if matches!(self.tool, Some(Tool::History | Tool::PasteHistory)) {
+            let switch = match k.key.as_str() {
+                "r" if k.modifiers.platform => Some(Tool::History),
+                "h" if k.modifiers.platform && k.modifiers.shift => Some(Tool::PasteHistory),
+                "tab" if self.tool == Some(Tool::History) => Some(Tool::PasteHistory),
+                "tab" => Some(Tool::History),
+                _ => None,
+            };
+            if let Some(next) = switch {
+                self.tool = Some(next);
+                self.refresh_tool();
+                cx.notify();
+                return true;
+            }
+        }
         if self.tool == Some(Tool::PasteEdit) {
             match k.key.as_str() {
                 "escape" => {
@@ -342,8 +364,10 @@ impl Workspace {
             Tool::PasteEdit => tr("编辑后粘贴 (⌘↵ 粘贴 · Esc 取消)"),
             Tool::Integrate => tr("启用当前 Shell 的目录与命令标记"),
         };
-        let first = self.tool_index.saturating_sub(5);
-        div()
+        let board = matches!(tool, Tool::History | Tool::PasteHistory);
+        let rows = if board { 5 } else { 7 };
+        let first = self.tool_index.saturating_sub(rows - 1);
+        let overlay = div()
             .absolute()
             .inset_0()
             .occlude()
@@ -354,233 +378,279 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
                     s.tool = None;
+                    s.hits.clear();
                     cx.notify();
                 }),
-            )
-            .child(
-                div()
-                    .w(px(660.))
-                    .p(px(14.))
-                    .bg(theme::bg_sidebar())
-                    .border_1()
-                    .border_color(theme::border_strong())
-                    .rounded(px(10.))
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            );
+        let card =
+            div()
+                .w(px(if board { 476. } else { 660. }))
+                .p(px(14.))
+                .bg(theme::bg_sidebar())
+                .border_1()
+                .border_color(theme::border_strong())
+                .rounded(px(10.))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_color(theme::accent_cyan())
+                        .text_size(px(13.))
+                        .when(!board, |d| d.child(div().flex_1().child(title)))
+                        .when(board, |d| {
+                            let mut tabs = div().flex().flex_1().h(px(26.)).items_center();
+                            for (id, label, tab) in [
+                                ("cmd-records", tr("命令历史"), Tool::History),
+                                ("paste-records", tr("粘贴历史"), Tool::PasteHistory),
+                            ] {
+                                tabs = tabs.child(crate::app::tab_btn(
+                                    id,
+                                    label,
+                                    tool == tab,
+                                    cx.listener(move |s, _, _, cx| {
+                                        s.tool = Some(tab);
+                                        s.refresh_tool();
+                                        cx.notify();
+                                    }),
+                                ));
+                            }
+                            d.child(tabs).child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::text_secondary())
+                                    .child(format!(
+                                        "{} / {}   {}",
+                                        if self.hits.is_empty() {
+                                            0
+                                        } else {
+                                            self.tool_index + 1
+                                        },
+                                        self.hits.len(),
+                                        tr("↑↓ 选择 · ↵ 填入")
+                                    )),
+                            )
+                        })
+                        .when(tool == Tool::Global, |d| {
+                            d.child(
+                                div()
+                                    .id("global-regex")
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .font_family(theme::mono_font())
+                                    .text_size(px(11.))
+                                    .bg(if self.tool_regex {
+                                        theme::bg_selected()
+                                    } else {
+                                        theme::bg_elevated().into()
+                                    })
+                                    .text_color(if self.tool_regex {
+                                        theme::accent_cyan()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .child(".*")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|s, _, _, cx| {
+                                            s.tool_regex = !s.tool_regex;
+                                            s.refresh_tool();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("global-case")
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .font_family(theme::mono_font())
+                                    .text_size(px(11.))
+                                    .bg(if self.tool_case {
+                                        theme::bg_selected()
+                                    } else {
+                                        theme::bg_elevated().into()
+                                    })
+                                    .text_color(if self.tool_case {
+                                        theme::accent_cyan()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .child("Aa")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|s, _, _, cx| {
+                                            s.tool_case = !s.tool_case;
+                                            s.refresh_tool();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                        })
+                        .when(!board && tool != Tool::PasteEdit, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::text_secondary())
+                                    .child(tf!(
+                                        "{} / {}   ↑↓ 选择   ↵ 确认   Esc 关闭",
+                                        "{} / {}   ↑↓ Select   ↵ Confirm   Esc Close",
+                                        if self.hits.is_empty() {
+                                            0
+                                        } else {
+                                            self.tool_index + 1
+                                        },
+                                        self.hits.len()
+                                    )),
+                            )
+                        }),
+                )
+                .when(tool == Tool::PasteEdit, |d| {
+                    d.child(
+                        div()
+                            .id("paste-edit-box")
+                            .min_h(px(120.))
+                            .max_h(px(280.))
+                            .overflow_y_scroll()
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(theme::bg_base())
+                            .border_1()
+                            .border_color(theme::border_glow())
+                            .font_family(theme::mono_font())
+                            .text_size(px(12.5))
+                            .text_color(theme::text_primary())
+                            .child(format!("{}{}▏", self.tool_query, self.marked)),
+                    )
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .justify_end()
                             .gap(px(8.))
-                            .text_color(theme::accent_cyan())
-                            .text_size(px(13.))
-                            .child(div().flex_1().child(title))
-                            .when(tool == Tool::Global, |d| {
-                                d.child(
-                                    div()
-                                        .id("global-regex")
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .font_family(theme::mono_font())
-                                        .text_size(px(11.))
-                                        .bg(if self.tool_regex {
-                                            theme::bg_selected()
-                                        } else {
-                                            theme::bg_elevated().into()
-                                        })
-                                        .text_color(if self.tool_regex {
-                                            theme::accent_cyan()
-                                        } else {
-                                            theme::text_secondary()
-                                        })
-                                        .child(".*")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|s, _, _, cx| {
-                                                s.tool_regex = !s.tool_regex;
-                                                s.refresh_tool();
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("global-case")
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .font_family(theme::mono_font())
-                                        .text_size(px(11.))
-                                        .bg(if self.tool_case {
-                                            theme::bg_selected()
-                                        } else {
-                                            theme::bg_elevated().into()
-                                        })
-                                        .text_color(if self.tool_case {
-                                            theme::accent_cyan()
-                                        } else {
-                                            theme::text_secondary()
-                                        })
-                                        .child("Aa")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|s, _, _, cx| {
-                                                s.tool_case = !s.tool_case;
-                                                s.refresh_tool();
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                            })
-                            .when(tool != Tool::PasteEdit, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(theme::text_secondary())
-                                        .child(tf!("{} / {}   ↑↓ 选择   ↵ 确认   Esc 关闭", "{} / {}   ↑↓ Select   ↵ Confirm   Esc Close",
-                                            if self.hits.is_empty() {
-                                                0
-                                            } else {
-                                                self.tool_index + 1
-                                            },
-                                            self.hits.len()
-                                        )),
-                                )
-                            }),
-                    )
-                    .when(tool == Tool::PasteEdit, |d| {
-                        d.child(
-                            div()
-                                .id("paste-edit-box")
-                                .min_h(px(120.))
-                                .max_h(px(280.))
-                                .overflow_y_scroll()
-                                .p(px(10.))
-                                .rounded(px(6.))
-                                .bg(theme::bg_base())
-                                .border_1()
-                                .border_color(theme::border_glow())
-                                .font_family(theme::mono_font())
-                                .text_size(px(12.5))
-                                .text_color(theme::text_primary())
-                                .child(format!("{}{}▏", self.tool_query, self.marked)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .id("paste-cancel")
-                                        .px(px(10.))
-                                        .h(px(26.))
-                                        .rounded(px(6.))
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .bg(theme::bg_elevated())
-                                        .border_1()
-                                        .border_color(theme::border_strong())
-                                        .text_color(theme::text_secondary())
-                                        .text_size(px(12.))
-                                        .hover(|d| d.bg(theme::bg_hover()))
-                                        .child(tr("取消"))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|s, _, _, cx| {
-                                                s.tool = None;
-                                                s.hits.clear();
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("paste-confirm")
-                                        .px(px(12.))
-                                        .h(px(26.))
-                                        .rounded(px(6.))
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .bg(theme::accent_blue())
-                                        .text_color(rgb(0xffffff))
-                                        .text_size(px(12.))
-                                        .child(tr("粘贴到终端 (⌘↵)"))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|s, _, w, cx| s.choose_hit(0, w, cx)),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when(!matches!(tool, Tool::Integrate | Tool::PasteEdit), |d| {
-                        d.child(
-                            div()
-                                .p(px(9.))
-                                .rounded(px(6.))
-                                .bg(theme::bg_base())
-                                .truncate()
-                                .child(format!("{}{}▏", self.tool_query, self.marked)),
-                        )
-                    })
-                    .when(tool != Tool::PasteEdit && self.hits.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .p(px(8.))
-                                .text_size(px(13.))
-                                .text_color(theme::text_secondary())
-                                .child(if tool == Tool::Global && self.tool_query.is_empty() {
-                                    tr("输入关键词，搜索所有标签和分屏")
-                                } else {
-                                    tr("没有匹配项")
-                                }),
-                        )
-                    })
-                    .when(tool != Tool::PasteEdit, |d| {
-                        d.children(self.hits.iter().enumerate().skip(first).take(7).map(
-                            |(i, hit)| {
+                            .child(
                                 div()
-                                    .id(("hit", i))
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .text_size(px(13.))
-                                    .rounded(px(5.))
+                                    .id("paste-cancel")
+                                    .px(px(10.))
+                                    .h(px(26.))
+                                    .rounded(px(6.))
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.))
                                     .cursor_pointer()
-                                    .when(i == self.tool_index, |d| {
-                                        d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
-                                    })
+                                    .bg(theme::bg_elevated())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .text_color(theme::text_secondary())
+                                    .text_size(px(12.))
                                     .hover(|d| d.bg(theme::bg_hover()))
-                                    .child(div().flex_1().truncate().child(hit.label.clone()))
-                                    .when(tool == Tool::PasteHistory, |d| {
-                                        let val = hit.value.clone().unwrap_or_default();
-                                        d.child(crate::app::tiny_btn(
-                                            ("edit-paste", i),
-                                            tr("编辑"),
-                                            cx.listener(move |s, _, _, cx| {
-                                                s.start_paste_edit(val.clone());
-                                                cx.notify();
-                                            }),
-                                        ))
-                                    })
+                                    .child(tr("取消"))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |s, _, w, cx| s.choose_hit(i, w, cx)),
-                                    )
-                            },
-                        ))
-                    }),
+                                        cx.listener(|s, _, _, cx| {
+                                            s.tool = None;
+                                            s.hits.clear();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("paste-confirm")
+                                    .px(px(12.))
+                                    .h(px(26.))
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .bg(theme::accent_blue())
+                                    .text_color(rgb(0xffffff))
+                                    .text_size(px(12.))
+                                    .child(tr("粘贴到终端 (⌘↵)"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|s, _, w, cx| s.choose_hit(0, w, cx)),
+                                    ),
+                            ),
+                    )
+                })
+                .when(!matches!(tool, Tool::Integrate | Tool::PasteEdit), |d| {
+                    d.child(
+                        div()
+                            .p(px(9.))
+                            .rounded(px(6.))
+                            .bg(theme::bg_base())
+                            .truncate()
+                            .child(format!("{}{}▏", self.tool_query, self.marked)),
+                    )
+                })
+                .when(tool != Tool::PasteEdit && self.hits.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .p(px(8.))
+                            .text_size(px(13.))
+                            .text_color(theme::text_secondary())
+                            .child(if tool == Tool::Global && self.tool_query.is_empty() {
+                                tr("输入关键词，搜索所有标签和分屏")
+                            } else {
+                                tr("没有匹配项")
+                            }),
+                    )
+                })
+                .when(tool != Tool::PasteEdit, |d| {
+                    d.children(self.hits.iter().enumerate().skip(first).take(rows).map(
+                        |(i, hit)| {
+                            div()
+                                .id(("hit", i))
+                                .px(px(8.))
+                                .py(px(5.))
+                                .text_size(px(13.))
+                                .rounded(px(5.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .when(i == self.tool_index, |d| {
+                                    d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
+                                })
+                                .hover(|d| d.bg(theme::bg_hover()))
+                                .child(div().flex_1().truncate().child(hit.label.clone()))
+                                .when(tool == Tool::PasteHistory, |d| {
+                                    let val = hit.value.clone().unwrap_or_default();
+                                    d.child(crate::app::tiny_btn(
+                                        ("edit-paste", i),
+                                        tr("编辑"),
+                                        cx.listener(move |s, _, _, cx| {
+                                            s.start_paste_edit(val.clone());
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |s, _, w, cx| s.choose_hit(i, w, cx)),
+                                )
+                        },
+                    ))
+                });
+        if board && let Some(pane) = self.current() {
+            overlay.child(
+                gpui::anchored()
+                    .attach(pane.cursor, gpui::Anchor::BottomLeft)
+                    .offset(gpui::point(px(0.), px(4.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
             )
+        } else {
+            overlay.child(card)
+        }
     }
 }
 fn word(c: char) -> bool {

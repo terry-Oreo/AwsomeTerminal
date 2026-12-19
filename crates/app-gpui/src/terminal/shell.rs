@@ -263,7 +263,8 @@ pub struct ShellState {
     pub remote_cwd: Option<PathBuf>,
     pub host: Option<(String, String)>,
     pub status: Option<i32>,
-    pub history: Vec<String>,
+    pub(super) records: super::history::Records,
+    pub(super) local_records: Option<super::history::Records>,
     pub dirs: Vec<PathBuf>,
     pub prompts: Vec<PromptMark>,
     pub cmd_started: Option<(Instant, String)>,
@@ -271,6 +272,14 @@ pub struct ShellState {
     pub busy: bool,
 }
 impl ShellState {
+    pub(super) fn set_remote_records(&mut self, remote: bool) {
+        if remote && self.local_records.is_none() {
+            self.local_records = Some(std::mem::take(&mut self.records));
+        } else if !remote && let Some(local) = self.local_records.take() {
+            self.records = local;
+        }
+    }
+
     pub fn observe(&mut self, title: &str) -> Option<ShellEvent> {
         let rest = title
             .strip_prefix("OreoTerm/")
@@ -290,11 +299,7 @@ impl ShellState {
             let cmd = text.trim();
             if !cmd.is_empty() && !cmd.contains("_ms_emit") {
                 self.cmd_started = Some((Instant::now(), cmd.to_owned()));
-                self.history.retain(|s| s != cmd);
-                self.history.push(cmd.into());
-                if self.history.len() > 300 {
-                    self.history.remove(0);
-                }
+                self.records.command(&text);
                 return Some(ShellEvent::Cmd(cmd.to_owned()));
             }
             return None;
@@ -344,6 +349,7 @@ impl ShellState {
         if delta == 0 {
             return;
         }
+        self.records.shift_pending(delta);
         for mark in &mut self.prompts {
             mark.prompt_line -= delta;
             if let Some(cl) = &mut mark.cmd_line {
@@ -435,7 +441,7 @@ mod tests {
             Some(ShellEvent::Cmd("ls".into()))
         );
         assert!(s.busy);
-        assert_eq!(s.history, ["ls"]);
+        assert_eq!(s.records.commands, ["ls"]);
         assert_eq!(
             s.observe("OreoTerm/1/2f746d70"),
             Some(ShellEvent::Prompt {

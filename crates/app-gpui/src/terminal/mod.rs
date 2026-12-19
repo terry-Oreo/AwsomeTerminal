@@ -11,6 +11,7 @@ use crate::theme;
 use appearance::Look;
 use layout::{Divider, Layout};
 use restore::Remote;
+mod history;
 mod input;
 mod paint;
 mod resources;
@@ -115,7 +116,6 @@ pub struct Workspace {
     tool_prefix: String,
     tool_regex: bool,
     tool_case: bool,
-    paste_history: Vec<String>,
     copy_visual: Option<SelectionType>,
     hovered_link: Option<(usize, links::DetectedLink)>,
     fonts: Vec<String>,
@@ -210,7 +210,6 @@ impl Workspace {
             tool_prefix: String::new(),
             tool_regex: false,
             tool_case: false,
-            paste_history: Vec::new(),
             copy_visual: None,
             hovered_link: None,
             cwd_changed: false,
@@ -318,6 +317,8 @@ impl Workspace {
                     }) else {
                         return false;
                     };
+                    let was_remote = s.tabs[tab_idx].panes[pane_idx].active_remote().is_some();
+                    s.tabs[tab_idx].panes[pane_idx].finish_submission();
                     let mut notify_done: Option<(String, i32, std::time::Duration)> = None;
                     let mut auto_profile: Option<usize> = None;
                     let mut restore_profile: Option<usize> = None;
@@ -350,6 +351,7 @@ impl Workspace {
                                                 s.bridge.get().map(Arc::as_ref),
                                             );
                                             let host_name = remote.host.clone();
+                                            p.shell.set_remote_records(true);
                                             p.inferred_remote = Some(remote);
                                             if p.saved_local_profile.is_none() {
                                                 p.saved_local_profile = Some(profile_idx);
@@ -365,7 +367,8 @@ impl Workspace {
                                         let p = &mut s.tabs[tab_idx].panes[pane_idx];
                                         let local = shell::local_hostname();
                                         if !local.is_empty() && host != local {
-                                            if p.remote.is_none() {
+                                            if p.remote.is_none() && p.inferred_remote.is_none() {
+                                                p.shell.set_remote_records(true);
                                                 let parsed = shell::ParsedSsh {
                                                     user: (!user.is_empty()).then_some(user),
                                                     host: host.clone(),
@@ -385,6 +388,7 @@ impl Workspace {
                                                 auto_profile = Some(m);
                                             }
                                         } else if p.remote.is_none() {
+                                            p.shell.set_remote_records(false);
                                             p.inferred_remote = None;
                                             p.shell.remote_cwd = None;
                                             restore_profile = p.saved_local_profile.take();
@@ -432,6 +436,14 @@ impl Workspace {
                             }
                             _ => {}
                         }
+                    }
+                    if tab_idx == s.active && pane_idx == s.tabs[tab_idx].active
+                        && was_remote != s.tabs[tab_idx].panes[pane_idx].active_remote().is_some()
+                        && matches!(s.tool, Some(tools::Tool::History | tools::Tool::PasteHistory | tools::Tool::PasteEdit))
+                    {
+                        s.tool = None;
+                        s.hits.clear();
+                        s.tool_query.clear();
                     }
                     if let Some(next_prof) = auto_profile.or(restore_profile)
                         && next_prof < s.prefs.profiles.len()
@@ -539,15 +551,9 @@ impl Workspace {
         }
     }
 
-    pub(super) fn record_paste(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.paste_history.retain(|item| item != text);
-        self.paste_history.push(text.to_owned());
-        if self.paste_history.len() > 50 {
-            self.paste_history.remove(0);
-        }
+    fn current_mut(&mut self) -> Option<&mut Pane> {
+        let tab = self.tabs.get_mut(self.active)?;
+        tab.panes.get_mut(tab.active)
     }
 
     pub(super) fn open_link(

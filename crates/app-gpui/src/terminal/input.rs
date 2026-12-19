@@ -346,7 +346,6 @@ impl Workspace {
             self.copy_visual = None;
         }
         if let Some(text) = copied {
-            self.record_paste(&text);
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.error = Some(tr("已复制选区到剪贴板").into());
         }
@@ -475,7 +474,7 @@ impl Workspace {
                     "-" => Action::Zoom(-1),
                     "0" => Action::ResetZoom,
                     "c" | "v" | "a" | "k" => {
-                        let Some(pane) = self.current() else {
+                        let Some(pane) = self.current_mut() else {
                             return;
                         };
                         match key {
@@ -483,14 +482,13 @@ impl Workspace {
                                 if let Some(item) = cx.read_from_clipboard()
                                     && let Some(text) = item.text()
                                 {
+                                    pane.record_paste(&text);
                                     pane.session.paste(&text);
-                                    self.record_paste(&text);
                                 }
                             }
                             "c" => {
                                 let selected = pane.session.term.lock().selection_to_string();
                                 if let Some(text) = selected {
-                                    self.record_paste(&text);
                                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                                 }
                             }
@@ -523,7 +521,7 @@ impl Workspace {
             if self.show_files || !self.marked.is_empty() {
                 return;
             }
-            let Some(pane) = self.current() else {
+            let Some(pane) = self.current_mut() else {
                 return;
             };
             let mode = *pane.session.term.lock().mode();
@@ -540,6 +538,9 @@ impl Workspace {
                 m.alt,
                 mode.contains(TermMode::APP_CURSOR),
             ) {
+                if text == "\r" {
+                    pane.begin_submission();
+                }
                 pane.session.input(text);
             } else {
                 // Printable input is committed by the platform IME.
