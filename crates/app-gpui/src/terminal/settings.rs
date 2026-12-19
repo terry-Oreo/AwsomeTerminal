@@ -114,7 +114,7 @@ pub(super) struct Settings {
     pub(super) editing_field: Option<(RuleKind, String)>,
     page: Page,
     recording: Option<usize>,
-    mcp_copied: Option<bool>,
+    mcp_copied: Option<super::mcp::Config>,
     warning: Option<&'static str>,
 }
 
@@ -873,46 +873,65 @@ impl Workspace {
                 .child(self.button("copy-mode",tr("复制模式"),false,Action::CopyMode,cx)))))
     }
     fn mcp_settings(&self, settings: &Settings, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        use super::mcp::Access;
-        let mut config = row(tr("客户端配置")).child("stdio");
-        for (toml, label) in [(true, tr("复制 Codex 配置")), (false, tr("复制 JSON"))] {
-            config = config.child(
-                    div()
-                        .id(label)
-                        .px(px(9.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .bg(theme::bg_elevated())
-                        .text_color(theme::accent_cyan())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgba(0x213048ff)))
-                        .child(if settings.mcp_copied == Some(toml) { tr("已复制") } else { label })
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |s,_,_,cx| {
-                            match std::env::current_exe() {
-                                Ok(exe) => {
-                                    let path = exe.to_string_lossy();
-                                    let config = if toml {
-                                        format!("[mcp_servers.oreoterm]\ncommand = {}\nargs = [\"--mcp\"]\n",serde_json::json!(path))
-                                    } else {
-                                        serde_json::json!({"mcpServers":{"oreoterm":{"command":path,"args":["--mcp"]}}}).to_string()
-                                    };
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(config));
-                                    if let Some(st) = &mut s.settings {
-                                        st.mcp_copied = Some(toml);
-                                    }
-                                    s.error = None;
-                                }
-                                Err(e) => s.error = Some(e.to_string()),
+        use super::mcp::{Access, Config};
+        let copy = |kind: Config, label: &'static str| {
+            div()
+                .id(label)
+                .px(px(9.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .bg(theme::bg_elevated())
+                .text_color(theme::accent_cyan())
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba(0x213048ff)))
+                .child(if settings.mcp_copied == Some(kind) { tr("已复制") } else { label })
+                .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| {
+                    match kind.copy_text(s.mcp_http.as_ref()) {
+                        Ok(text) => {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                            if let Some(st) = &mut s.settings {
+                                st.mcp_copied = Some(kind);
                             }
-                            cx.notify();
-                        })),
-                );
-        }
+                            s.error = None;
+                        }
+                        Err(e) => s.error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                }))
+        };
+        let enabled = self.mcp_http.is_some();
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(config)
+            .child(row("stdio")
+                .child(copy(Config::Json, tr("通用 JSON")))
+                .child(copy(Config::VsCode, "VS Code"))
+                .child(copy(Config::Toml, "Codex TOML"))
+                .child(copy(Config::Path, tr("复制路径"))))
+            .child(div().text_size(px(12.)).text_color(theme::text_secondary())
+                .child(tr("点击复制客户端配置。手动配置时，命令填可执行文件路径，参数填 --mcp。")))
+            .child(rule())
+            .child(row("Streamable HTTP")
+                .when(enabled, |d| d
+                    .child(copy(Config::Url, tr("复制 URL")))
+                    .child(copy(Config::Token, tr("复制令牌"))))
+                .child(div().id("mcp-http").cursor_pointer().px(px(9.)).py(px(5.))
+                    .rounded(px(6.)).bg(theme::bg_elevated())
+                    .text_color(if enabled { theme::accent_amber() } else { theme::accent_cyan() })
+                    .hover(|d| d.bg(rgba(0x213048ff)))
+                    .child(if enabled { tr("停止服务") } else { tr("开启本机服务") })
+                    .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                        s.error = s.toggle_mcp_http(cx).err().map(|e| format!("MCP · {e}"));
+                        if let Some(st) = &mut s.settings {
+                            st.mcp_copied = None;
+                        }
+                        cx.notify();
+                    }))))
+            .when_some(self.mcp_http.as_ref(), |d, http| d.child(
+                div().font_family(theme::mono_font()).child(http.url())))
+            .child(div().text_size(px(12.)).text_color(theme::text_secondary())
+                .child(tr("仅限本机。请求头使用 Authorization: Bearer <令牌>。每次开启都会更换地址和令牌。")))
             .child(rule())
             .child(tr("选择允许 AI 访问的终端分屏"))
             .child(

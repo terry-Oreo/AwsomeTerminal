@@ -1,4 +1,7 @@
-use super::{DEFAULT_LINES, Reply, Tool, host, server::Server};
+use super::{
+    DEFAULT_LINES, Reply, Tool, host,
+    server::{Request, Server},
+};
 use crate::terminal::{Pane, Tab, Workspace};
 use alacritty_terminal::{
     grid::Dimensions,
@@ -25,6 +28,37 @@ pub(in crate::terminal) struct Grant {
 }
 
 impl Workspace {
+    fn handle_mcp(mut requests: tokio::sync::mpsc::Receiver<Request>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(req) = requests.recv().await {
+                if req.reply.is_closed() {
+                    continue;
+                }
+                if this
+                    .update(cx, |s, _| {
+                        let _ = req.reply.send(execute(&s.tabs, req.tool));
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(in crate::terminal) fn toggle_mcp_http(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> io::Result<()> {
+        if self.mcp_http.take().is_none() {
+            let (endpoint, requests) = super::Endpoint::start()?;
+            Self::handle_mcp(requests, cx);
+            self.mcp_http = Some(endpoint);
+        }
+        Ok(())
+    }
+
     pub(in crate::terminal) fn set_mcp_access(
         &mut self,
         pane_id: usize,
@@ -52,23 +86,8 @@ impl Workspace {
             let server = if let Some(server) = server {
                 server
             } else {
-                let (server, mut requests) = Server::bind(&host::private_dir()?)?;
-                cx.spawn(async move |this, cx| {
-                    while let Some(req) = requests.recv().await {
-                        if req.reply.is_closed() {
-                            continue;
-                        }
-                        if this
-                            .update(cx, |s, _| {
-                                let _ = req.reply.send(execute(&s.tabs, req.tool));
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-                .detach();
+                let (server, requests) = Server::bind(&host::private_dir()?)?;
+                Self::handle_mcp(requests, cx);
                 Rc::new(server)
             };
             pane.mcp = Some(Grant {

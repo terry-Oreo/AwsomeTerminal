@@ -1,7 +1,11 @@
 //! The MCP client launches this binary with --mcp. Discovery works even while
 //! the GUI is closed. Only individual tool calls cross the private local socket.
+mod config;
+mod http;
 mod server;
 mod sessions;
+pub(super) use config::Config;
+pub(super) use http::Endpoint;
 pub(super) use sessions::{Access, Grant};
 
 use super::host;

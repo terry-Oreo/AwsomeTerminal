@@ -20,6 +20,14 @@ pub(super) struct Request {
     pub reply: oneshot::Sender<Reply>,
 }
 
+pub(super) async fn invoke(tx: &mpsc::Sender<Request>, tool: Tool) -> Reply {
+    let (reply, rx) = oneshot::channel();
+    tx.send(Request { tool, reply })
+        .await
+        .map_err(|_| "Workspace closed")?;
+    rx.await.map_err(|_| "Workspace closed")?
+}
+
 pub(super) struct Server {
     path: PathBuf,
     _runtime: Runtime,
@@ -83,13 +91,7 @@ async fn serve(socket: UnixStream, tx: &mpsc::Sender<Request>) -> io::Result<()>
     }
     let tool: Tool = serde_json::from_slice(&bytes)?;
     let result = match tool.validate() {
-        Ok(()) => {
-            let (reply, rx) = oneshot::channel();
-            tx.send(Request { tool, reply })
-                .await
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
-            rx.await.map_err(|_| io::ErrorKind::BrokenPipe)?
-        }
+        Ok(()) => invoke(tx, tool).await,
         Err(message) => Err(message),
     };
     let mut response = serde_json::to_vec(&result)?;
