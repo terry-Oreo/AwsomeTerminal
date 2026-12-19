@@ -168,6 +168,7 @@ enum Commands {
     Put {
         #[arg(short = 'r', long)]
         recursive: bool,
+        /// Resume SFTP by offset. S3 skips identical objects and re-uploads changed ones in full.
         #[arg(long)]
         resume: bool,
         #[arg(long, value_enum)]
@@ -1208,7 +1209,7 @@ fn handle_bookmark_cmd(store: &AppStore, action: &BookmarkCmd) -> Result<()> {
                         p.effective_port(),
                         p.username.as_deref().unwrap_or(""),
                     );
-                    let _ = cred_store.set_password(&k, sk);
+                    cred_store.set_password(&k, sk)?;
                 }
             }
             store.upsert_bookmark(&p)?;

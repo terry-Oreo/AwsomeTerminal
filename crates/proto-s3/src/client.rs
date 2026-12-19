@@ -6,7 +6,10 @@ use crate::xml::{
     parse_delete_objects_errors_xml, parse_error_xml, parse_initiate_multipart_xml,
     parse_list_buckets_xml, parse_list_objects_xml, parse_s3_timestamp,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use tokio_util::io::ReaderStream;
 use chrono::{DateTime, Utc};
 use core_model::{
     CoreError, CoreResult, S3AddressingStyle, S3ListApiVersion, S3SignatureVersion,
@@ -76,6 +79,18 @@ pub struct ObjectHead {
     pub etag: Option<String>,
     pub checksum_sha256_b64: Option<String>,
     pub checksum_sha1_b64: Option<String>,
+}
+
+enum Payload<'a> {
+    Empty,
+    Bytes(Bytes),
+    File {
+        path: &'a Path,
+        sha256: String,
+        metrics: Arc<TransferMetrics>,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+    },
 }
 
 pub struct S3Client {
@@ -224,9 +239,13 @@ impl S3Client {
         key: Option<&str>,
         query: &[(String, String)],
         extra_headers: &[(String, String)],
-        body: Option<Bytes>,
-        unsigned_payload: bool,
+        body: Payload<'_>,
     ) -> CoreResult<Response> {
+        let payload_hash = match &body {
+            Payload::Empty => EMPTY_PAYLOAD_SHA256.to_owned(),
+            Payload::Bytes(b) => sha256_hex(b),
+            Payload::File { sha256, .. } => sha256.clone(),
+        };
         let mut last_err: Option<CoreError> = None;
 
         for _attempt in 0..4 {
@@ -243,13 +262,6 @@ impl S3Client {
             let now = Utc::now();
             match st.sig_version {
                 EffectiveSigVersion::V4 => {
-                    let payload_hash = if unsigned_payload {
-                        "UNSIGNED-PAYLOAD".to_string()
-                    } else if let Some(b) = &body {
-                        sha256_hex(b)
-                    } else {
-                        EMPTY_PAYLOAD_SHA256.to_string()
-                    };
                     sign_v4(
                         method.as_str(),
                         &canonical_uri,
@@ -286,8 +298,28 @@ impl S3Client {
             }
 
             let mut req = self.http.request(method.clone(), url).headers(header_map);
-            if let Some(b) = &body {
-                req = req.body(b.clone());
+            match &body {
+                Payload::Empty => {}
+                Payload::Bytes(b) => req = req.body(b.clone()),
+                Payload::File { path, metrics, limiter, cancel, .. } => {
+                    // Negotiation retries need a fresh stream starting at byte zero.
+                    let file = tokio::fs::File::open(path).await?;
+                    metrics.set_bytes_transferred(0);
+                    let (metrics, limiter, cancel) = (metrics.clone(), limiter.clone(), cancel.clone());
+                    let stream = ReaderStream::with_capacity(file, 64 * 1024).then(move |chunk| {
+                        let (metrics, limiter, cancel) = (metrics.clone(), limiter.clone(), cancel.clone());
+                        async move {
+                            let chunk = chunk?;
+                            metrics.wait_ready(&cancel).await?;
+                            if let Some(lim) = limiter {
+                                lim.acquire(chunk.len(), &cancel).await?;
+                            }
+                            metrics.add_bytes(chunk.len() as u64);
+                            Ok::<Bytes, CoreError>(chunk)
+                        }
+                    });
+                    req = req.body(reqwest::Body::wrap_stream(stream));
+                }
             }
 
             let resp = req.send().await.map_err(map_reqwest_error)?;
@@ -459,7 +491,7 @@ impl S3Client {
 
     pub async fn list_buckets(&self) -> CoreResult<Vec<BucketInfo>> {
         let resp = self
-            .send_raw(Method::GET, None, None, &[], &[], None, false)
+            .send_raw(Method::GET, None, None, &[], &[], Payload::Empty)
             .await?;
         let bytes = resp.bytes().await.map_err(map_reqwest_error)?;
         parse_list_buckets_xml(&bytes)
@@ -467,7 +499,7 @@ impl S3Client {
 
     pub async fn head_bucket(&self, bucket: &str) -> CoreResult<()> {
         match self
-            .send_raw(Method::HEAD, Some(bucket), None, &[], &[], None, false)
+            .send_raw(Method::HEAD, Some(bucket), None, &[], &[], Payload::Empty)
             .await
         {
             Ok(_) => Ok(()),
@@ -488,13 +520,13 @@ impl S3Client {
         } else {
             Vec::new()
         };
-        self.send_raw(Method::PUT, Some(bucket), None, &[], &headers, body, false)
+        self.send_raw(Method::PUT, Some(bucket), None, &[], &headers, body.map_or(Payload::Empty, Payload::Bytes))
             .await?;
         Ok(())
     }
 
     pub async fn delete_bucket(&self, bucket: &str) -> CoreResult<()> {
-        self.send_raw(Method::DELETE, Some(bucket), None, &[], &[], None, false)
+        self.send_raw(Method::DELETE, Some(bucket), None, &[], &[], Payload::Empty)
             .await?;
         Ok(())
     }
@@ -530,7 +562,7 @@ impl S3Client {
             }
 
             match self
-                .send_raw(Method::GET, Some(bucket), None, &query, &[], None, false)
+                .send_raw(Method::GET, Some(bucket), None, &query, &[], Payload::Empty)
                 .await
             {
                 Ok(resp) => {
@@ -581,7 +613,7 @@ impl S3Client {
         }
 
         let resp = self
-            .send_raw(Method::GET, Some(bucket), None, &query, &[], None, false)
+            .send_raw(Method::GET, Some(bucket), None, &query, &[], Payload::Empty)
             .await?;
         let bytes = resp.bytes().await.map_err(map_reqwest_error)?;
         let page = parse_list_objects_xml(&bytes)?;
@@ -612,14 +644,13 @@ impl S3Client {
                 Some(key),
                 &[],
                 &headers,
-                None,
-                false,
+                Payload::Empty,
             )
             .await
         {
             Ok(r) => r,
             Err(CoreError::Protocol(_)) if request_checksum => {
-                self.send_raw(Method::HEAD, Some(bucket), Some(key), &[], &[], None, false)
+                self.send_raw(Method::HEAD, Some(bucket), Some(key), &[], &[], Payload::Empty)
                     .await?
             }
             Err(e) => return Err(e),
@@ -680,10 +711,17 @@ impl S3Client {
             Some(key),
             &[],
             &headers,
-            None,
-            false,
+            Payload::Empty,
         )
         .await
+    }
+
+    pub async fn create_empty_object(&self, bucket: &str, key: &str) -> CoreResult<()> {
+        self.send_raw(
+            Method::PUT, Some(bucket), Some(key), &[],
+            &[("if-none-match".into(), "*".into())], Payload::Bytes(Bytes::new()),
+        ).await?;
+        Ok(())
     }
 
     pub async fn put_object(
@@ -703,8 +741,7 @@ impl S3Client {
             Some(key),
             &[],
             &headers,
-            Some(body),
-            false,
+            Payload::Bytes(body),
         )
         .await?;
         Ok(())
@@ -728,39 +765,38 @@ impl S3Client {
         metrics.set_total_bytes(file_size);
 
         let mut file = tokio::fs::File::open(local).await?;
-        let mut data = Vec::with_capacity(file_size.min(64 * 1024 * 1024) as usize);
-        let mut buf = vec![0u8; 64 * 1024];
+        // Compute request digests with bounded memory, then stream from disk.
+        let mut sha = Sha256::new();
+        let mut md5 = md5::Md5::new();
+        let mut buf = vec![0; 64 * 1024];
+        let mut length = 0u64;
         loop {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            if let Some(lim) = &limiter {
-                lim.acquire(n, &cancel).await?;
-            }
-            data.extend_from_slice(&buf[..n]);
-            metrics.add_bytes(n as u64);
+            metrics.wait_ready(&cancel).await?;
+            let n = tokio::select! {
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                n = file.read(&mut buf) => n?,
+            };
+            if n == 0 { break; }
+            sha.update(&buf[..n]);
+            md5.update(&buf[..n]);
+            length += n as u64;
         }
-
-        let body = Bytes::from(data);
-        let mut headers = vec![("content-md5".to_string(), md5_base64(&body))];
-        headers.push((
-            "content-type".to_string(),
-            "application/octet-stream".to_string(),
-        ));
-        self.send_raw(
-            Method::PUT,
-            Some(bucket),
-            Some(key),
-            &[],
-            &headers,
-            Some(body),
-            false,
-        )
-        .await?;
+        if length != file_size {
+            return Err(CoreError::Protocol("local file changed during upload".into()));
+        }
+        let headers = [
+            ("content-md5".into(), BASE64.encode(md5.finalize())),
+            ("content-length".into(), length.to_string()),
+            ("content-type".into(), "application/octet-stream".into()),
+        ];
+        let payload = Payload::File {
+            path: local, sha256: hex::encode(sha.finalize()), metrics, limiter, cancel: cancel.clone(),
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            result = self.send_raw(Method::PUT, Some(bucket), Some(key), &[], &headers, payload) => { result?; }
+        }
         Ok(file_size)
     }
 
@@ -771,8 +807,7 @@ impl S3Client {
             Some(key),
             &[],
             &[],
-            None,
-            false,
+            Payload::Empty,
         )
         .await?;
         Ok(())
@@ -802,8 +837,7 @@ impl S3Client {
                         None,
                         &query,
                         &headers,
-                        Some(body),
-                        false,
+                        Payload::Bytes(body),
                     )
                     .await
                 {
@@ -875,8 +909,7 @@ impl S3Client {
                 Some(dst_key),
                 &[],
                 &headers,
-                None,
-                false,
+                Payload::Empty,
             )
             .await?;
         let bytes = resp.bytes().await.map_err(map_reqwest_error)?;
@@ -902,8 +935,7 @@ impl S3Client {
                 Some(key),
                 &query,
                 &[],
-                None,
-                false,
+                Payload::Empty,
             )
             .await
         {
@@ -939,8 +971,7 @@ impl S3Client {
                 Some(key),
                 &query,
                 &headers,
-                Some(body),
-                false,
+                Payload::Bytes(body),
             )
             .await?;
         let etag = resp
@@ -973,8 +1004,7 @@ impl S3Client {
                 Some(key),
                 &query,
                 &headers,
-                Some(body),
-                false,
+                Payload::Bytes(body),
             )
             .await?;
         let bytes = resp.bytes().await.map_err(map_reqwest_error)?;
@@ -996,8 +1026,7 @@ impl S3Client {
             Some(key),
             &query,
             &[],
-            None,
-            false,
+            Payload::Empty,
         )
         .await?;
         Ok(())
@@ -1043,7 +1072,7 @@ fn map_s3_http_error(
         StatusCode::NOT_FOUND => CoreError::NotFound(snippet),
         StatusCode::FORBIDDEN => CoreError::PermissionDenied(snippet),
         StatusCode::UNAUTHORIZED => CoreError::AuthFailed(snippet),
-        StatusCode::CONFLICT => CoreError::AlreadyExists(snippet),
+        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => CoreError::AlreadyExists(snippet),
         StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
             CoreError::Unsupported(format!("HTTP {status}: {snippet}"))
         }
@@ -1070,6 +1099,7 @@ fn map_s3_error_code(status: StatusCode, code: &str, message: &str) -> CoreError
         "BucketAlreadyOwnedByYou" | "BucketAlreadyExists" => CoreError::AlreadyExists(detail),
         "NotImplemented" | "MethodNotAllowed" => CoreError::Unsupported(detail),
         "RequestTimeout" | "SlowDown" => CoreError::Timeout(detail),
+        _ if status == StatusCode::PRECONDITION_FAILED => CoreError::AlreadyExists(detail),
         _ if status == StatusCode::NOT_FOUND => CoreError::NotFound(detail),
         _ if status == StatusCode::FORBIDDEN => CoreError::PermissionDenied(detail),
         _ if status == StatusCode::NOT_IMPLEMENTED || status == StatusCode::METHOD_NOT_ALLOWED => {

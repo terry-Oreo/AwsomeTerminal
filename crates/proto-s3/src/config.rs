@@ -52,7 +52,8 @@ impl ResolvedS3Config {
         let explicit_aws_profile = s3.aws_profile.as_deref().filter(|s| !s.is_empty());
         let profile_name = explicit_aws_profile.unwrap_or("default");
 
-        let has_explicit_creds = creds.is_present()
+        let has_explicit_creds = creds.access_key_id.as_deref().is_some_and(|v| !v.is_empty())
+            || creds.secret_access_key.as_deref().is_some_and(|v| !v.is_empty())
             || profile.username.as_deref().is_some_and(|u| !u.is_empty());
         let env_ak = env_non_empty("AWS_ACCESS_KEY_ID");
         let env_sk = env_non_empty("AWS_SECRET_ACCESS_KEY");
@@ -127,6 +128,9 @@ impl ResolvedS3Config {
         }
 
         let signature_version = match s3.signature_version {
+            S3SignatureVersion::Auto if !resolved_creds.is_present() && has_explicit_creds => {
+                return Err(CoreError::AuthFailed("incomplete S3 credentials".into()));
+            }
             S3SignatureVersion::Auto if !resolved_creds.is_present() => {
                 S3SignatureVersion::Anonymous
             }
@@ -223,7 +227,10 @@ pub fn parse_s3_uri(raw: &str) -> CoreResult<(SftpProfile, S3Credentials)> {
         session_token: None,
     };
 
-    let url_path = url.path().trim_matches('/');
+    let url_path = crate::xml::percent_decode_utf8(url.path().trim_matches('/'));
+    if url_path.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err(CoreError::InvalidPath("ambiguous S3 URI path".into()));
+    }
     let mut s3_opts = S3Options::default();
 
     let (endpoint_host, port, use_tls, default_path) = match scheme.as_str() {

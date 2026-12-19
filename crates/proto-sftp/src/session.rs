@@ -80,6 +80,7 @@ impl SftpSessionHandle {
             | Capabilities::READ
             | Capabilities::WRITE
             | Capabilities::RESUME
+            | Capabilities::UPLOAD_RESUME
             | Capabilities::POSIX_PERMS
             | Capabilities::CHOWN
             | Capabilities::TIMESTAMPS
@@ -579,6 +580,7 @@ impl ProtocolSession for SftpSessionHandle {
             args.push("-J".to_string());
             args.push(jump_str);
         }
+        args.push("--".into());
         args.push(format!("{}@{}", cfg.username, cfg.hostname));
         args.push(remote_cmd);
         args

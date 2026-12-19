@@ -97,6 +97,11 @@ pub trait ProtocolSession: Send + Sync {
 
     async fn remove_recursive(&self, path: &RemotePath) -> CoreResult<u64>;
 
+    /// Remove a listed directory without falling back to a same-named object.
+    async fn remove_dir_recursive(&self, path: &RemotePath) -> CoreResult<u64> {
+        self.remove_recursive(path).await
+    }
+
     async fn rename(&self, from: &RemotePath, to: &RemotePath) -> CoreResult<()>;
 
     async fn symlink(&self, link_path: &RemotePath, target: &str) -> CoreResult<()>;

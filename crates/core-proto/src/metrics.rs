@@ -10,6 +10,7 @@ pub struct TransferMetrics {
     files_total: AtomicU64,
     started_at_ms: AtomicU64,
     paused: AtomicBool,
+    resume: tokio::sync::Notify,
 }
 
 impl Default for TransferMetrics {
@@ -27,6 +28,7 @@ impl TransferMetrics {
             files_total: AtomicU64::new(1),
             started_at_ms: AtomicU64::new(now_ms()),
             paused: AtomicBool::new(false),
+            resume: tokio::sync::Notify::new(),
         }
     }
 
@@ -51,11 +53,34 @@ impl TransferMetrics {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        self.paused.store(paused, Ordering::Release);
+        if !paused {
+            self.resume.notify_waiters();
+        }
+    }
+
+    /// Pause at chunk boundaries. In-flight requests are allowed to drain.
+    pub async fn wait_ready(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> core_model::CoreResult<()> {
+        loop {
+            let resumed = self.resume.notified();
+            if cancel.is_cancelled() {
+                return Err(core_model::CoreError::Cancelled);
+            }
+            if !self.is_paused() {
+                return Ok(());
+            }
+            tokio::select! {
+                _=resumed=>{},
+                _=cancel.cancelled()=>return Err(core_model::CoreError::Cancelled),
+            }
+        }
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.paused.load(Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> TransferSnapshot {
@@ -65,7 +90,7 @@ impl TransferMetrics {
             files_completed: self.files_completed.load(Ordering::Relaxed),
             files_total: self.files_total.load(Ordering::Relaxed),
             started_at_ms: self.started_at_ms.load(Ordering::Relaxed),
-            paused: self.paused.load(Ordering::Relaxed),
+            paused: self.paused.load(Ordering::Acquire),
         }
     }
 }
@@ -145,4 +170,28 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn pause_resume_and_cancel() {
+        let metrics = TransferMetrics::new(32);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        metrics.set_paused(true);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                metrics.wait_ready(&cancel)
+            )
+            .await
+            .is_err()
+        );
+        metrics.set_paused(false);
+        metrics.wait_ready(&cancel).await.unwrap();
+        metrics.set_paused(true);
+        cancel.cancel();
+        assert!(metrics.wait_ready(&cancel).await.is_err());
+    }
 }

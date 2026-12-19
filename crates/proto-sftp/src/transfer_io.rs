@@ -194,6 +194,7 @@ async fn pipelined_download_inner(
 
     loop {
         while in_flight.len() < depth {
+            metrics.wait_ready(&cancel).await?;
             let next_req = if let Some(item) = queue.pop_front() {
                 Some(item)
             } else if total_size.is_none() && !eof_seen {
@@ -363,6 +364,7 @@ async fn pipelined_upload_inner(
 
     loop {
         while !eof && in_flight.len() < depth {
+            metrics.wait_ready(&cancel).await?;
             let mut buf = vec![0u8; chunk_size];
             let n = local_file.read(&mut buf)?;
             if n == 0 {

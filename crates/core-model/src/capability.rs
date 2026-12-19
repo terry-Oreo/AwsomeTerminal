@@ -8,6 +8,7 @@ bitflags! {
         const LIST          = 1 << 0;
         const READ          = 1 << 1;
         const WRITE         = 1 << 2;
+        /// Byte-range download resume.
         const RESUME        = 1 << 3;
         const POSIX_PERMS   = 1 << 4;
         const CHOWN         = 1 << 5;
@@ -22,5 +23,6 @@ bitflags! {
         const CHECKSUM      = 1 << 14;
         const FIND          = 1 << 15;
         const REMOTE_EXEC   = 1 << 16;
+        const UPLOAD_RESUME = 1 << 17;
     }
 }

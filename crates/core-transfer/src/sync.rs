@@ -80,8 +80,18 @@ pub async fn plan_sync(
     remote_root: &RemotePath,
     options: &SyncOptions,
 ) -> CoreResult<SyncPlan> {
-    let local_tree = scan_local_tree(local_root)?;
-    let remote_tree = scan_remote_tree(session, remote_root).await?;
+    // A missing destination may be created. A missing source must never look empty.
+    match options.direction {
+        SyncDirection::Upload if !local_root.is_dir() => {
+            return Err(CoreError::InvalidPath(format!("missing source directory: {}", local_root.display())));
+        }
+        SyncDirection::Download if !session.stat(remote_root).await?.is_dir_or_link_to_dir() => {
+            return Err(CoreError::InvalidPath(format!("not a source directory: {remote_root}")));
+        }
+        _ => {}
+    }
+    let local_tree = scan_local_tree(local_root, options.direction == SyncDirection::Upload)?;
+    let remote_tree = scan_remote_tree(session, remote_root, options.direction == SyncDirection::Download).await?;
 
     let mut actions = Vec::new();
     let all_keys: HashSet<String> = local_tree
@@ -291,7 +301,7 @@ pub async fn execute_sync(
             SyncAction::DeleteLocal(p) => {
                 if p.exists() {
                     if p.is_dir() {
-                        std::fs::remove_dir_all(p)?;
+                        std::fs::remove_dir(p)?;
                     } else {
                         std::fs::remove_file(p)?;
                     }
@@ -300,7 +310,12 @@ pub async fn execute_sync(
             }
             SyncAction::DeleteRemote(p) => {
                 if session.exists(p).await? {
-                    session.remove_recursive(p).await?;
+                    // Children have already been processed. Never delete new, unplanned entries.
+                    if session.lstat(p).await?.kind == FileKind::Directory {
+                        session.remove_dir(p).await?;
+                    } else {
+                        session.remove_file(p).await?;
+                    }
                     report.deleted += 1;
                 }
             }
@@ -335,9 +350,9 @@ async fn items_equal(
     }
 }
 
-fn scan_local_tree(root: &Path) -> CoreResult<BTreeMap<String, TreeItem>> {
+fn scan_local_tree(root: &Path, required: bool) -> CoreResult<BTreeMap<String, TreeItem>> {
     let mut map = BTreeMap::new();
-    if !root.exists() {
+    if !required && !root.try_exists()? {
         return Ok(map);
     }
     let mut stack = vec![root.to_path_buf()];
@@ -385,9 +400,10 @@ fn scan_local_tree(root: &Path) -> CoreResult<BTreeMap<String, TreeItem>> {
 async fn scan_remote_tree(
     session: &dyn ProtocolSession,
     root: &RemotePath,
+    required: bool,
 ) -> CoreResult<BTreeMap<String, TreeItem>> {
     let mut map = BTreeMap::new();
-    if !session.exists(root).await? {
+    if !required && !session.exists(root).await? {
         return Ok(map);
     }
     let mut stack = vec![root.clone()];
@@ -400,6 +416,9 @@ async fn scan_remote_tree(
                 };
                 if rel.is_empty() {
                     continue;
+                }
+                if map.contains_key(&rel) {
+                    return Err(CoreError::InvalidPath(format!("conflicting remote entries: {rel}")));
                 }
                 let mtime = entry
                     .metadata

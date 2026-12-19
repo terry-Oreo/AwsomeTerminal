@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 struct ActiveTransfer {
+    source: Arc<str>,
     metrics: Arc<TransferMetrics>,
     cancel: CancellationToken,
     record: Mutex<TransferRecord>,
@@ -29,7 +30,8 @@ struct ActiveTransfer {
 /// local checksum verification, and optional SQLite journal persistence.
 pub struct TransferManager {
     concurrency: Arc<Semaphore>,
-    active: Mutex<HashMap<TransferId, Arc<ActiveTransfer>>>,
+    active: Arc<Mutex<HashMap<TransferId, Arc<ActiveTransfer>>>>,
+    source: Arc<str>,
     store: Option<Arc<AppStore>>,
     interaction: Arc<dyn InteractionHandler>,
 }
@@ -42,10 +44,41 @@ impl TransferManager {
     ) -> Self {
         Self {
             concurrency: Arc::new(Semaphore::new(max_concurrent.max(1))),
-            active: Mutex::new(HashMap::new()),
+            active: Arc::default(),
+            source: Arc::from(""),
             store,
             interaction,
         }
+    }
+
+    /// Share the queue and cancellation registry across independent connections.
+    pub fn for_connection(&self, source: &str, interaction: Arc<dyn InteractionHandler>) -> Self {
+        Self {
+            concurrency: self.concurrency.clone(),
+            active: self.active.clone(),
+            store: self.store.clone(),
+            source: Arc::from(source),
+            interaction,
+        }
+    }
+
+    /// Keep running jobs visible even during a directory transfer with many small files.
+    pub fn activity(&self, recent: usize) -> Vec<(Arc<str>, TransferRecord, TransferSnapshot)> {
+        let mut rows: Vec<_> = {
+            let active = self.active.lock().expect("active mutex poisoned");
+            active.values().map(|item| {
+                let record = item.record.lock().expect("rec mutex poisoned");
+                let done = matches!(record.state,
+                    TransferState::Completed | TransferState::Failed | TransferState::Cancelled);
+                (done, std::cmp::Reverse(record.updated_at), item.clone())
+            }).collect()
+        };
+        rows.sort_unstable_by_key(|(done, time, _)| (*done, *time));
+        let limit = rows.partition_point(|(done, ..)| !done) + recent;
+        rows.into_iter().take(limit).map(|(_, _, item)| {
+            let record = item.record.lock().expect("rec mutex poisoned").clone();
+            (item.source.clone(), record, item.metrics.snapshot())
+        }).collect()
     }
 
     /// Snapshots all tracked transfers for 60/120Hz GPU UI polling without channel overhead.
@@ -66,6 +99,17 @@ impl TransferManager {
             let state = item.record.lock().expect("rec mutex poisoned").state;
             (state, item.metrics.snapshot())
         })
+    }
+
+    pub fn pause(&self, id: TransferId, paused: bool) {
+        let guard = self.active.lock().expect("active mutex poisoned");
+        if let Some(item) = guard.get(&id) {
+            let mut record = item.record.lock().expect("rec mutex poisoned");
+            if matches!(record.state, TransferState::Running | TransferState::Paused) {
+                item.metrics.set_paused(paused);
+                record.state = if paused { TransferState::Paused } else { TransferState::Running };
+            }
+        }
     }
 
     pub fn cancel(&self, id: TransferId) -> bool {
@@ -146,7 +190,7 @@ impl TransferManager {
                 }
                 ConflictResolution::Resume => {
                     if part_path.exists() {
-                        offset = std::fs::metadata(&part_path)?.len().min(remote_size);
+                        offset = resume_offset(&part_path, remote_size)?;
                     } else if local_size < remote_size {
                         std::fs::copy(&target_local, &part_path)?;
                         offset = local_size;
@@ -155,7 +199,7 @@ impl TransferManager {
                 ConflictResolution::Overwrite => {}
             }
         } else if options.conflict_policy == ConflictPolicy::Resume && part_path.exists() {
-            offset = std::fs::metadata(&part_path)?.len().min(remote_size);
+            offset = resume_offset(&part_path, remote_size)?;
         }
 
         let active_part = if target_local != local {
@@ -204,6 +248,11 @@ impl TransferManager {
             }
         };
 
+        if transferred != remote_size || std::fs::metadata(&active_part)?.len() != remote_size {
+            let msg = format!("incomplete download: expected {remote_size} bytes, transferred {transferred}");
+            self.update_active_state(id, TransferState::Failed, transferred, Some(msg.clone()));
+            return Err(CoreError::Protocol(msg));
+        }
         if let Some(algo) = options.verify_checksum {
             let expected = session.checksum(remote, algo).await?;
             let actual = compute_local_checksum(&active_part, algo)?;
@@ -214,10 +263,10 @@ impl TransferManager {
             }
         }
 
-        if target_local.exists() {
-            let _ = std::fs::remove_file(&target_local);
+        if let Err(e) = std::fs::rename(&active_part, &target_local) {
+            self.update_active_state(id, TransferState::Failed, transferred, Some(e.to_string()));
+            return Err(e.into());
         }
-        std::fs::rename(&active_part, &target_local)?;
 
         if options.preserve_permissions {
             #[cfg(unix)]
@@ -310,9 +359,12 @@ impl TransferManager {
                     target_remote = unique_remote_path(session, &target_remote).await?;
                 }
                 ConflictResolution::Resume => {
-                    if remote_size < local_size {
+                    if remote_size < local_size && session.capabilities().contains(core_model::Capabilities::UPLOAD_RESUME) {
                         offset = remote_size;
-                    } else if remote_size == local_size {
+                    } else if remote_size == local_size && {
+                        let algo = options.verify_checksum.unwrap_or(ChecksumAlgo::Sha256);
+                        compute_local_checksum(local, algo)? == session.checksum(&target_remote, algo).await?
+                    } {
                         return Ok(self.finish_record(
                             id,
                             TransferDirection::Upload,
@@ -557,6 +609,7 @@ impl TransferManager {
             let _ = store.upsert_transfer(&record);
         }
         let item = Arc::new(ActiveTransfer {
+            source: self.source.clone(),
             metrics,
             cancel,
             record: Mutex::new(record),
@@ -576,6 +629,8 @@ impl TransferManager {
             let guard = self.active.lock().expect("active mutex poisoned");
             guard.get(&id).map(|item| {
                 let mut rec = item.record.lock().expect("rec mutex poisoned");
+                item.metrics.set_paused(false);
+                item.metrics.set_bytes_transferred(transferred);
                 rec.state = state;
                 rec.transferred_bytes = transferred;
                 rec.error = error;
@@ -620,6 +675,11 @@ impl TransferManager {
         self.update_active_state(id, state, transferred_bytes, error);
         rec
     }
+}
+
+fn resume_offset(part: &Path, size: u64) -> CoreResult<u64> {
+    let len = std::fs::metadata(part)?.len();
+    Ok(if len < size { len } else { 0 })
 }
 
 pub fn part_file_path(dest: &Path) -> PathBuf {
@@ -709,5 +769,63 @@ pub fn compute_local_checksum(path: &Path, algo: ChecksumAlgo) -> CoreResult<Str
             }
             Ok(hex::encode(h.finalize()))
         }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use core_proto::NonInteractiveHandler;
+
+    #[test]
+    fn shared_activity_keeps_live_jobs_and_cancels_only_the_selected_transfer() {
+        let handler = Arc::new(NonInteractiveHandler::default());
+        let root = TransferManager::new(4, None, handler.clone());
+        let a = root.for_connection("archive", handler.clone());
+        let b = root.for_connection("backup", handler);
+        let register = |manager: &TransferManager| {
+            let cancel = CancellationToken::new();
+            let id = Uuid::new_v4();
+            let now = Utc::now();
+            manager.register_active(
+                id,
+                Arc::new(TransferMetrics::new(32)),
+                cancel.clone(),
+                TransferRecord {
+                    id,
+                    bookmark_id: None,
+                    direction: TransferDirection::Download,
+                    state: TransferState::Running,
+                    remote_path: RemotePath::new("/data"),
+                    local_path: PathBuf::from("data"),
+                    total_bytes: 32,
+                    transferred_bytes: 0,
+                    error: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+            (id, cancel)
+        };
+        let (first, left) = register(&a);
+        let (second, right) = register(&b);
+        drop(a);
+        assert_eq!(root.activity(0).len(), 2);
+        root.pause(first,true);
+        assert_eq!(root.snapshot(first).unwrap().0, TransferState::Paused);
+        assert!(!root.snapshot(second).unwrap().1.paused);
+        root.pause(first,false);
+        assert!(root.cancel(first));
+        assert!(left.is_cancelled());
+        assert!(!right.is_cancelled());
+        root.update_active_state(first, TransferState::Cancelled, 16, None);
+        let rows = root.activity(1);
+        assert_eq!(rows[0].0.as_ref(), "backup");
+        assert_eq!(rows[0].1.id, second);
+        assert_eq!(rows[1].0.as_ref(), "archive");
+        assert_eq!(rows[1].2.bytes_transferred, 16);
+        b.update_active_state(second, TransferState::Completed, 32, None);
+        assert!(root.activity(0).is_empty());
+        assert_eq!(root.activity(1).len(), 1);
     }
 }

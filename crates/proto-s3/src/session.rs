@@ -1,9 +1,8 @@
 use crate::client::{ListCursor, NegotiatedProtocolInfo, S3Client, map_reqwest_error};
-use crate::config::{ResolvedS3Config, S3Credentials};
-use crate::signer::md5_base64;
+use crate::config::ResolvedS3Config;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use core_model::{
     ArchiveFormat, Capabilities, ChecksumAlgo, CoreError, CoreResult, FileEntry, FileKind,
     FileMetadata, QuotaInfo, RemotePath,
@@ -76,7 +75,7 @@ impl S3SessionHandle {
     }
 
     fn resolve_target(&self, path: &RemotePath) -> CoreResult<S3Target> {
-        let raw = path.as_str().trim();
+        let raw = path.as_str();
         let trimmed = raw.trim_matches('/');
         if let Some(fixed_bucket) = &self.client.cfg.bucket {
             if trimmed.is_empty() || trimmed == "." {
@@ -138,13 +137,126 @@ impl S3SessionHandle {
         Ok(keys)
     }
 
+    async fn delete_tree(&self, path: &RemotePath, directory_only: bool) -> CoreResult<u64> {
+        match self.resolve_target(path)? {
+            S3Target::ServiceRoot => Err(CoreError::InvalidPath("cannot remove service root".into())),
+            S3Target::Bucket(bucket) => {
+                let keys = self.list_all_object_keys(&bucket, "").await?;
+                let deleted = self.client.delete_objects_batch(&bucket, &keys).await?;
+                self.client.delete_bucket(&bucket).await?;
+                Ok(deleted + 1)
+            }
+            S3Target::Object { bucket, key } => {
+                // A prefix and a standalone key with the same name can coexist.
+                let keys = self.list_all_object_keys(&bucket, &format!("{key}/")).await?;
+                if keys.is_empty() {
+                    if directory_only {
+                        return Err(CoreError::NotFound(path.to_string()));
+                    }
+                    self.client.head_object(&bucket, &key, false).await?;
+                    self.client.delete_object(&bucket, &key).await?;
+                    return Ok(1);
+                }
+                self.client.delete_objects_batch(&bucket, &keys).await
+            }
+        }
+    }
+
+    async fn copy_or_move(
+        &self,
+        src: &RemotePath,
+        dst: &RemotePath,
+        recursive: bool,
+        moving: bool,
+    ) -> CoreResult<()> {
+        let src_t = self.resolve_target(src)?;
+        let dst_t = self.resolve_target(dst)?;
+        let (
+            S3Target::Object {
+                bucket: sb,
+                key: sk,
+            },
+            S3Target::Object {
+                bucket: db,
+                key: dk,
+            },
+        ) = (src_t, dst_t)
+        else {
+            return Err(CoreError::InvalidPath(
+                "server_copy requires source and destination object keys".into(),
+            ));
+        };
+
+        if sb == db && sk == dk {
+            return Ok(());
+        }
+        match self.client.head_object(&sb, &sk, false).await {
+            Ok(_) => {
+                if moving {
+                    let (page, _) = self.client.list_objects_page(&sb, &format!("{sk}/"), None, 1, None).await?;
+                    if !page.contents.is_empty() {
+                        return Err(CoreError::InvalidPath("ambiguous object and directory name".into()));
+                    }
+                }
+                self.client.copy_object(&sb, &sk, &db, &dk).await?;
+                if moving {
+                    self.client.delete_object(&sb, &sk).await?;
+                }
+                return Ok(());
+            }
+            Err(CoreError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+
+        if !recursive {
+            return Err(CoreError::NotFound(format!("source object not found: {src}")));
+        }
+
+        let src_prefix = format!("{}/", sk.trim_end_matches('/'));
+        let dst_prefix = format!("{}/", dk.trim_end_matches('/'));
+        if sb == db && (dst_prefix.starts_with(&src_prefix) || src_prefix.starts_with(&dst_prefix)) {
+            return Err(CoreError::InvalidPath("overlapping S3 prefixes".into()));
+        }
+        let keys = self.list_all_object_keys(&sb, &src_prefix).await?;
+        if keys.is_empty() {
+            return Err(CoreError::NotFound(format!("source prefix not found: {src}")));
+        }
+
+        let mut futs = FuturesUnordered::new();
+        let mut iter = keys.iter().cloned();
+        let copy_one = |k: String| {
+            let rel = k.strip_prefix(&src_prefix).unwrap_or(&k);
+            let target_key = format!("{dst_prefix}{rel}");
+            let sb_c = sb.clone();
+            let db_c = db.clone();
+            let cli = Arc::clone(&self.client);
+            async move { cli.copy_object(&sb_c, &k, &db_c, &target_key).await }
+        };
+
+        for _ in 0..4 {
+            if let Some(k) = iter.next() {
+                futs.push(copy_one(k));
+            }
+        }
+        while let Some(res) = futs.next().await {
+            res?;
+            if let Some(k) = iter.next() {
+                futs.push(copy_one(k));
+            }
+        }
+        if moving {
+            // Do not re-list: objects added during the copy are not part of this move.
+            self.client.delete_objects_batch(&sb, &keys).await?;
+        }
+        Ok(())
+    }
+
     async fn upload_multipart_from_file(
         &self,
         bucket: &str,
         key: &str,
         local: &Path,
         file_size: u64,
-        reported_offset: u64,
         metrics: Arc<TransferMetrics>,
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
@@ -164,7 +276,7 @@ impl S3SessionHandle {
                         cancel,
                     )
                     .await?;
-                return Ok(uploaded.saturating_sub(reported_offset));
+                return Ok(uploaded);
             }
             Err(e) => return Err(e),
         };
@@ -195,6 +307,7 @@ impl S3SessionHandle {
                 if tok.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
+                m.wait_ready(&tok).await?;
                 let start = u64::from(part_num - 1) * (part_size as u64);
                 let len = ((file_size - start) as usize).min(part_size);
                 let buf = tokio::task::spawn_blocking(move || -> CoreResult<Vec<u8>> {
@@ -254,7 +367,7 @@ impl S3SessionHandle {
             return Err(err);
         }
 
-        Ok(file_size.saturating_sub(reported_offset))
+        Ok(file_size)
     }
 }
 
@@ -566,9 +679,12 @@ impl ProtocolSession for S3SessionHandle {
     async fn touch(&self, path: &RemotePath) -> CoreResult<()> {
         match self.resolve_target(path)? {
             S3Target::Object { bucket, key } => {
-                self.client
-                    .put_object(&bucket, &key, Bytes::new(), None)
-                    .await
+                // Older endpoints may ignore conditional PUT. Check first as well.
+                match self.client.head_object(&bucket, &key, false).await {
+                    Ok(_) => Err(CoreError::AlreadyExists(path.to_string())),
+                    Err(CoreError::NotFound(_)) => self.client.create_empty_object(&bucket, &key).await,
+                    Err(e) => Err(e),
+                }
             }
             _ => Err(CoreError::InvalidPath(
                 "cannot touch service root or bucket; specify an object key".into(),
@@ -654,59 +770,18 @@ impl ProtocolSession for S3SessionHandle {
     }
 
     async fn remove_recursive(&self, path: &RemotePath) -> CoreResult<u64> {
-        match self.resolve_target(path)? {
-            S3Target::ServiceRoot => Err(CoreError::InvalidPath("cannot remove service root".into())),
-            S3Target::Bucket(bucket) => {
-                let keys = self.list_all_object_keys(&bucket, "").await?;
-                let deleted = self.client.delete_objects_batch(&bucket, &keys).await?;
-                self.client.delete_bucket(&bucket).await?;
-                Ok(deleted + 1)
-            }
-            S3Target::Object { bucket, key } => {
-                let mut to_delete = Vec::new();
-                if self.client.head_object(&bucket, &key, false).await.is_ok() {
-                    to_delete.push(key.clone());
-                }
-                let prefix = format!("{}/", key.trim_end_matches('/'));
-                let prefix_keys = self.list_all_object_keys(&bucket, &prefix).await?;
-                for k in prefix_keys {
-                    if !to_delete.contains(&k) {
-                        to_delete.push(k);
-                    }
-                }
-                if to_delete.is_empty() {
-                    return Err(CoreError::NotFound(format!("not found: {path}")));
-                }
-                self.client.delete_objects_batch(&bucket, &to_delete).await
-            }
-        }
+        self.delete_tree(path, false).await
+    }
+
+    async fn remove_dir_recursive(&self, path: &RemotePath) -> CoreResult<u64> {
+        self.delete_tree(path, true).await
     }
 
     async fn rename(&self, from: &RemotePath, to: &RemotePath) -> CoreResult<()> {
         if from == to {
             return Ok(());
         }
-        let src_t = self.resolve_target(from)?;
-        let dst_t = self.resolve_target(to)?;
-        match (&src_t, &dst_t) {
-            (S3Target::Object { .. }, S3Target::Object { .. }) => {
-                let is_file = match src_t {
-                    S3Target::Object { ref bucket, ref key } => {
-                        self.client.head_object(bucket, key, false).await.is_ok()
-                    }
-                    _ => false,
-                };
-                self.server_copy(from, to, true).await?;
-                if is_file {
-                    self.remove_file(from).await
-                } else {
-                    self.remove_recursive(from).await.map(|_| ())
-                }
-            }
-            _ => Err(CoreError::Unsupported(
-                "S3 rename/move only supports objects and prefixes, not buckets".into(),
-            )),
-        }
+        self.copy_or_move(from, to, true, true).await
     }
 
     async fn symlink(&self, _link_path: &RemotePath, _target: &str) -> CoreResult<()> {
@@ -840,6 +915,7 @@ impl ProtocolSession for S3SessionHandle {
         let mut written: u64 = 0;
 
         while let Some(chunk_res) = stream.next().await {
+            metrics.wait_ready(&cancel).await?;
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
@@ -891,6 +967,9 @@ impl ProtocolSession for S3SessionHandle {
             ));
         };
 
+        if offset != 0 {
+            return Err(CoreError::Unsupported("S3 PUT must start at offset zero".into()));
+        }
         let file_size = std::fs::metadata(local)?.len();
         metrics.set_total_bytes(file_size);
 
@@ -901,7 +980,6 @@ impl ProtocolSession for S3SessionHandle {
                     &key,
                     local,
                     file_size,
-                    offset,
                     metrics,
                     limiter,
                     cancel,
@@ -921,7 +999,7 @@ impl ProtocolSession for S3SessionHandle {
                 cancel,
             )
             .await?;
-        Ok(uploaded.saturating_sub(offset))
+        Ok(uploaded)
     }
 
     async fn server_copy(
@@ -930,62 +1008,7 @@ impl ProtocolSession for S3SessionHandle {
         dst: &RemotePath,
         recursive: bool,
     ) -> CoreResult<()> {
-        let src_t = self.resolve_target(src)?;
-        let dst_t = self.resolve_target(dst)?;
-        let (
-            S3Target::Object {
-                bucket: sb,
-                key: sk,
-            },
-            S3Target::Object {
-                bucket: db,
-                key: dk,
-            },
-        ) = (src_t, dst_t)
-        else {
-            return Err(CoreError::InvalidPath(
-                "server_copy requires source and destination object keys".into(),
-            ));
-        };
-
-        if self.client.head_object(&sb, &sk, false).await.is_ok() {
-            return self.client.copy_object(&sb, &sk, &db, &dk).await;
-        }
-
-        if !recursive {
-            return Err(CoreError::NotFound(format!("source object not found: {src}")));
-        }
-
-        let src_prefix = format!("{}/", sk.trim_end_matches('/'));
-        let dst_prefix = format!("{}/", dk.trim_end_matches('/'));
-        let keys = self.list_all_object_keys(&sb, &src_prefix).await?;
-        if keys.is_empty() {
-            return Err(CoreError::NotFound(format!("source prefix not found: {src}")));
-        }
-
-        let mut futs = FuturesUnordered::new();
-        let mut iter = keys.into_iter();
-        let copy_one = |k: String| {
-            let rel = k.strip_prefix(&src_prefix).unwrap_or(&k);
-            let target_key = format!("{dst_prefix}{rel}");
-            let sb_c = sb.clone();
-            let db_c = db.clone();
-            let cli = Arc::clone(&self.client);
-            async move { cli.copy_object(&sb_c, &k, &db_c, &target_key).await }
-        };
-
-        for _ in 0..4 {
-            if let Some(k) = iter.next() {
-                futs.push(copy_one(k));
-            }
-        }
-        while let Some(res) = futs.next().await {
-            res?;
-            if let Some(k) = iter.next() {
-                futs.push(copy_one(k));
-            }
-        }
-        Ok(())
+        self.copy_or_move(src, dst, recursive, false).await
     }
 
     async fn compress(
@@ -1243,9 +1266,4 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
-}
-
-#[allow(dead_code)]
-fn _keep_unused_imports_quiet(_: (&S3Credentials, &BytesMut)) {
-    let _ = md5_base64;
 }

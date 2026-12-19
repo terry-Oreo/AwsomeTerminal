@@ -567,6 +567,11 @@ fn process_request(
             )
         }
         "PUT" => {
+            if headers.iter().any(|(k, v)| k == "if-none-match" && v == "*")
+                && st.buckets.get(&bucket).is_some_and(|b| b.contains_key(&key))
+            {
+                return xml_error(412, "PreconditionFailed", "Already exists", None);
+            }
             if let Some((_, copy_src)) = headers.iter().find(|(k, _)| k == "x-amz-copy-source") {
                 let trimmed = copy_src.trim_start_matches('/');
                 let Some((sb, sk_enc)) = trimmed.split_once('/') else {
@@ -1171,4 +1176,187 @@ async fn anonymous_public_s3_access_works_without_credentials() {
 
     sess.touch(&RemotePath::new("/public.txt")).await.unwrap();
     assert!(sess.exists(&RemotePath::new("/public.txt")).await.unwrap());
+}
+
+async fn fixture(key: &str) -> (MockS3Server, impl ProtocolSession) {
+    let server = MockS3Server::start(MockServerMode::ModernV4).await;
+    server
+        ._state
+        .lock()
+        .unwrap()
+        .buckets
+        .get_mut("test-bucket")
+        .unwrap()
+        .insert(key.into(), build_mock_object(b"abc".to_vec(), false));
+    let session = connect_s3(&server.profile(Some("test-bucket")), &server.creds())
+        .await
+        .unwrap();
+    (server, session)
+}
+
+#[tokio::test]
+async fn regression_touch_existing() {
+    let (_server, sess) = fixture("f").await;
+    let f = RemotePath::new("/f");
+    assert!(matches!(sess.touch(&f).await, Err(core_model::CoreError::AlreadyExists(_))));
+    assert_eq!(sess.stat(&f).await.unwrap().metadata.size, Some(3));
+}
+
+#[tokio::test]
+async fn regression_move_inside_self() {
+    let (server, sess) = fixture("a/f").await;
+    let result = sess
+        .rename(&RemotePath::new("/a"), &RemotePath::new("/a/b"))
+        .await;
+    let state = server._state.lock().unwrap();
+    let keys = state.buckets["test-bucket"].keys().collect::<Vec<_>>();
+    assert!(result.is_err());
+    assert_eq!(keys, ["a/f"]);
+}
+
+#[tokio::test]
+async fn regression_resume_oversized() {
+    let (_server, sess) = fixture("f").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("out");
+    std::fs::write(part_file_path(&dest), b"stale").unwrap();
+    let tm = TransferManager::new(2, None, Arc::new(NonInteractiveHandler::default()));
+    let r = tm
+        .download_file(
+            &sess,
+            &RemotePath::new("/f"),
+            &dest,
+            &TransferOptions {
+                conflict_policy: ConflictPolicy::Resume,
+                ..Default::default()
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dest).unwrap(),
+        "abc",
+        "state={:?} bytes={}",
+        r.state,
+        r.transferred_bytes
+    );
+}
+
+#[tokio::test]
+async fn regression_delete_prefix_keeps_file() {
+    let (server, sess) = fixture("a/f").await;
+    server
+        ._state
+        .lock()
+        .unwrap()
+        .buckets
+        .get_mut("test-bucket")
+        .unwrap()
+        .insert("a".into(), build_mock_object(b"other".to_vec(), false));
+    let entries = sess.list(&RemotePath::root()).await.unwrap();
+    let dir = entries
+        .iter()
+        .find(|e| e.kind == FileKind::Directory && e.name == "a")
+        .unwrap();
+    let count = sess.remove_recursive(&dir.path).await.unwrap();
+    assert_eq!(count, 1);
+    assert!(sess.remove_dir_recursive(&dir.path).await.is_err());
+    assert!(
+        sess.exists(&RemotePath::new("/a")).await.unwrap(),
+        "deleted {count} objects"
+    );
+}
+
+#[test]
+fn regression_uri() {
+    let (p, _) = proto_s3::parse_s3_uri("s3://bucket/a%20b").unwrap();
+    assert_eq!(p.default_path.as_deref(), Some("/a b"));
+}
+
+#[tokio::test]
+async fn regression_sync_missing_local_source() {
+    let (_server, sess) = fixture("keep").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let options = SyncOptions {
+        direction: SyncDirection::Upload,
+        delete_extra: true,
+        ..Default::default()
+    };
+    let plan = plan_sync(
+        &sess,
+        &tmp.path().join("missing"),
+        &RemotePath::root(),
+        &options,
+    )
+    .await;
+    assert!(plan.is_err(), "missing source must stop planning: {plan:?}");
+}
+
+#[tokio::test]
+async fn regression_sync_missing_remote_source() {
+    let (_server, sess) = fixture("keep").await;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("local"), b"keep").unwrap();
+    let options = SyncOptions {
+        direction: SyncDirection::Download,
+        delete_extra: true,
+        ..Default::default()
+    };
+    let plan = plan_sync(&sess, tmp.path(), &RemotePath::new("/missing"), &options).await;
+    assert!(plan.is_err(), "missing source must stop planning: {plan:?}");
+}
+
+#[tokio::test]
+async fn regression_upload_resume_checks_content() {
+    let (_server, sess) = fixture("f").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("in");
+    std::fs::write(&src, b"xyz").unwrap();
+    let tm = TransferManager::new(2, None, Arc::new(NonInteractiveHandler::default()));
+    let f = RemotePath::new("/f");
+    let r = tm
+        .upload_file(
+            &sess,
+            &src,
+            &f,
+            &TransferOptions {
+                conflict_policy: ConflictPolicy::Resume,
+                verify_checksum: Some(ChecksumAlgo::Sha256),
+                ..Default::default()
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    let rec = r.unwrap();
+    assert_eq!(sess.read_range(&f, 0, 3).await.unwrap().as_ref(), b"xyz", "state={:?}", rec.state);
+}
+
+
+#[tokio::test]
+async fn move_prefix_keeps_siblings_and_copies_all_pages() {
+    let (server, sess) = fixture("a/f").await;
+    for key in ["a/sub/item", "a/z", "a2/keep"] {
+        sess.touch(&RemotePath::new(key)).await.unwrap();
+    }
+    sess.rename(&RemotePath::new("/a"), &RemotePath::new("/archive")).await.unwrap();
+    let state = server._state.lock().unwrap();
+    let keys = state.buckets["test-bucket"].keys().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(keys, ["a2/keep","archive/f","archive/sub/item","archive/z"]);
+}
+
+#[tokio::test]
+async fn s3_resume_replaces_partial_object_and_reports_full_size() {
+    let (_server, sess) = fixture("f").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("in");
+    std::fs::write(&src, b"abcdef").unwrap();
+    let tm = TransferManager::new(1, None, Arc::new(NonInteractiveHandler::default()));
+    let f = RemotePath::new("/f");
+    let opts = TransferOptions {conflict_policy:ConflictPolicy::Resume, ..Default::default()};
+    let rec = tm.upload_file(&sess,&src,&f,&opts,None,CancellationToken::new()).await.unwrap();
+    assert_eq!(rec.transferred_bytes, 6);
+    assert_eq!(sess.read_range(&f,0,6).await.unwrap().as_ref(), b"abcdef");
 }
