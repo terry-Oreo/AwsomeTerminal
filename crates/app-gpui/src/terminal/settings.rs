@@ -565,7 +565,6 @@ impl Workspace {
             .child(row("当前分屏").child(self.button("side","左右分屏",true,Action::Split(false),cx))
                 .child(self.button("stack","上下分屏",true,Action::Split(true),cx))
                 .child(self.button("max",if self.maximized{"还原"}else{"放大"},false,Action::Maximize,cx)))
-            .child(row("在宽窗口顶栏显示分屏与透明度").child(self.button("quick",state(p.quick_controls),p.quick_controls,Action::Quick,cx)))
             .child(row("恢复终端会话与窗口布局").child(self.button("restore",state(p.restore),p.restore,Action::Restore,cx)))
             .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child("启用后，退出应用会保留后台终端进程和最近输出，最长 24 小时。关闭单个分屏仍会结束它的进程。"))
             .when(!self.show_files,|d|d.child(row("终端工具")

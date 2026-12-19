@@ -107,11 +107,6 @@ enum ModalState {
 pub struct OpenSshTerminal(pub Vec<String>, pub core_model::SftpProfile, pub RemotePath);
 impl gpui::EventEmitter<OpenSshTerminal> for MySftpApp {}
 
-pub struct ShowActivity {
-    pub mounts_view: bool,
-}
-impl gpui::EventEmitter<ShowActivity> for MySftpApp {}
-
 pub struct MySftpApp {
     bridge: Arc<BackendBridge>,
     focus_handle: FocusHandle,
@@ -123,7 +118,6 @@ pub struct MySftpApp {
     mounts: Vec<MountedFolderInfo>,
     editor_watches: Vec<EditorWatchInfo>,
     bookmarks_open: bool,
-    pub drawer: Option<gpui::WeakEntity<crate::activity::Activity>>,
     bookmark_updates: Option<gpui::Task<()>>,
     navigation: usize,
     pending_uploads: Vec<PathBuf>,
@@ -183,7 +177,6 @@ impl MySftpApp {
             mounts: Vec::new(),
             editor_watches: Vec::new(),
             bookmarks_open: false,
-            drawer: None,
             bookmark_updates: None,
             navigation: 0,
             pending_uploads: Vec::new(),
@@ -213,6 +206,10 @@ impl MySftpApp {
             }
         })
         .detach();
+    }
+
+    pub fn has_overlay(&self) -> bool {
+        self.bookmarks_open || self.modal.is_some()
     }
 
     pub fn tab_title(&self) -> String {
@@ -414,7 +411,6 @@ impl MySftpApp {
         let bridge = Arc::clone(&self.bridge);
         let count = paths.len();
         self.set_status(format!("正在上传 {count} 个项目到 {target_dir}..."), false, cx);
-        cx.emit(ShowActivity { mounts_view: false });
         cx.spawn(async move |this, cx| {
             let rt = Arc::clone(&bridge.rt);
             let res = rt
@@ -594,7 +590,6 @@ impl MySftpApp {
             let _ = this.update(cx, |app, cx| match res {
                 Ok(Ok(info)) => {
                     app.mounts = app.bridge.mounted_folders_snapshot();
-                    cx.emit(ShowActivity { mounts_view: true });
                     app.set_status(
                         format!(
                             "已按需挂载 {} -> {} (将在打开具体文件时按需下载)",
@@ -654,7 +649,6 @@ impl MySftpApp {
         self.context_menu = None;
         let bridge = Arc::clone(&self.bridge);
         self.set_status(format!("正在下载 {}...", entry.name), false, cx);
-        cx.emit(ShowActivity { mounts_view: false });
         cx.spawn(async move |this, cx| {
             let rt = Arc::clone(&bridge.rt);
             let res = rt
@@ -696,7 +690,6 @@ impl MySftpApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                cx.emit(ShowActivity { mounts_view: false });
                 app.set_status(format!("正在上传 {}...", local.display()), false, cx);
             });
             let rt = Arc::clone(&bridge.rt);
@@ -3291,10 +3284,6 @@ impl Render for MySftpApp {
                                     .child(self.render_file_browser(cx)),
                             ),
                     ),
-            )
-            .when_some(
-                self.drawer.as_ref().and_then(|d| d.upgrade()),
-                |d, panel| d.child(panel),
             )
             // Status bar
             .child(

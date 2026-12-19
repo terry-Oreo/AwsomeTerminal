@@ -25,7 +25,6 @@ pub struct Activity {
     mounts_view: bool,
     samples: HashMap<TransferId, u64>,
     speeds: HashMap<TransferId, f64>,
-    pub docked: bool,
     collapsed: bool,
     last: Instant,
     history: Vec<f64>,
@@ -56,18 +55,12 @@ impl Activity {
             mounts_view: false,
             samples: HashMap::new(),
             speeds: HashMap::new(),
-            docked: false,
             collapsed: false,
             last: Instant::now(),
             history: vec![0.; 32],
         };
         panel.sample();
         panel
-    }
-
-    pub fn show_tab(&mut self, mounts_view: bool) {
-        self.mounts_view = mounts_view;
-        self.collapsed = false;
     }
 
     fn sample(&mut self) {
@@ -325,22 +318,20 @@ impl Render for Activity {
                 .count();
         div()
             .id("activity")
-            .when(!self.docked, |d| {
-                d.absolute()
-                    .right(px(14.))
-                    .bottom(px(36.))
-                    .occlude()
-                    .w(px(510.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .shadow_lg()
-            })
-            .when(self.docked, |d| d.w_full().flex_none().border_t_1())
-            .border_color(theme::border())
+            .absolute()
+            .right(px(14.))
+            .bottom(px(36.))
+            .occlude()
+            .w(px(510.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow_lg()
             .bg(theme::bg_surface())
             .overflow_hidden()
             .flex()
             .flex_col()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .h(px(34.))
@@ -371,15 +362,6 @@ impl Render for Activity {
                         }),
                     ))
                     .child(div().flex_1())
-                    .when(self.docked, |d| {
-                        d.child(
-                            div()
-                                .font_family(theme::mono_font())
-                                .text_size(px(11.))
-                                .child(theme::format_speed(*self.history.last().unwrap())),
-                        )
-                        .child(speed_sparkline(self.history.clone()))
-                    })
                     .child(tiny_btn(
                         "collapse",
                         if self.collapsed { "展开" } else { "收起" },
@@ -398,7 +380,7 @@ impl Render for Activity {
                 d.child(
                     div()
                         .id("activity-list")
-                        .h(px(if self.docked { 144. } else { 180. }))
+                        .h(px(180.))
                         .bg(theme::bg_sidebar())
                         .py(px(6.))
                         .overflow_y_scroll()
@@ -429,7 +411,7 @@ impl Render for Activity {
                         .when(self.mounts_view, |el| el.child(self.mount_activity())),
                 )
             })
-            .when(!self.collapsed && !self.docked, |d| {
+            .when(!self.collapsed, |d| {
                 d.child(
                     div()
                         .h(px(36.))
@@ -439,10 +421,14 @@ impl Render for Activity {
                         .justify_between()
                         .text_size(px(11.))
                         .text_color(theme::text_secondary())
-                        .child(format!(
-                            "总速率   {}",
-                            theme::format_speed(*self.history.last().unwrap())
-                        ))
+                        .child(
+                            div()
+                                .font_family(theme::mono_font())
+                                .child(format!(
+                                    "总速率   {}",
+                                    theme::format_speed(*self.history.last().unwrap())
+                                )),
+                        )
                         .child(speed_sparkline(self.history.clone())),
                 )
             })

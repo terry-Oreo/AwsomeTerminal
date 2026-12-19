@@ -43,7 +43,6 @@ pub struct Preferences {
     selected: usize,
     shortcuts: Shortcuts,
     pub restore: bool,
-    quick_controls: bool,
 }
 
 struct Pane {
@@ -132,7 +131,6 @@ enum Action {
     Fit,
     Mix(i8),
     Restore,
-    Quick,
     Maximize,
     RemoteFiles,
     CopyMode,
@@ -581,7 +579,6 @@ impl Workspace {
                 self.file_index = idx;
                 self.show_files = true;
                 self.files[idx].update(cx, |file, cx| file.upload_local_paths(files_vec, cx));
-                self.ensure_activity(Some(false), cx);
                 self.focus_page(window, cx);
                 return;
             }
@@ -598,7 +595,6 @@ impl Workspace {
                 file.connect_profile(profile, cx);
             });
             self.show_files = true;
-            self.ensure_activity(Some(false), cx);
             self.focus_page(window, cx);
         } else {
             let mut joined = paths
@@ -609,30 +605,6 @@ impl Workspace {
             joined.push(' ');
             pane.session.paste(&joined);
         }
-    }
-
-    fn ensure_activity(&mut self, mounts_view: Option<bool>, cx: &mut Context<Self>) {
-        if self.activity.is_none() {
-            let Some(bridge) = self.backend(cx) else {
-                return;
-            };
-            let panel = cx.new(|cx| Activity::new(bridge, cx));
-            cx.subscribe(&panel, |s, _, _: &HideActivity, cx| {
-                s.activity = None;
-                s.sync_activity(cx);
-                cx.notify();
-            })
-            .detach();
-            self.activity = Some(panel);
-        }
-        if let (Some(panel), Some(mv)) = (&self.activity, mounts_view) {
-            panel.update(cx, |p, cx| {
-                p.show_tab(mv);
-                cx.notify();
-            });
-        }
-        self.sync_activity(cx);
-        cx.notify();
     }
 
     fn add_file_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -656,10 +628,6 @@ impl Workspace {
             },
         )
         .detach();
-        cx.subscribe(&file, |s, _, event: &crate::app::ShowActivity, cx| {
-            s.ensure_activity(Some(event.mounts_view), cx);
-        })
-        .detach();
         cx.observe(&file, |s, _, cx| {
             if s.show_files {
                 cx.notify()
@@ -670,25 +638,7 @@ impl Workspace {
         self.files.push(file);
     }
 
-    fn sync_activity(&self, cx: &mut Context<Self>) {
-        if let Some(panel) = &self.activity {
-            panel.update(cx, |p, cx| {
-                p.docked = self.show_files;
-                cx.notify()
-            });
-        }
-        if self.show_files
-            && let Some(file) = self.files.get(self.file_index)
-        {
-            file.update(cx, |file, cx| {
-                file.drawer = self.activity.as_ref().map(Entity::downgrade);
-                cx.notify();
-            });
-        }
-    }
-
     fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_activity(cx);
         if self.show_files && self.settings.is_none() {
             window.focus(&self.files[self.file_index].read(cx).focus_handle(cx), cx);
         } else {
@@ -723,7 +673,6 @@ impl Workspace {
                 | Action::Mix(_)
                 | Action::Fit
                 | Action::Restore
-                | Action::Quick
         );
         match action {
             Action::Profile(index) => {
@@ -873,7 +822,6 @@ impl Workspace {
                 self.prefs.opacity = self.prefs.opacity.saturating_add_signed(d).min(100)
             }
             Action::Restore => self.toggle_restore(),
-            Action::Quick => self.prefs.quick_controls = !self.prefs.quick_controls,
             Action::Maximize => {
                 self.maximized = !self.maximized;
                 self.settings = None;
@@ -913,12 +861,19 @@ impl Workspace {
                 }
             }
             Action::Progress => {
-                if self.activity.take().is_some() {
-                    self.sync_activity(cx);
-                    cx.notify();
-                } else {
-                    self.ensure_activity(None, cx);
+                if self.activity.take().is_none() {
+                    let Some(bridge) = self.backend(cx) else {
+                        return;
+                    };
+                    let panel = cx.new(|cx| Activity::new(bridge, cx));
+                    cx.subscribe(&panel, |s, _, _: &HideActivity, cx| {
+                        s.activity = None;
+                        cx.notify();
+                    })
+                    .detach();
+                    self.activity = Some(panel);
                 }
+                cx.notify();
                 return;
             }
             Action::Files => {
@@ -1090,7 +1045,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut tabs = div()
             .id("sessions")
             .flex()
@@ -1170,41 +1125,6 @@ impl Workspace {
             .child(self.button("new", "＋", false, Action::Tab, cx))
             .child(self.button("close", "×", false, Action::Close, cx))
             .child(div().flex_1().min_w(px(8.)))
-            .when(
-                !self.show_files
-                    && self.prefs.quick_controls
-                    && self.settings.is_none()
-                    && window.viewport_size().width > px(1000.),
-                |d| {
-                    d.child(self.button("side", "左右分屏", false, Action::Split(false), cx))
-                        .child(self.button("stack", "上下分屏", false, Action::Split(true), cx))
-                        .child(
-                            div()
-                                .h(px(16.))
-                                .w(px(1.))
-                                .mx(px(4.))
-                                .bg(theme::border_strong()),
-                        )
-                        .child(self.button(
-                            "toggle",
-                            "透明",
-                            self.prefs.percent() > 0,
-                            Action::Toggle,
-                            cx,
-                        ))
-                        .child(self.slider_view(104., cx))
-                        .child(
-                            div()
-                                .w(px(36.))
-                                .ml(px(5.))
-                                .text_size(px(11.))
-                                .font_family(theme::mono_font())
-                                .text_color(theme::accent_cyan())
-                                .child(format!("{}%", self.prefs.percent())),
-                        )
-                        .child(self.button("blur", "磨砂", self.prefs.blur, Action::Blur, cx))
-                },
-            )
             .when(
                 !self.show_files && self.current().is_some_and(|p| p.active_remote().is_some()),
                 |d| {
@@ -1292,7 +1212,7 @@ impl Render for Workspace {
                     }
                 }),
             )
-            .child(self.toolbar(window, cx));
+            .child(self.toolbar(cx));
         if self.show_files {
             root = root.child(
                 div()
@@ -1303,9 +1223,14 @@ impl Render for Workspace {
         } else {
             root = root.child(self.terminal_view(window, cx));
         }
+        let file_overlay = self.show_files
+            && self
+                .files
+                .get(self.file_index)
+                .is_some_and(|f| f.read(cx).has_overlay());
         if let Some(panel) = &self.activity
             && self.settings.is_none()
-            && !self.show_files
+            && !file_overlay
         {
             root = root.child(panel.clone());
         }

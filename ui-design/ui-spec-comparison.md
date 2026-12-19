@@ -65,7 +65,7 @@
 - [x] **色彩替换**：已将 `design-tokens.json` 中的 `color.*` 映射写入 `crates/app-gpui/src/theme.rs`。
 - [x] **表格对齐修复**：已在 `crates/app-gpui/src/app.rs` 中将文件表格行改造为固定列宽 + `min_w_0().overflow_hidden()` 截断、等宽 `mtime` 列，并使选中态背景铺满整行。
 - [x] **状态栏键帽组件**：已封装 `theme::kbd_chip("⌘T")` 与 `theme::ghost_danger_btn(...)` 组件，复用至终端状态栏与书签删除操作。
-- [x] **焦点与分屏高亮**：已为激活的终端分屏与聚焦输入框统一绑定 `border_glow`（`rgba(0x22d3ee8c)`），并为工具栏按钮补充 pressed/disabled 态、书签按需弹窗打开、分屏与透明度控件默认收纳于设置菜单（`⌘,`）及 `960×620` 最小窗口约束。
+- [x] **焦点与分屏高亮**：已为激活的终端分屏与聚焦输入框统一绑定 `border_glow`（`rgba(0x22d3ee8c)`），并为工具栏按钮补充 pressed/disabled 态、书签按需弹窗打开、分屏与透明度控件统一收纳于设置菜单（`⌘,`）、传输进度为跨页面悬浮显隐小窗（`传输进度` / `⌘J`）及 `960×620` 最小窗口约束。
 - [ ] **透明模式对比度验证（人工真机走查）**：请在浅色与深色 macOS 桌面壁纸下分别测试 `透明 18%–22% + 磨砂` 组合，确认文字与状态栏清晰可读。
 
 > **关于源文件格式说明**：现代软件工程 UI 交付体系已由传统 Photoshop `.psd` 转向「**W3C Design Tokens (`design-tokens.json`) + 高保真视觉稿 (`mockups/*.jpg`) + 规范手册 (`MySftp-UI-Design-System.pdf`)**」。其中 `design-tokens.json` 可直接导入 Figma（Tokens Studio）或 Style Dictionary，同时直接驱动 Rust/GPUI 代码落地。
