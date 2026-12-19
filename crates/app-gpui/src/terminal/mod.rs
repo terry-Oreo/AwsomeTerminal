@@ -2,6 +2,7 @@ mod appearance;
 pub(crate) mod host;
 mod layout;
 mod links;
+pub(crate) mod mcp;
 pub(crate) mod restore;
 mod shell;
 mod sidebar;

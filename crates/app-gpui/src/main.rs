@@ -71,6 +71,9 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("--mcp") {
+        return Ok(terminal::mcp::stdio()?);
+    }
     debug::init_tracing();
     let force_debug = debug_flag_enabled();
 

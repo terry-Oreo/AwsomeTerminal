@@ -39,7 +39,7 @@ pub const DEFAULT_SIZE: WindowSize = WindowSize {
 const REPLAY: usize = 2 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 
-pub(super) fn socket(id: Uuid) -> io::Result<PathBuf> {
+pub(super) fn private_dir() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let dir = PathBuf::from(format!("/private/tmp/mysftp-pty-{uid}"));
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -53,7 +53,11 @@ pub(super) fn socket(id: Uuid) -> io::Result<PathBuf> {
             "PTY directory is not private",
         ));
     }
-    Ok(dir.join(id.to_string()))
+    Ok(dir)
+}
+
+pub(super) fn socket(id: Uuid) -> io::Result<PathBuf> {
+    Ok(private_dir()?.join(id.to_string()))
 }
 
 pub fn attach(id: Uuid) -> io::Result<UnixStream> {
