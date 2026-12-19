@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use async_trait::async_trait;
 use core_model::{
     ArchiveFormat, Capabilities, ChecksumAlgo, CoreError, CoreResult, FileEntry, QuotaInfo,
@@ -172,8 +173,7 @@ impl Downloads {
         let keys = [key, temp.to_string_lossy().into_owned()];
         let mut held = self.0.lock().unwrap();
         if keys.iter().any(|k| held.contains(k)) {
-            return Err(CoreError::Other(format!(
-                "另一个任务正在下载同名文件或目录 {name}"
+            return Err(CoreError::Other(tf!("另一个任务正在下载同名文件或目录 {name}", "A download is already using the name {name}"
             )));
         }
         held.extend(keys.iter().cloned());
@@ -620,7 +620,7 @@ impl BackendBridge {
         let info = EditorWatchInfo {
             id,
             remote_path: remote_file.clone(),
-            status: "已打开，保存即自动回传".to_string(),
+            status: tr("已打开，保存即自动回传").to_string(),
         };
         let cancel = CancellationToken::new();
         self.editor_watches
@@ -631,22 +631,26 @@ impl BackendBridge {
         let watches_map = Arc::clone(&self.editor_watches);
         let manager = Arc::clone(&self.manager);
         self.rt.spawn(async move {
-            let _ = run_editor_watch_loop(session_watch, sess_trait, manager, cancel, move |ev| {
+            let status = watches_map.clone();
+            let result = run_editor_watch_loop(session_watch, sess_trait, manager, cancel, move |ev| {
                 if let Ok(mut guard) = watches_map.lock()
                     && let Some((w, _)) = guard.get_mut(&id)
                 {
                     w.status = match ev {
                         EditorSyncEvent::Uploaded { bytes, .. } => {
-                            format!("已回传 {bytes} B")
+                            tf!("已回传 {bytes} B", "Uploaded {bytes} B")
                         }
                         EditorSyncEvent::RemoteConflict { .. } => {
-                            "远端有冲突，已跳过自动覆盖".to_string()
+                            tr("远端有冲突，已跳过自动覆盖").to_string()
                         }
-                        EditorSyncEvent::Error(e) => format!("回传错误: {e}"),
+                        EditorSyncEvent::Error(e) => tf!("回传错误: {e}", "Upload failed: {e}"),
                     };
                 }
             })
             .await;
+            if let Err(err) = result && let Some((watch, _)) = status.lock().unwrap().get_mut(&id) {
+                watch.status = tf!("自动回传已停止: {err}", "Auto-upload stopped: {err}");
+            }
         });
 
         Ok(info)
@@ -700,8 +704,9 @@ impl BackendBridge {
 
     pub async fn unmount_folder(&self, id: Uuid) -> CoreResult<()> {
         let mount = self.mounts.lock().unwrap().remove(&id);
-        if let Some(m) = mount {
-            m.unmount().await?;
+        if let Some(mut m) = mount && let Err(err) = m.try_unmount().await {
+            self.mounts.lock().unwrap().insert(id, m);
+            return Err(err);
         }
         Ok(())
     }
@@ -724,7 +729,10 @@ impl BackendBridge {
         }
         self.rt.block_on(async {
             for m in mounts {
-                let _ = m.unmount().await;
+                if let Err(err) = m.unmount().await {
+                    tracing::error!("Error uploading mounted files on exit: {err}");
+                    eprintln!("OreoTerm: {err}");
+                }
             }
         });
     }
@@ -734,7 +742,7 @@ impl BackendBridge {
             .current_session()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
         if !sess.capabilities().contains(Capabilities::REMOTE_EXEC) {
-            return Err(CoreError::Unsupported("当前协议不支持远端 SSH 终端".into()));
+            return Err(CoreError::Unsupported(tr("当前协议不支持远端 SSH 终端").into()));
         }
         Ok(sess.open_terminal_args(dir))
     }

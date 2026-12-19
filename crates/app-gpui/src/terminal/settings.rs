@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::{Action, MINT, Workspace, appearance::*, tools::Tool};
 use crate::theme;
 use gpui::{
@@ -15,11 +16,15 @@ pub fn install_menu(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
+    update_menu(cx);
+}
+
+fn update_menu(cx: &mut App) {
     cx.set_menus([Menu::new("OreoTerm").items([
-        MenuItem::action("设置…", ShowSettings),
-        MenuItem::action("调试模式", ToggleDebugMode),
+        MenuItem::action(tr("设置…"), ShowSettings),
+        MenuItem::action(tr("调试模式"), ToggleDebugMode),
         MenuItem::separator(),
-        MenuItem::action("退出 OreoTerm", Quit),
+        MenuItem::action(tr("退出 OreoTerm"), Quit),
     ])]);
 }
 
@@ -90,18 +95,252 @@ pub(super) enum RuleKind {
     Path,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Appearance,
+    Text,
+    Sessions,
+    Shortcuts,
+}
+
 #[derive(Default)]
 pub(super) struct Settings {
+    pub(super) input_bounds: Option<Bounds<gpui::Pixels>>,
     pub(super) font: Option<bool>,
     pub(super) font_query: String,
     pub(super) font_mono_only: bool,
     pub(super) editing_field: Option<(RuleKind, String)>,
-    keys: bool,
+    page: Page,
     recording: Option<usize>,
     warning: Option<&'static str>,
 }
 
+// Keep one preferences window for the lifetime of the workspace. AppKit may
+// still deliver key-up and modifier events after the window leaves the screen.
+fn hide_settings(window: &mut Window, cx: &App) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // The view is borrowed from this live GPUI window on the main thread.
+            unsafe {
+                let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+                let native: *mut AnyObject = msg_send![view, window];
+                if let Some(native) = Retained::retain(native) {
+                    // orderOut can synchronously redraw the main window. Release
+                    // GPUI's App borrow first, as GPUI does for activate_window.
+                    cx.foreground_executor()
+                        .spawn(async move {
+                            let _: () =
+                                msg_send![&*native, orderOut: std::ptr::null_mut::<AnyObject>()];
+                        })
+                        .detach();
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+struct SettingsWindow {
+    owner: gpui::WeakEntity<Workspace>,
+    focus: gpui::FocusHandle,
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.focus.clone();
+        let Ok(view) = self.owner.update(cx, |s, cx| {
+            let state = s.settings.as_ref().expect("settings window state");
+            let owner = cx.weak_entity();
+            let input_focus = focus.clone();
+            div()
+                .size_full()
+                .relative()
+                .track_focus(&focus)
+                .font_family(".SystemUIFont")
+                .text_color(rgb(0xe5ebf7))
+                .text_size(px(13.))
+                .on_action(cx.listener(|_, _: &ShowSettings, w, _| w.activate_window()))
+                .on_action(
+                    cx.listener(|s, _: &ToggleDebugMode, w, cx| s.action(Action::DebugMode, w, cx)),
+                )
+                .capture_key_down(cx.listener(Self::handle_key))
+                .on_mouse_move(cx.listener(|s, e: &gpui::MouseMoveEvent, w, cx| {
+                    if s.sliding {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            s.set_slider(e.position.x, w, cx);
+                        } else {
+                            s.finish_slider();
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, _| s.finish_slider()),
+                )
+                .child(s.settings_view(state, cx))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, cx| {
+                            if let Some(entity) = owner.upgrade() {
+                                w.handle_input(
+                                    &input_focus,
+                                    gpui::ElementInputHandler::new(bounds, entity),
+                                    cx,
+                                );
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+        }) else {
+            window.remove_window();
+            return div().into_any_element();
+        };
+        view.into_any_element()
+    }
+}
+
+impl SettingsWindow {
+    fn handle_key(
+        s: &mut Workspace,
+        ev: &gpui::KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let ks = &ev.keystroke;
+        if ks.modifiers.platform
+            && (ks.key == "q" || ks.key == "," || (ks.modifiers.alt && ks.key == "i"))
+        {
+            return;
+        }
+        if !s.settings_marked.is_empty() {
+            return;
+        }
+        s.settings_key(ks, w, cx);
+        let editing = s
+            .settings
+            .as_ref()
+            .is_some_and(|st| st.font.is_some() || st.editing_field.is_some());
+        if !editing
+            || ks.modifiers.platform
+            || matches!(ks.key.as_str(), "escape" | "enter" | "backspace")
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+        }
+    }
+}
+
 impl Workspace {
+    fn finish_slider(&mut self) {
+        if std::mem::take(&mut self.sliding) {
+            self.save();
+        }
+    }
+
+    pub(super) fn dismiss_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.finish_slider();
+        self.commit_settings_field();
+        self.settings_marked.clear();
+        if let Some(state) = &mut self.settings {
+            *state = Settings {
+                page: state.page,
+                ..Default::default()
+            };
+        }
+        cx.notify();
+        hide_settings(w, cx)
+    }
+
+    pub(super) fn show_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window {
+            if handle.update(cx, |_, w, _| w.activate_window()).is_ok() {
+                return;
+            }
+        } else if self.settings.is_some() {
+            return; // A window creation task is already queued.
+        }
+        self.settings = Some(Settings::default());
+        self.settings_marked.clear();
+        self.error = None;
+        let owner = cx.weak_entity();
+        let main_id = self.main_window.window_id();
+        let bounds = Bounds::centered(None, gpui::size(px(736.), px(650.)), cx);
+        let task = cx.open_window(
+            gpui::WindowOptions {
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(tr("OreoTerm 设置").into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                window_min_size: Some(gpui::size(px(640.), px(440.))),
+                ..Default::default()
+            },
+            move |w, cx| {
+                let handle = w.window_handle();
+                let focus = cx.focus_handle();
+                w.focus(&focus, cx);
+                if owner
+                    .update(cx, |s, _| s.settings_window = Some(handle))
+                    .is_err()
+                {
+                    w.remove_window();
+                }
+                let on_close = owner.clone();
+                w.on_window_should_close(cx, move |w, cx| {
+                    !on_close
+                        .update(cx, |s, cx| s.dismiss_settings(w, cx))
+                        .unwrap_or(false)
+                });
+                cx.new(|cx| {
+                    let subscription = cx.on_window_closed(move |cx, closed| {
+                        if closed == main_id {
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, w, _| w.remove_window());
+                            });
+                        }
+                    });
+                    cx.on_release(move |view: &mut SettingsWindow, cx| {
+                        drop(subscription);
+                        let _ = view.owner.update(cx, |s, cx| {
+                            if s.settings_window == Some(handle) {
+                                s.finish_slider();
+                                s.commit_settings_field();
+                                s.settings = None;
+                                s.settings_window = None;
+                                s.settings_marked.clear();
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                    SettingsWindow { owner, focus }
+                })
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.settings = None;
+                    s.settings_window = None;
+                    s.error = Some(tf!("无法打开设置窗口 · {e}", "Could not open Settings · {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn settings_input(&mut self, text: &str) {
         let Some(settings) = self.settings.as_mut() else {
             return;
@@ -141,6 +380,10 @@ impl Workspace {
         let Some(settings) = self.settings.as_mut() else {
             return;
         };
+        if ks.modifiers.platform && ks.key == "w" && settings.recording.is_none() {
+            self.action(Action::Settings, w, cx);
+            return;
+        }
         if settings.editing_field.is_some() {
             match ks.key.as_str() {
                 "escape" => {
@@ -183,9 +426,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if ks.key == "escape"
-            || (ks.modifiers.platform && ks.key == "w" && settings.recording.is_none())
-        {
+        if ks.key == "escape" {
             if settings.recording.take().is_some() {
                 settings.warning = None;
                 cx.notify();
@@ -204,10 +445,10 @@ impl Workspace {
                     self.prefs.shortcuts = keys;
                     self.save();
                 } else {
-                    settings.warning = Some("组合键已占用，请换一个字母。");
+                    settings.warning = Some(tr("组合键已占用，请换一个字母。"));
                 }
             } else {
-                settings.warning = Some("请按 ⌘ 或 ⌘⇧ 加一个英文字母。");
+                settings.warning = Some(tr("请按 ⌘ 或 ⌘⇧ 加一个英文字母。"));
             }
             cx.notify();
         }
@@ -286,7 +527,7 @@ impl Workspace {
             let k = self.prefs.shortcuts.0[i];
             let recording = settings.recording == Some(i);
             let label = if recording {
-                "请按组合键…".to_owned()
+                tr("请按组合键…").to_owned()
             } else {
                 format!(
                     "⌘{}{}",
@@ -295,7 +536,7 @@ impl Workspace {
                 )
             };
             list = list.child(
-                row(name).child(
+                row(tr(name)).child(
                     div()
                         .id(("record", i))
                         .w(px(112.))
@@ -326,31 +567,31 @@ impl Workspace {
                 .mt(px(10.))
                 .text_size(px(12.))
                 .text_color(rgb(0x94a3b8))
-                .child("⌘1–9 选择标签　⌘[ / ] 切换分屏　⌘+ / − / 0 调整字号"),
+                .child(tr("⌘1–9 选择标签　⌘[ / ] 切换分屏　⌘+ / − / 0 调整字号")),
         )
         .child(
             div()
                 .text_size(px(12.))
                 .text_color(rgb(0x94a3b8))
-                .child("⌘A / C / V 全选、复制、粘贴　⌘K 清屏　⌘, 打开设置"),
+                .child(tr("⌘A / C / V 全选、复制、粘贴　⌘K 清屏　⌘, 打开设置")),
         )
         .child(
             div()
                 .text_size(px(12.))
                 .text_color(theme::text_secondary())
-                .child("⌘⇧G 全局搜索　⌘R 命令历史　⌘⇧P 历史目录　⌘; 补全　⌘↵ 放大或还原"),
+                .child(tr("⌘⇧G 全局搜索　⌘R 命令历史　⌘⇧P 历史目录　⌘; 补全　⌘↵ 放大或还原")),
         )
         .child(
             div()
                 .text_size(px(12.))
                 .text_color(theme::text_secondary())
-                .child("⌘⇧C 复制模式　⌘⇧H 粘贴历史　⌘⇧V 编辑后粘贴　⌘+Click 打开链接/路径"),
+                .child(tr("⌘⇧C 复制模式　⌘⇧H 粘贴历史　⌘⇧V 编辑后粘贴　⌘+Click 打开链接/路径")),
         )
         .child(
             div()
                 .text_size(px(12.))
                 .text_color(theme::text_secondary())
-                .child("⌘⇧↑/↓ 跳转提示符　⌘⇧L 选命令输出　⌘⇧I Shell 集成　⌘⇧O 打开当前目录　⌥⌘I 调试模式"),
+                .child(tr("⌘⇧↑/↓ 跳转提示符　⌘⇧L 选命令输出　⌘⇧I Shell 集成　⌘⇧O 打开当前目录　⌥⌘I 调试模式")),
         )
     }
 
@@ -360,7 +601,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择背景图".into()),
+            prompt: Some(tr("选择背景图").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = selection.await
@@ -373,9 +614,9 @@ impl Workspace {
                         .to_string_lossy()
                         .to_ascii_lowercase();
                     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
-                        s.error = Some("请选择 PNG、JPEG、WebP 或 GIF 图片".into());
-                    } else {
-                        s.prefs.profiles[index].image = Some(path);
+                        s.error = Some(tr("请选择 PNG、JPEG、WebP 或 GIF 图片").into());
+                    } else if let Some(profile) = s.prefs.profiles.get_mut(index) {
+                        profile.image = Some(path);
                         s.save();
                     }
                     cx.notify();
@@ -383,6 +624,17 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    fn input_anchor(cx: &Context<Self>) -> impl IntoElement + use<> {
+        let owner = cx.weak_entity();
+        canvas(|_, _, _| (), move |bounds, _, _, cx| {
+            let _ = owner.update(cx, |s, _| {
+                if let Some(state) = s.settings.as_mut() {
+                    state.input_bounds = Some(bounds);
+                }
+            });
+        }).absolute().inset_0()
     }
 
     fn rule_chip(
@@ -401,12 +653,12 @@ impl Workspace {
             .map(|(_, v)| v.clone());
         let shown = editing
             .clone()
-            .map(|v| format!("{v}{}▏", self.marked))
+            .map(|v| format!("{v}{}▏", self.settings_marked))
             .unwrap_or_else(|| {
                 if value.is_empty() {
                     placeholder.to_owned()
                 } else {
-                    value.to_owned()
+                    if kind == RuleKind::Name { profile_label(value) } else { value }.to_owned()
                 }
             });
         let initial = value.to_owned();
@@ -436,10 +688,13 @@ impl Workspace {
                 theme::text_primary()
             })
             .truncate()
+            .relative()
             .child(shown)
+            .when(active, |d| d.child(Self::input_anchor(cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, _, _, cx| {
+                    s.commit_settings_field();
                     if let Some(st) = s.settings.as_mut() {
                         st.editing_field = Some((kind, initial.clone()));
                         st.font = None;
@@ -449,6 +704,30 @@ impl Workspace {
             )
     }
 
+    fn language_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use crate::i18n::Language;
+        let mut options = div().flex().gap(px(6.));
+        for (lang, label) in [(Language::Chinese, "简体中文"), (Language::English, "English")] {
+            options = options.child(
+                div().id(label).px(px(12.)).py(px(5.)).rounded(px(6.)).cursor_pointer()
+                    .when(self.prefs.language == lang, |d| d.bg(rgba(0x22d3ee24)).text_color(rgb(MINT)))
+                    .hover(|d| d.bg(rgba(0xffffff15))).child(label)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, w, cx| {
+                        if s.prefs.language == lang { return; }
+                        s.commit_settings_field();
+                        s.prefs.language = lang;
+                        lang.activate();
+                        s.save();
+                        w.set_window_title(tr("OreoTerm 设置"));
+                        update_menu(cx);
+                        cx.refresh_windows();
+                        cx.notify();
+                    })),
+            );
+        }
+        row(tr("语言")).child(options)
+    }
+
     fn appearance_controls(
         &self,
         settings: &Settings,
@@ -456,16 +735,16 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let p = &self.prefs;
         let selected = p.selected.min(p.profiles.len() - 1);
-        let state = |on| if on { "开启" } else { "关闭" };
+        let state = |on| if on { tr("开启") } else if crate::i18n::english() { "Off" } else { "关闭" };
         let image = p
             .image
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "选择图片…".into());
+            .unwrap_or_else(|| tr("选择图片…").into());
         let mut profile_chips = div().flex().items_center().gap(px(4.)).flex_wrap();
         for (i, prof) in p.profiles.iter().enumerate() {
-            let label = prof.name.clone();
+            let label = profile_label(&prof.name).to_owned();
             profile_chips = profile_chips.child(
                 div()
                     .id(("prof", i))
@@ -502,90 +781,101 @@ impl Workspace {
             .when(p.profiles.len() > 1, |d| {
                 d.child(self.button(
                     "prof-del",
-                    "删",
+                    tr("删除"),
                     false,
                     Action::DeleteProfile(selected),
                     cx,
                 ))
             });
-        div().flex().flex_col().gap(px(6.))
-            .child(row("当前标签配置").child(profile_chips))
-            .child(row("配置名称").child(self.rule_chip(
+        div().flex().flex_col().gap(px(8.))
+            .when(settings.page == Page::Appearance, |d| d.child(self.language_row(cx)).child(rule()))
+            .when(settings.page != Page::Sessions, |d| d
+                .child(row(tr("当前标签配置")).child(profile_chips))
+                .child(rule()))
+            .when(settings.page == Page::Appearance, |d| d
+            .child(row(tr("配置名称")).child(self.rule_chip(
                 "rule-name",
                 RuleKind::Name,
                 &p.name,
-                "配置名",
+                tr("配置名"),
                 settings,
                 cx,
             )))
-            .child(row("自动匹配主机").child(self.rule_chip(
+            .child(row(tr("自动匹配主机")).child(self.rule_chip(
                 "rule-host",
                 RuleKind::Host,
                 &p.match_host,
-                "例: prod*, *.internal",
+                tr("例: prod*, *.internal"),
                 settings,
                 cx,
             )))
-            .child(row("自动匹配路径").child(self.rule_chip(
+            .child(row(tr("自动匹配路径")).child(self.rule_chip(
                 "rule-path",
                 RuleKind::Path,
                 &p.match_path,
-                "例: ~/work, /srv/app",
+                tr("例: ~/work, /srv/app"),
                 settings,
                 cx,
             )))
             .child(rule())
-            .child(row("背景透明度")
+            .child(row(tr("背景透明度"))
                 .child(self.button("toggle",state(p.percent()>0),p.percent()>0,Action::Toggle,cx))
                 .child(self.slider_view(174.,cx))
                 .child(div().ml(px(6.)).w(px(44.)).text_right().font_family(theme::mono_font()).text_color(theme::accent_cyan()).child(format!("{}%",p.percent()))))
-            .child(row("原生磨砂 · 混合强度")
+            .child(row(tr("原生磨砂 · 混合强度"))
                 .child(self.button("blur",state(p.blur),p.blur,Action::Blur,cx))
                 .child(self.button("weaker","−",false,Action::Strength(-10),cx))
                 .child(format!("{}%",p.blur_strength))
                 .child(self.button("stronger","＋",false,Action::Strength(10),cx)))
-            .child(row("配色方案").child(self.button("scheme",format!("{}  ›",SCHEMES[p.scheme]),true,Action::Scheme,cx)))
-            .child(row("保持 ANSI 底色不透明").child(self.button("ansi",state(p.solid_ansi),p.solid_ansi,Action::SolidAnsi,cx)))
-            .child(row("背景图片").child(div().max_w(px(260.)).truncate().child(self.button("pick",image,true,Action::Image,cx)))
-                .when(p.image.is_some(),|d|d.child(self.button("remove","移除",false,Action::RemoveImage,cx))))
-            .when(p.image.is_some(),|d|d.child(row("图片布局与不透明度")
-                .child(self.button("fit",IMAGES[p.fit],true,Action::Fit,cx))
+            .child(row(tr("配色方案")).child(self.button("scheme",format!("{}  ›",tr(SCHEMES[p.scheme])),true,Action::Scheme,cx)))
+            .child(row(tr("保持 ANSI 底色不透明")).child(self.button("ansi",state(p.solid_ansi),p.solid_ansi,Action::SolidAnsi,cx)))
+            .child(row(tr("背景图片")).child(div().max_w(px(260.)).truncate().child(self.button("pick",image,true,Action::Image,cx)))
+                .when(p.image.is_some(),|d|d.child(self.button("remove",tr("移除"),false,Action::RemoveImage,cx))))
+            .when(p.image.is_some(),|d|d.child(row(tr("图片布局与不透明度"))
+                .child(self.button("fit",tr(IMAGES[p.fit]),true,Action::Fit,cx))
                 .child(self.button("dim","−",false,Action::Mix(-5),cx)).child(format!("{}%",p.opacity))
                 .child(self.button("bright","＋",false,Action::Mix(5),cx))))
-            .child(rule())
-            .child(row("终端字体").child(self.button("font",format!("{}  ›",p.font),true,Action::Font(false),cx)))
-            .child(row("非 ASCII 字体").child(self.button("alt",format!("{}  ›",p.alternate),true,Action::Font(true),cx)))
-            .child(row("字号").child(self.button("minus","−",false,Action::Zoom(-1),cx)).child(format!("{} pt",p.font_size))
-                .child(self.button("plus","＋",false,Action::Zoom(1),cx)).child(self.button("reset-size","重置",false,Action::ResetZoom,cx)))
-            .child(row("回滚行数")
+            )
+            .when(settings.page == Page::Text, |d| d
+            .child(row(tr("终端字体")).child(self.button("font",format!("{}  ›",p.font),true,Action::Font(false),cx)))
+            .child(row(tr("非 ASCII 字体")).child(self.button("alt",format!("{}  ›",p.alternate),true,Action::Font(true),cx)))
+            .child(row(tr("字号")).child(self.button("minus","−",false,Action::Zoom(-1),cx)).child(format!("{} pt",p.font_size))
+                .child(self.button("plus","＋",false,Action::Zoom(1),cx)).child(self.button("reset-size",tr("重置"),false,Action::ResetZoom,cx)))
+            .child(row(tr("回滚行数"))
                 .child(self.button("sb-minus","−",false,Action::Scrollback(-1),cx))
-                .child(div().min_w(px(72.)).text_center().font_family(theme::mono_font()).child(format!("{} 行",p.scrollback)))
+                .child(div().min_w(px(72.)).text_center().font_family(theme::mono_font()).child(tf!("{} 行", "{} lines",p.scrollback)))
                 .child(self.button("sb-plus","＋",false,Action::Scrollback(1),cx)))
-            .child(row("光标样式").child(self.button("cursor",format!("{}  ›",CURSORS[p.cursor]),true,Action::Cursor,cx))
-                .child(self.button("blink",if p.blink{"闪烁"}else{"常亮"},p.blink,Action::Blink,cx)))
+            .child(row(tr("光标样式")).child(self.button("cursor",format!("{}  ›",tr(CURSORS[p.cursor])),true,Action::Cursor,cx))
+                .child(self.button("blink",if p.blink{tr("闪烁")}else{tr("常亮")},p.blink,Action::Blink,cx)))
+            )
+            .when(settings.page == Page::Sessions, |d| d
+            .child(row(tr("当前分屏")).child(self.button("side",tr("左右分屏"),true,Action::Split(false),cx))
+                .child(self.button("stack",tr("上下分屏"),true,Action::Split(true),cx))
+                .child(self.button("max",if self.maximized{tr("还原")}else{tr("放大")},false,Action::Maximize,cx)))
             .child(rule())
-            .child(row("当前分屏").child(self.button("side","左右分屏",true,Action::Split(false),cx))
-                .child(self.button("stack","上下分屏",true,Action::Split(true),cx))
-                .child(self.button("max",if self.maximized{"还原"}else{"放大"},false,Action::Maximize,cx)))
-            .child(row("恢复终端会话与窗口布局").child(self.button("restore",state(p.restore),p.restore,Action::Restore,cx)))
-            .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child("启用后，退出应用会保留后台终端进程和最近输出，最长 24 小时。关闭单个分屏仍会结束它的进程。"))
-            .child(row("调试模式 (Debug)").child(self.button("debug-mode",state(p.debug_mode),p.debug_mode,Action::DebugMode,cx)))
-            .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child("开启后在窗口右上角显示 CPU、内存、FPS 等性能指标，并可点击下拉展开实时日志（快捷键 ⌥⌘I）。"))
-            .when(!self.show_files,|d|d.child(row("终端工具")
-                .child(self.button("global","全局搜索",false,Action::Tool(Tool::Global),cx))
-                .child(self.button("hist","历史",false,Action::Tool(Tool::History),cx))
-                .child(self.button("dirs","目录",false,Action::Tool(Tool::Dirs),cx))
-                .child(self.button("complete","补全",false,Action::Tool(Tool::Complete),cx))
-                .child(self.button("paste-hist","粘贴历史",false,Action::Tool(Tool::PasteHistory),cx))
-                .child(self.button("copy-mode","复制模式",false,Action::CopyMode,cx))))
+            .child(row(if crate::i18n::english() {"SSH sidebar  ⌥⌘S"} else {"SSH 侧栏  ⌥⌘S"})
+                .child(self.button("ssh-left",if crate::i18n::english() {"Left"} else {"左侧"},!p.ssh_sidebar_right,Action::SidebarRight(false),cx))
+                .child(self.button("ssh-right",if crate::i18n::english() {"Right"} else {"右侧"},p.ssh_sidebar_right,Action::SidebarRight(true),cx)))
+            .child(row(tr("恢复终端会话与窗口布局")).child(self.button("restore",state(p.restore),p.restore,Action::Restore,cx)))
+            .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(tr("启用后，退出应用会保留后台终端进程和最近输出，最长 24 小时。关闭单个分屏仍会结束它的进程。")))
+            .child(rule())
+            .child(row(tr("调试模式")).child(self.button("debug-mode",state(p.debug_mode),p.debug_mode,Action::DebugMode,cx)))
+            .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(tr("开启后在窗口右上角显示 CPU、内存、FPS 等性能指标，并可点击下拉展开实时日志（快捷键 ⌥⌘I）。")))
+            .child(rule())
+            .when(!self.show_files,|d|d.child(row(tr("终端工具")).flex_wrap()
+                .child(self.button("global",tr("全局搜索"),false,Action::Tool(Tool::Global),cx))
+                .child(self.button("hist",tr("历史"),false,Action::Tool(Tool::History),cx))
+                .child(self.button("dirs",tr("目录"),false,Action::Tool(Tool::Dirs),cx))
+                .child(self.button("complete",tr("补全"),false,Action::Tool(Tool::Complete),cx))
+                .child(self.button("paste-hist",tr("粘贴历史"),false,Action::Tool(Tool::PasteHistory),cx))
+                .child(self.button("copy-mode",tr("复制模式"),false,Action::CopyMode,cx)))))
     }
     pub(super) fn settings_view(
         &self,
         settings: &Settings,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let keys = settings.keys;
+        let keys = settings.page == Page::Shortcuts;
         let body = if let Some(alt) = settings.font {
             let source = if settings.font_mono_only {
                 self.mono_fonts.as_deref().unwrap_or(&self.fonts)
@@ -629,11 +919,17 @@ impl Workspace {
                                     theme::text_primary()
                                 })
                                 .truncate()
-                                .child(if settings.font_query.is_empty() && self.marked.is_empty() {
-                                    "输入字体名筛选… (Esc 返回)".into()
-                                } else {
-                                    format!("{}{}▏", settings.font_query, self.marked)
-                                }),
+                                .relative()
+                                .child(Self::input_anchor(cx))
+                                .child(
+                                    if settings.font_query.is_empty()
+                                        && self.settings_marked.is_empty()
+                                    {
+                                        tr("输入字体名筛选… (Esc 返回)").into()
+                                    } else {
+                                        format!("{}{}▏", settings.font_query, self.settings_marked)
+                                    },
+                                ),
                         )
                         .child(
                             div()
@@ -659,9 +955,9 @@ impl Workspace {
                                         .text_color(theme::text_secondary())
                                 })
                                 .child(if settings.font_mono_only {
-                                    "仅等宽"
+                                    tr("仅等宽")
                                 } else {
-                                    "全部字体"
+                                    tr("全部字体")
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -678,7 +974,7 @@ impl Workspace {
                     div()
                         .text_size(px(11.))
                         .text_color(theme::text_secondary())
-                        .child(format!("匹配 {} 款字体 · 当前: {current}", filtered.len())),
+                        .child(tf!("匹配 {} 款字体 · 当前: {current}", "{} matches · Current font: {current}", filtered.len())),
                 )
                 .children(filtered.into_iter().enumerate().map(|(i, font)| {
                     let face = font.clone();
@@ -714,24 +1010,27 @@ impl Workspace {
         };
         let mut header = div()
             .flex()
-            .gap(px(8.))
             .items_center()
-            .child(
-                div()
-                    .text_size(px(17.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("设置"),
-            )
-            .child(div().flex_1());
-        for (page, label) in [(false, "外观与分屏"), (true, "快捷键")] {
+            .gap(px(4.))
+            .bg(theme::bg_base())
+            .p(px(4.))
+            .rounded(px(10.));
+        for (page, label) in [
+            (Page::Appearance, tr("配置与外观")),
+            (Page::Text, tr("字体与光标")),
+            (Page::Sessions, tr("分屏与会话")),
+            (Page::Shortcuts, tr("快捷键")),
+        ] {
             header = header.child(
                 div()
                     .id(label)
+                    .flex_1()
+                    .text_center()
                     .px(px(12.))
                     .py(px(5.))
                     .cursor_pointer()
                     .rounded(px(7.))
-                    .when(keys == page, |d| {
+                    .when(settings.page == page, |d| {
                         d.bg(rgba(0x22d3ee24)).text_color(rgb(MINT))
                     })
                     .hover(|d| d.bg(rgba(0xffffff15)))
@@ -739,8 +1038,10 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, _, _, cx| {
+                            s.commit_settings_field();
+                            s.settings_marked.clear();
                             s.settings = Some(Settings {
-                                keys: page,
+                                page,
                                 ..Default::default()
                             });
                             cx.notify();
@@ -752,101 +1053,88 @@ impl Workspace {
             settings
                 .warning
                 .unwrap_or(if keys {
-                    "点击组合键后按 ⌘ 或 ⌘⇧ 加字母，Esc 取消。"
+                    tr("点击组合键后按 ⌘ 或 ⌘⇧ 加字母，Esc 取消。")
+                } else if settings.font.is_some() {
+                    tr("输入字体名称搜索，按 Esc 返回。")
                 } else {
-                    "设置自动保存，仅终端背景参与透明度调整。"
+                    tr("更改自动保存，立即生效。")
                 })
                 .to_owned()
         });
-        let height =
-            (window.viewport_size().height - px(68.)).min(px(if keys { 558. } else { 708. }));
         div()
-            .id("settings-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
+            .size_full()
+            .px(px(24.))
+            .py(px(18.))
+            .bg(rgb(0x0f1623))
             .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(13.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, w, cx| s.action(Action::Settings, w, cx)),
+            .flex_col()
+            .gap(px(12.))
+            .child(header.flex_none())
+            .child(
+                div()
+                    .id((
+                        "settings-body",
+                        if settings.font.is_some() {
+                            4usize
+                        } else {
+                            settings.page as usize
+                        },
+                    ))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
             )
             .child(
                 div()
-                    .w(px(580.))
-                    .h(height)
-                    .p(px(20.))
-                    .rounded(px(15.))
-                    .bg(rgb(0x0f1623))
-                    .shadow_lg()
-                    .border_1()
-                    .border_color(rgb(0x2e405c))
+                    .flex_none()
                     .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(header.flex_none())
+                    .items_center()
+                    .gap(px(8.))
                     .child(
                         div()
-                            .id((
-                                "settings-body",
-                                if settings.font.is_some() {
-                                    2usize
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(
+                                if settings.warning.is_some() || self.error.is_some() {
+                                    0xffbb88
                                 } else {
-                                    keys as usize
+                                    0x94a3b8
                                 },
                             ))
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(body),
+                            .child(hint),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(
-                                        if settings.warning.is_some() || self.error.is_some() {
-                                            0xffbb88
-                                        } else {
-                                            0x94a3b8
-                                        },
-                                    ))
-                                    .child(hint),
-                            )
-                            .when(keys, |d| {
-                                d.child(
-                                    div()
-                                        .id("reset-keys")
-                                        .cursor_pointer()
-                                        .text_color(rgb(0xb7c7de))
-                                        .child("恢复默认")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|s, _, _, cx| {
-                                                s.settings = Some(Settings {
-                                                    keys: true,
-                                                    ..Default::default()
-                                                });
-                                                s.prefs.shortcuts = Shortcuts::default();
-                                                s.save();
-                                                cx.notify();
-                                            }),
-                                        ),
-                                )
-                            })
-                            .child(self.button("done", "完成", true, Action::Settings, cx)),
-                    ),
+                    .when(keys, |d| {
+                        d.child(
+                            div()
+                                .id("reset-keys")
+                                .cursor_pointer()
+                                .text_color(rgb(0xb7c7de))
+                                .child(tr("恢复默认"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|s, _, _, cx| {
+                                        s.settings = Some(Settings {
+                                            page: Page::Shortcuts,
+                                            ..Default::default()
+                                        });
+                                        s.prefs.shortcuts = Shortcuts::default();
+                                        s.save();
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(self.button("done", tr("完成"), true, Action::Settings, cx)),
             )
+    }
+}
+
+fn profile_label(name: &str) -> &str {
+    match name {
+        "本地" | "远端" | "演示" => tr(name),
+        _ => name,
     }
 }
 
@@ -859,7 +1147,7 @@ fn row(name: &'static str) -> gpui::Div {
         .flex()
         .flex_none()
         .items_center()
-        .h(px(34.))
+        .min_h(px(36.))
         .gap(px(10.))
         .child(name)
         .child(div().flex_1())

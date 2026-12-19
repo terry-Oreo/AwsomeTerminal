@@ -1,13 +1,13 @@
 use crate::manager::{TransferManager, compute_local_checksum};
 use core_model::{ChecksumAlgo, ConflictPolicy, CoreError, CoreResult, RemotePath, TransferOptions};
 use core_proto::ProtocolSession;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 
 #[derive(Debug, Clone)]
 pub enum EditorSyncEvent {
@@ -23,7 +23,7 @@ pub struct ExternalEditorSession {
     pub remote_path: RemotePath,
     last_local_hash: String,
     last_remote_mtime: Option<i64>,
-    _watcher: RecommendedWatcher,
+    _watcher: Box<dyn Watcher + Send>,
     rx: mpsc::UnboundedReceiver<()>,
 }
 
@@ -56,7 +56,7 @@ impl ExternalEditorSession {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let watch_target = local_path.clone();
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        let on_change = move |res: notify::Result<Event>| {
             if let Ok(ev) = res {
                 let is_write = matches!(
                     ev.kind,
@@ -66,13 +66,26 @@ impl ExternalEditorSession {
                     let _ = tx.send(());
                 }
             }
-        })
-        .map_err(|e| CoreError::Other(format!("create file watcher: {e}")))?;
-
+        };
         let watch_dir = local_path.parent().unwrap_or(work_dir);
-        watcher
-            .watch(watch_dir, RecursiveMode::NonRecursive)
-            .map_err(|e| CoreError::Other(format!("watch {}: {e}", watch_dir.display())))?;
+        let native = notify::recommended_watcher(on_change.clone()).and_then(|mut w| {
+            w.watch(watch_dir, RecursiveMode::NonRecursive)?;
+            Ok(w)
+        });
+        let watcher: Box<dyn Watcher + Send> = match native {
+            Ok(w) => Box::new(w),
+            Err(err) => {
+                tracing::warn!("native editor watcher unavailable ({err}), polling edited file");
+                let config = notify::Config::default()
+                    .with_poll_interval(Duration::from_millis(500))
+                    .with_compare_contents(true);
+                let mut poll = notify::PollWatcher::new(on_change, config)
+                    .map_err(|e| CoreError::Other(format!("create editor poller: {e}")))?;
+                poll.watch(&local_path, RecursiveMode::NonRecursive)
+                    .map_err(|e| CoreError::Other(format!("watch {}: {e}", local_path.display())))?;
+                Box::new(poll)
+            }
+        };
 
         Ok(Self {
             local_path,
@@ -109,8 +122,7 @@ impl ExternalEditorSession {
                     let new_hash = match compute_local_checksum(&self.local_path, ChecksumAlgo::Sha256) {
                         Ok(h) => h,
                         Err(e) => {
-                            warn!("editor watch hash error: {e}");
-                            continue;
+                            return Ok(Some(EditorSyncEvent::Error(e.to_string())));
                         }
                     };
                     if new_hash == self.last_local_hash {
@@ -118,7 +130,11 @@ impl ExternalEditorSession {
                     }
 
                     // Check remote conflict if remote file was modified externally since our last sync
-                    if let Ok(remote_now) = session.stat(&self.remote_path).await {
+                    {
+                        let remote_now = match session.stat(&self.remote_path).await {
+                            Ok(entry) => entry,
+                            Err(err) => return Ok(Some(EditorSyncEvent::Error(err.to_string()))),
+                        };
                         let remote_mtime_now = remote_now.metadata.mtime.map(|dt| dt.timestamp());
                         if let (Some(prev), Some(curr)) = (self.last_remote_mtime, remote_mtime_now) {
                             if curr > prev {
@@ -136,16 +152,21 @@ impl ExternalEditorSession {
                         verify_checksum: None,
                         recursive: false,
                     };
-                    let rec = manager
+                    let rec = match manager
                         .upload_file(
                             session,
                             &self.local_path,
                             &self.remote_path,
                             &opts,
                             None,
-                            cancel.clone(),
+                            cancel.child_token(),
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(rec) => rec,
+                        Err(_) if cancel.is_cancelled() => return Ok(None),
+                        Err(err) => return Ok(Some(EditorSyncEvent::Error(err.to_string()))),
+                    };
                     self.last_local_hash = new_hash;
                     if let Ok(updated) = session.stat(&self.remote_path).await {
                         self.last_remote_mtime = updated.metadata.mtime.map(|dt| dt.timestamp());

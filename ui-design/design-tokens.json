@@ -8,36 +8,36 @@
   },
   "color": {
     "surface": {
-      "base": { "$value": "#0B0F17", "$type": "color", "$description": "应用主画布底色（深空曜石黑）" },
-      "sidebar": { "$value": "#0F1623", "$type": "color", "$description": "左侧书签与 SSH 配置导航栏" },
-      "panel": { "$value": "#131C2B", "$type": "color", "$description": "顶栏、工具栏、表头、底部抽屉与状态栏" },
-      "elevated": { "$value": "#1A2538", "$type": "color", "$description": "按钮、卡片、输入框与键帽底色" },
-      "hover": { "$value": "#213048", "$type": "color", "$description": "列表行与次级按钮悬停态" },
-      "selected": { "$value": "rgba(34, 211, 238, 0.14)", "$type": "color", "$description": "选中态电光青透底（GPUI: 0x22d3ee24）" },
-      "modalBackdrop": { "$value": "rgba(5, 8, 15, 0.72)", "$type": "color", "$description": "模态弹窗背景遮罩（GPUI: 0x05080fb8）" }
+      "base": { "$value": "#0B0F17", "$type": "color", "$description": "应用主画布底色（深空曜石黑） / Main canvas in obsidian black" },
+      "sidebar": { "$value": "#0F1623", "$type": "color", "$description": "左侧书签与 SSH 配置导航栏 / Bookmark and SSH navigation" },
+      "panel": { "$value": "#131C2B", "$type": "color", "$description": "顶栏、工具栏、表头、底部抽屉与状态栏 / Title bar, toolbar, table header, drawer and status bar" },
+      "elevated": { "$value": "#1A2538", "$type": "color", "$description": "按钮、卡片、输入框与键帽底色 / Button, card, input and keycap surfaces" },
+      "hover": { "$value": "#213048", "$type": "color", "$description": "列表行与次级按钮悬停态 / Hover surface for rows and secondary buttons" },
+      "selected": { "$value": "rgba(34, 211, 238, 0.14)", "$type": "color", "$description": "选中态电光青透底（GPUI: 0x22d3ee24） / Cyan selection fill (GPUI 0x22d3ee24)" },
+      "modalBackdrop": { "$value": "rgba(5, 8, 15, 0.72)", "$type": "color", "$description": "模态弹窗背景遮罩（GPUI: 0x05080fb8） / Modal backdrop (GPUI 0x05080fb8)" }
     },
     "border": {
-      "subtle": { "$value": "#1F2B3E", "$type": "color", "$description": "全局 1px 光学分割线" },
-      "strong": { "$value": "#2E405C", "$type": "color", "$description": "次级按钮、输入框与卡片描边" },
-      "glow": { "$value": "rgba(34, 211, 238, 0.55)", "$type": "color", "$description": "聚焦输入框与激活分屏微光边框（GPUI: 0x22d3ee8c）" }
+      "subtle": { "$value": "#1F2B3E", "$type": "color", "$description": "全局 1px 光学分割线 / Global 1px divider" },
+      "strong": { "$value": "#2E405C", "$type": "color", "$description": "次级按钮、输入框与卡片描边 / Secondary button, input and card outlines" },
+      "glow": { "$value": "rgba(34, 211, 238, 0.55)", "$type": "color", "$description": "聚焦输入框与激活分屏微光边框（GPUI: 0x22d3ee8c） / Focused inputs and active panes (GPUI 0x22d3ee8c)" }
     },
     "text": {
-      "primary": { "$value": "#E6F1FF", "$type": "color", "$description": "冷白主文本（对比度 >= 14:1）" },
-      "secondary": { "$value": "#94A3B8", "$type": "color", "$description": "次级说明、文件大小、时间与表头" },
-      "muted": { "$value": "#5B6B82", "$type": "color", "$description": "占位符、禁用文本与空值符号" }
+      "primary": { "$value": "#E6F1FF", "$type": "color", "$description": "冷白主文本（对比度 >= 14:1） / Cool white primary text (target contrast >= 14:1)" },
+      "secondary": { "$value": "#94A3B8", "$type": "color", "$description": "次级说明、文件大小、时间与表头 / Secondary text, sizes, dates and table headings" },
+      "muted": { "$value": "#5B6B82", "$type": "color", "$description": "占位符、禁用文本与空值符号 / Placeholders, disabled text and missing values" }
     },
     "accent": {
-      "cyan": { "$value": "#22D3EE", "$type": "color", "$description": "核心科技强调色（激活态、滑块、波形、光标）" },
-      "blue": { "$value": "#3B82F6", "$type": "color", "$description": "主操作按钮（重新连接）" },
-      "blueHover": { "$value": "#2563EB", "$type": "color", "$description": "主操作按钮悬停态" },
-      "green": { "$value": "#10B981", "$type": "color", "$description": "已连接状态与按需编辑 CTA" },
-      "amber": { "$value": "#F59E0B", "$type": "color", "$description": "警告与限速状态" },
-      "red": { "$value": "#EF4444", "$type": "color", "$description": "断开、删除、失败与 MITM 告警" }
+      "cyan": { "$value": "#22D3EE", "$type": "color", "$description": "核心科技强调色（激活态、滑块、波形、光标） / Active items, sliders, sparklines and cursors" },
+      "blue": { "$value": "#3B82F6", "$type": "color", "$description": "主操作按钮（重新连接） / Primary action such as Reconnect" },
+      "blueHover": { "$value": "#2563EB", "$type": "color", "$description": "主操作按钮悬停态 / Primary action on hover" },
+      "green": { "$value": "#10B981", "$type": "color", "$description": "已连接状态与按需编辑 CTA / Connected state and on-demand editing" },
+      "amber": { "$value": "#F59E0B", "$type": "color", "$description": "警告与限速状态 / Warnings and bandwidth limits" },
+      "red": { "$value": "#EF4444", "$type": "color", "$description": "断开、删除、失败与 MITM 告警 / Disconnect, delete, failure and host key alerts" }
     },
     "badge": {
-      "dir": { "$value": "#38BDF8", "$type": "color", "$description": "目录徽标文字与图标色" },
-      "file": { "$value": "#94A3B8", "$type": "color", "$description": "文件徽标文字与图标色" },
-      "link": { "$value": "#A78BFA", "$type": "color", "$description": "软链接徽标文字与图标色" }
+      "dir": { "$value": "#38BDF8", "$type": "color", "$description": "目录徽标文字与图标色 / Directory badge text and icon" },
+      "file": { "$value": "#94A3B8", "$type": "color", "$description": "文件徽标文字与图标色 / File badge text and icon" },
+      "link": { "$value": "#A78BFA", "$type": "color", "$description": "软链接徽标文字与图标色 / Symlink badge text and icon" }
     }
   },
   "typography": {
@@ -63,10 +63,10 @@
     "xl": { "$value": "24px", "$type": "dimension" }
   },
   "radius": {
-    "xs": { "$value": "4px", "$type": "dimension", "$description": "徽标、键帽" },
-    "sm": { "$value": "6px", "$type": "dimension", "$description": "按钮、输入框、标签页、胶囊开关" },
-    "md": { "$value": "8px", "$type": "dimension", "$description": "侧边栏卡片、挂载状态卡片、下拉菜单" },
-    "lg": { "$value": "10px", "$type": "dimension", "$description": "模态弹窗与主窗口圆角" }
+    "xs": { "$value": "4px", "$type": "dimension", "$description": "徽标、键帽 / Badges and keycaps" },
+    "sm": { "$value": "6px", "$type": "dimension", "$description": "按钮、输入框、标签页、胶囊开关 / Buttons, fields, tabs and toggles" },
+    "md": { "$value": "8px", "$type": "dimension", "$description": "侧边栏卡片、挂载状态卡片、下拉菜单 / Navigation cards, mount cards and drop-downs" },
+    "lg": { "$value": "10px", "$type": "dimension", "$description": "模态弹窗与主窗口圆角 / Dialogs and main window" }
   },
   "layout": {
     "window": {

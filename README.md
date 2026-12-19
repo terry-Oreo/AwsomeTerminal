@@ -1,94 +1,108 @@
 # OreoTerm
 
-OreoTerm is a Rust terminal for macOS with an integrated SFTP and S3 browser. The desktop app opens a local login shell in a PTY. Each tab or split owns its own process and scrollback. The file browser and its backend are initialized when you open **文件传输**.
+**简体中文** | [English](README.en.md)
 
-## Run on macOS
+OreoTerm 是一款用 Rust 编写的 macOS 终端，内置 SFTP 和 S3 文件浏览器。启动后进入本地登录 Shell，每个标签和分屏都有独立的 PTY 进程及回滚区。首次打开「文件传输」时才初始化文件浏览器及其后端。
+
+**切换语言**　默认使用简体中文。打开 **OreoTerm → 设置…（⌘,）→ 配置与外观 → 语言**，选择 **English**。切回中文请打开 **Settings → Appearance → Language → 简体中文**。语言对所有窗口生效，重启后保留。终端输出、服务器响应、文件名和用户自定义名称保留原文。
+
+[iTerm2 功能对照](docs/iterm2-gap-analysis.md) · [插件方案](docs/plugin-system.md) · [设计文档](ui-design/README.md) · [项目规则](AGENTS.md) · [MIT 许可证](LICENSE) · [中文参考译文](LICENSE.zh-CN.md)
+
+## 在 macOS 上运行
 
 ```sh
 cargo run --locked -p app-gpui
 ```
 
-Use `scripts/build-macos.sh` to create a locally signed debug bundle at `target/OreoTerm.app`. Pass `release` for an optimized build. The bundle is for local use and is not notarized.
+执行 `./scripts/build-macos.sh debug` 生成本地签名的 `target/OreoTerm.app`。把 `debug` 换成 `release` 即可构建优化版。本机使用的应用包未经过 Apple 公证。
 
-## Terminal controls
+## 终端与设置
 
-Open **OreoTerm → 设置…** (⌘,) in the macOS menu bar. **外观与分屏** houses transparency/blur strength, color schemes, background images, ANSI background opacity, font family & non-ASCII font picker (with live search and monospace filter), font size, configurable scrollback (`1,000`–`200,000` lines), cursor style/blink, side-by-side / vertical split controls, independent profiles (defaults: **本地**, **远端**, **演示**; add, rename, or delete custom profiles), host/path auto-matching rules, and session restoration. **快捷键** lets you customize eight commands using ⌘ or ⌘⇧ plus a letter.
+按 ⌘, 打开独立设置窗口。再次按下会聚焦已有窗口。「完成」、⌘W 和红色关闭按钮可返回终端。编辑字段、搜索字体或录制快捷键时，Esc 优先取消当前操作。
 
-The **背景透明度** slider ranges from 0% (opaque) to 100% (clear). The default is 22%. Text, the cursor, and explicit ANSI background colors retain their opacity by default. **背景磨砂** enables macOS background blur with adjustable strength. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
+- **配置与外观**　管理语言、配置、主机和路径匹配、透明度、磨砂、配色、背景图及 ANSI 底色。
+- **字体与光标**　可以搜索字体、筛选等宽字体，独立设置非 ASCII 字体，调整字号、回滚行数（1,000 至 200,000 行）、光标样式与闪烁。
+- **分屏与会话**　控制主终端分屏布局与会话恢复。
+- **快捷键**　可为八项常用操作设置 ⌘ 或 ⌘⇧ 加英文字母的组合键。
 
-| Default shortcut | Action |
+「背景透明度」从 0%（不透明）到 100%（全透明），默认 22%。文字、光标和显式 ANSI 底色默认保持不透明。原生磨砂支持调整混合强度。设置保存在 `~/Library/Application Support/MySftp/terminal.json`。
+
+| 默认快捷键 | 操作 |
 | --- | --- |
-| ⌘U | Toggle transparency and restore the previous level |
-| ⌘T / ⌘W | New tab / close active pane or tab on the current page |
-| ⌘1 … ⌘9 | Select tab |
-| ⌘D / ⌘⇧D | Split active pane side by side / stack vertically (nested split tree with draggable dividers) |
-| ⌘↵ | Maximize or restore the active pane |
-| ⌘[ / ⌘] | Focus previous / next pane |
-| ⌘F | Find in scrollback (`.*` regex via ⌘E, `Aa` case via ⌘I, match count, Return backward, Shift+Return forward, Esc exits) |
-| ⌘⇧G | Global search across all tabs and panes (with regex & case toggles) |
-| ⌘⇧C | Toggle Vi-style Copy Mode (`hjkl`, `w/b/e`, `0/^/$`, `H/M/L`, `g/G`, `v/V/Ctrl+V`, `/`, `n/N`, `y`, `Esc`) |
-| ⌘R / ⌘⇧P / ⌘; | Command history / Directory history / Word completion |
-| ⌘⇧H / ⌘⇧V | Paste history / Edit clipboard before paste (⌘↵ confirms) |
-| ⌘⇧↑ / ⌘⇧↓ / ⌘⇧L | Jump to previous/next prompt / select last command output |
-| ⌘A / ⌘C / ⌘V / ⌘K | Select all / copy selection / paste / clear screen |
-| ⌘+ / ⌘− / ⌘0 | Increase / decrease / reset font size |
-| ⌘+Click | Open URLs, local files/paths, or remote paths in SFTP |
-| ⌘⇧I / ⌘⇧O | Insert shell integration hook on SSH / open current remote directory in SFTP |
-| ⌘⇧F | Switch between terminal and file transfer |
-| ⌘J | Show or hide transfer progress on either page |
+| ⌘U | 切换透明背景或恢复原透明度 |
+| ⌘T / ⌘W | 新建标签 / 关闭当前分屏或标签 |
+| ⌘1 … ⌘9 | 切换标签 |
+| ⌘D / ⌘⇧D | 左右 / 上下分屏，支持嵌套和拖动分隔条 |
+| ⌘↵ | 放大或还原当前分屏 |
+| ⌘[ / ⌘] | 聚焦上一个 / 下一个分屏 |
+| ⌘F | 查找回滚内容。⌘E 切换正则，⌘I 切换大小写，↵ 上一处，⇧↵ 下一处，Esc 退出 |
+| ⌘⇧G | 在所有标签和分屏中搜索，支持正则和大小写 |
+| ⌘⇧C | Vi 复制模式，支持 hjkl、w/b/e、0/^/$、H/M/L、g/G、v/V/Ctrl+V、/、n/N、y 和 Esc |
+| ⌘R / ⌘⇧P / ⌘; | 命令历史 / 目录历史 / 单词补全 |
+| ⌘⇧H / ⌘⇧V | 粘贴历史 / 粘贴前编辑，用 ⌘↵ 确认 |
+| ⌘⇧↑ / ⌘⇧↓ / ⌘⇧L | 上一个提示符 / 下一个提示符 / 选择最近命令的输出 |
+| ⌘A / ⌘C / ⌘V / ⌘K | 全选 / 复制 / 粘贴 / 清屏 |
+| ⌘+ / ⌘− / ⌘0 | 增大 / 减小 / 重置字号 |
+| ⌘+单击 | 打开网址、本地文件或路径，或在 SFTP 中打开远端路径 |
+| ⌘⇧I / ⌘⇧O | 插入远端 Shell 集成脚本 / 用 SFTP 打开当前远端目录 |
+| ⌘⇧F | 在终端与文件传输之间切换 |
+| ⌘J | 在任一页面显示或隐藏传输进度 |
 
-Drag to select, double-click to select a word, or triple-click to select a line. Hold Shift while selecting/scrolling to override mouse reporting in Vim/tmux. Drag local files onto a local pane to insert shell-quoted paths, or onto an SSH pane (or the file browser) to upload them directly.
+拖动选择，双击选词，三击选行。在 Vim 或 tmux 中，按住 Shift 可优先在本地选择、滚动。把本地文件拖入本地面板会插入带 Shell 转义的路径。拖入 SSH 面板会上传到远端工作目录，推测出的 SSH 连接或未知目录会先提示确认。拖入文件浏览器会使用当前显示的目录。
 
-Local `zsh`, `bash`, and `fish` shells automatically emit OSC markers for current directory, command history, exit status, long-running command notifications (≥ 5s), and SSH host detection. When **恢复终端会话与窗口布局** is enabled in Settings, quitting persists window bounds, split trees, and profiles in `workspace.json` and keeps detached PTY helper processes alive (in-memory replay buffer, up to 24 hours). Closing an individual pane still terminates its process.
+本地 zsh、bash、fish 通过 OSC 标记跟踪当前目录、命令历史、退出码和 SSH 主机，并提供耗时至少 5 秒的命令完成通知。启用「恢复终端会话与窗口布局」后，退出时会将窗口位置、分屏树和配置写入 `workspace.json`。分离的 PTY 辅助进程最长保留 24 小时，最近输出缓存在内存中。单独关闭分屏仍会结束该进程。
 
-See the [iTerm2 feature comparison and priorities](docs/iterm2-gap-analysis.md) for current coverage and remaining Stage 3 work.
+[iTerm2 功能对照](docs/iterm2-gap-analysis.md)列出了已覆盖和待补齐的功能。[插件系统](docs/plugin-system.md)仍处于设计阶段。
 
-## File transfer tabs
+## 文件传输标签
 
-Use **＋ 新连接** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **书签** opens a categorized popup for saved **SFTP** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Select a host to connect in the current tab, or press Esc to dismiss the popup.
+点击「＋」或按 ⌘T 新建连接，各标签分别管理认证、目录、过滤和选择状态。「书签」按需弹出，按全部、SFTP、S3、SSH Config 分类，可新建、编辑、删除、从 SSH 配置收藏，并查看活动挂载。选择主机在当前标签连接，Esc 关闭弹窗。
 
-**传输进度** shows all running file transfers and up to 40 recent results across tabs. Hide the panel, switch to the terminal or close a transfer tab to leave started transfers running while the app remains open. Use **取消** on a running file to cancel its transfer. The window also shows **挂载动态**. Concurrent GUI downloads targeting the same local name are rejected while the first download is active.
+使用「传输进度」或 ⌘J 手动开关右下角浮窗。开始传输时不会自动弹出。浮窗显示所有标签的活动任务、最多 40 条最近结果和挂载动态。应用运行时，隐藏浮窗、回到终端或关闭传输标签均不影响已开始的传输。点击「取消」可以终止任务。图形界面会拒绝并发下载到同一个本地名称。
 
-In an SFTP directory, **终端** opens a new tab with the system OpenSSH client. It starts a separate SSH connection and may prompt for authentication. S3 has no remote shell.
+在 SFTP 目录点击「终端」会通过系统 OpenSSH 客户端建立独立连接，可能再次要求认证。S3 不提供远程 Shell。
 
-## Transfer behavior
+## 传输行为
 
-- Single-direction sync requires an existing source directory. Review a dry run before using `--delete`.
-- SFTP supports offset-based transfers. S3 supports ranged downloads. For uploads, `--resume` skips matching objects after checksum comparison and re-uploads changed objects in full. Interrupted multipart upload IDs are not persisted.
-- S3 directory moves copy a snapshot of keys before deleting those keys. Moves are not atomic. Avoid concurrent writes to the same keys during a move.
-- Run `cargo test --workspace --locked` with loopback sockets, PTYs, and local NFS mounting available for integration tests.
+- 单向同步要求源目录已存在。使用 `--delete` 前先预演并检查计划。
+- 下载或 SFTP 上传续传前会分块读回已传部分，增加网络流量。内容不匹配或协议明确不支持范围读取时会重新传输。
+- 卸载失败会保留缓存以便重试。退出后可在 `~/Library/Caches/MySftp/vfs_cache/` 中查找对应挂载及 `RECOVERY.txt`。先把缓存文件复制到安全位置，与远端比对后手动恢复。
+- SFTP 支持按偏移续传，S3 支持范围下载。S3 上传时，`--resume` 校验后跳过相同对象，变更对象完整重传。中断的分片上传 ID 不会持久化。
+- S3 目录移动先复制键快照再删除原键，操作不具备原子性。移动期间请避免并发写入同名键。
+- 集成测试需要回环套接字、PTY 和本地 NFS 挂载权限。运行 `cargo test --workspace --locked`。
 
-## Workspace Crates
+## 工作区模块
 
-- `crates/app-gpui` uses GPUI/Metal, Alacritty's Rust terminal engine and native macOS transparency.
-- `crates/proto-s3` implements S3-compatible storage with SigV4/SigV2, pagination, multipart uploads and streaming PUT.
-- `crates/core-vfs` provides on-demand folder editing through a local NFS mount.
-- `crates/core-model`: UI-agnostic domain types (`RemotePath`, `FileEntry`, `PosixPermissions`, `Bookmark`, `Capabilities`, `TransferRecord`, `CoreError`).
-- `crates/core-proto`: Unified `ProtocolSession` async trait, `InteractionHandler`, lock-free `TransferMetrics` for VSync UI polling, and `RateLimiter`.
-- `crates/proto-sftp`: Full Cyberduck-grade SFTP engine on `russh` + `russh-sftp` (SSH Agent, OpenSSH/PEM/PPK keys & certificates, Keyboard-Interactive MFA, partial-auth chains, `~/.ssh/config`, multi-hop `ProxyJump`, `ProxyCommand`, `known_hosts` TOFU/MITM checks, pipelined concurrent I/O, OpenSSH extensions, remote exec helpers).
-- `crates/core-pool`: Connection pool, multi-channel SFTP multiplexing, auto-reconnect, and idle session reaper.
-- `crates/core-transfer`: Bounded concurrent transfer queue, `.part` atomic resume, rate limiting, directory tree sync (`plan_sync`/`execute_sync`), and external editor file watcher (`ExternalEditorSession`).
-- `crates/core-store`: SQLite WAL persistence (bookmarks, transfer journal, history), Cyberduck `.duck` XML plist import/export, and macOS Keychain credential storage.
-- `crates/sftp-cli`: SFTP and S3 CLI client.
-
-## SFTP Features
-
-| Feature | Crate / Module |
+| 模块 | 职责 |
 | --- | --- |
-| `~/.ssh/config` (`Host`, `HostName`, `Port`, `User`, `IdentityFile`, `IdentitiesOnly`, `IdentityAgent`, `ProxyJump`, `ProxyCommand`, `Include`) | `proto-sftp::ssh_config` |
-| Auth: SSH Agent, OpenSSH/PEM/PKCS#8 keys, User Certs (`-cert.pub`), PuTTY `.ppk`, Keyboard-Interactive MFA, Password, Partial-Auth chains | `proto-sftp::auth`, `proto-sftp::key_loader` |
-| `known_hosts` TOFU & MITM key-change detection | `proto-sftp::known_hosts` |
-| Pipelined concurrent SFTP read/write + `limits@openssh.com` | `proto-sftp::transfer_io` |
-| Directory streaming (`list_stream`), symlink resolution, `stat`/`lstat` | `proto-sftp::remote_ops` |
-| POSIX permissions (`chmod` recursive + dirs/files filter), `chown`, `utime`, `symlink`, `hardlink`, `posix-rename` | `proto-sftp::remote_ops` |
-| Quota (`statvfs@openssh.com` + `df` fallback), server-side `cp`, `tar`/`zip` compress & uncompress, checksums, `find`, remote `exec`, terminal launch args | `proto-sftp::remote_ops` |
-| Connection pool & SFTP channel multiplexing | `core-pool` |
-| Interrupted transfer `.part` resume, conflict policies, directory sync, bandwidth throttling, external editor auto-upload | `core-transfer` |
-| `.duck` bookmark import/export, SQLite WAL journal, macOS Keychain | `core-store` |
+| `app-gpui` | GPUI/Metal 界面、Alacritty 终端引擎、macOS 原生透明效果 |
+| `proto-s3` | S3 兼容存储、SigV4/SigV2、分页、分片上传与流式 PUT |
+| `core-vfs` | 通过本地 NFS 挂载实现按需编辑 |
+| `core-model` | 远端路径、文件、POSIX 权限、书签、能力、传输记录和错误类型 |
+| `core-proto` | 异步 ProtocolSession、InteractionHandler、供界面轮询的 TransferMetrics 和 RateLimiter |
+| `proto-sftp` | 基于 russh 和 russh-sftp 的认证、远程操作及传输 |
+| `core-pool` | 连接池、SFTP 多通道复用、自动重连、回收空闲会话 |
+| `core-transfer` | 有界并发、临时文件续传、限速、目录同步、外部编辑监听 |
+| `core-store` | SQLite WAL 书签、传输日志、历史、Cyberduck .duck 交换和 macOS 钥匙串 |
+| `sftp-cli` | SFTP 与 S3 命令行客户端 |
 
-## Quick Start
+## SFTP 能力
 
-```bash
+| 功能 | 模块 |
+| --- | --- |
+| SSH 配置支持 Host、HostName、Port、User、IdentityFile、IdentitiesOnly、IdentityAgent、ProxyJump、ProxyCommand 和 Include | `proto-sftp::ssh_config` |
+| SSH Agent、OpenSSH/PEM/PKCS#8、用户证书、PuTTY .ppk、交互式多因素认证、密码和多阶段认证 | `proto-sftp::auth`、`key_loader` |
+| known_hosts 首次信任及主机密钥变化检测 | `proto-sftp::known_hosts` |
+| 并发流水线读写和 limits@openssh.com | `proto-sftp::transfer_io` |
+| 流式目录、软链接解析、stat/lstat、递归 chmod、chown、utime、软硬链接及 posix-rename | `proto-sftp::remote_ops` |
+| statvfs 或 df 查询配额、服务端复制、tar/zip 压缩解压、校验、查找、执行命令和启动终端 | `proto-sftp::remote_ops` |
+| 连接池与 SFTP 通道复用 | `core-pool` |
+| 断点续传、冲突处理、目录同步、限速和自动回传 | `core-transfer` |
+| .duck 导入导出、SQLite WAL 和 macOS 钥匙串 | `core-store` |
+
+## 快速测试
+
+```sh
 cargo test --workspace
 cargo run -p sftp-cli -- --help
 ```

@@ -216,57 +216,46 @@ impl TransferManager {
             local_path: target_local.clone(),
             remote_path: remote.clone(),
             total_bytes: remote_size,
-            transferred_bytes: offset,
+            transferred_bytes: 0,
             error: None,
             created_at: now,
             updated_at: now,
         };
         self.register_active(id, Arc::clone(&metrics), cancel.clone(), record);
 
-        let dl_res = session
-            .download_to_file(
-                remote,
-                &active_part,
-                offset,
-                Arc::clone(&metrics),
-                limiter,
-                cancel.clone(),
-            )
-            .await;
-
-        let transferred = match dl_res {
-            Ok(n) => offset + n,
-            Err(err) => {
-                let state = if matches!(err, CoreError::Cancelled) {
-                    TransferState::Cancelled
-                } else {
-                    TransferState::Failed
-                };
-                let snap = metrics.snapshot();
-                self.update_active_state(id, state, snap.bytes_transferred, Some(err.to_string()));
-                return Err(err);
+        let result = async {
+            if offset > 0 && !prefix_matches(
+                session, remote, &active_part, offset, &cancel, limiter.as_deref(),
+            ).await? {
+                offset = 0;
             }
-        };
-
-        if transferred != remote_size || std::fs::metadata(&active_part)?.len() != remote_size {
-            let msg = format!("incomplete download: expected {remote_size} bytes, transferred {transferred}");
-            self.update_active_state(id, TransferState::Failed, transferred, Some(msg.clone()));
-            return Err(CoreError::Protocol(msg));
-        }
-        if let Some(algo) = options.verify_checksum {
-            let expected = session.checksum(remote, algo).await?;
-            let actual = compute_local_checksum(&active_part, algo)?;
-            if actual != expected {
-                let msg = format!("checksum mismatch ({algo:?}): expected {expected}, got {actual}");
-                self.update_active_state(id, TransferState::Failed, transferred, Some(msg.clone()));
-                return Err(CoreError::Protocol(msg));
+            let transferred = offset + session
+                .download_to_file(remote, &active_part, offset, metrics.clone(), limiter, cancel.clone())
+                .await?;
+            if transferred != remote_size || std::fs::metadata(&active_part)?.len() != remote_size {
+                return Err(CoreError::Protocol(format!(
+                    "incomplete download: expected {remote_size} bytes, transferred {transferred}"
+                )));
             }
-        }
-
-        if let Err(e) = std::fs::rename(&active_part, &target_local) {
-            self.update_active_state(id, TransferState::Failed, transferred, Some(e.to_string()));
-            return Err(e.into());
-        }
+            if let Some(algo) = options.verify_checksum {
+                let expected = session.checksum(remote, algo).await?;
+                let actual = compute_local_checksum(&active_part, algo)?;
+                if actual != expected {
+                    return Err(CoreError::Protocol(format!(
+                        "checksum mismatch ({algo:?}): expected {expected}, got {actual}"
+                    )));
+                }
+            }
+            if options.preserve_timestamps && let Some(mtime) = remote_entry.metadata.mtime {
+                std::fs::File::options().write(true).open(&active_part)?.set_modified(mtime.into())?;
+            }
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            std::fs::rename(&active_part, &target_local)?;
+            Ok(transferred)
+        }.await;
+        let transferred = self.track_result(id, &metrics, result)?;
 
         if options.preserve_permissions {
             #[cfg(unix)]
@@ -410,38 +399,39 @@ impl TransferManager {
             local_path: local.to_path_buf(),
             remote_path: target_remote.clone(),
             total_bytes: local_size,
-            transferred_bytes: offset,
+            transferred_bytes: 0,
             error: None,
             created_at: now,
             updated_at: now,
         };
         self.register_active(id, Arc::clone(&metrics), cancel.clone(), record);
 
-        let ul_res = session
-            .upload_from_file(
-                local,
-                &target_remote,
-                offset,
-                mode,
-                Arc::clone(&metrics),
-                limiter,
-                cancel,
-            )
-            .await;
-
-        let transferred = match ul_res {
-            Ok(n) => offset + n,
-            Err(err) => {
-                let state = if matches!(err, CoreError::Cancelled) {
-                    TransferState::Cancelled
-                } else {
-                    TransferState::Failed
-                };
-                let snap = metrics.snapshot();
-                self.update_active_state(id, state, snap.bytes_transferred, Some(err.to_string()));
-                return Err(err);
+        let result = async {
+            if offset > 0 && !prefix_matches(
+                session, &target_remote, local, offset, &cancel, limiter.as_deref(),
+            ).await? {
+                offset = 0;
             }
-        };
+            let transferred = offset + session
+                .upload_from_file(local, &target_remote, offset, mode, metrics.clone(), limiter, cancel)
+                .await?;
+            if transferred != local_size {
+                return Err(CoreError::Protocol(format!(
+                    "incomplete upload: expected {local_size} bytes, transferred {transferred}"
+                )));
+            }
+            if let Some(algo) = options.verify_checksum {
+                let expected = compute_local_checksum(local, algo)?;
+                let actual = session.checksum(&target_remote, algo).await?;
+                if actual != expected {
+                    return Err(CoreError::Protocol(format!(
+                        "upload checksum mismatch ({algo:?}): expected {expected}, got {actual}"
+                    )));
+                }
+            }
+            Ok(transferred)
+        }.await;
+        let transferred = self.track_result(id, &metrics, result)?;
 
         if let Some(m) = mode {
             let _ = session.chmod(&target_remote, ChmodOptions::single(m)).await;
@@ -453,16 +443,6 @@ impl TransferManager {
                         .set_timestamps(&target_remote, None, Some(dur.as_secs() as i64))
                         .await;
                 }
-            }
-        }
-
-        if let Some(algo) = options.verify_checksum {
-            let expected = compute_local_checksum(local, algo)?;
-            let actual = session.checksum(&target_remote, algo).await?;
-            if actual != expected {
-                let msg = format!("upload checksum mismatch ({algo:?}): expected {expected}, got {actual}");
-                self.update_active_state(id, TransferState::Failed, transferred, Some(msg.clone()));
-                return Err(CoreError::Protocol(msg));
             }
         }
 
@@ -598,6 +578,17 @@ impl TransferManager {
         }
     }
 
+    fn track_result(&self, id: TransferId, metrics: &TransferMetrics, result: CoreResult<u64>) -> CoreResult<u64> {
+        result.inspect_err(|err| {
+            let state = if matches!(err, CoreError::Cancelled) {
+                TransferState::Cancelled
+            } else {
+                TransferState::Failed
+            };
+            self.update_active_state(id, state, metrics.snapshot().bytes_transferred, Some(err.to_string()));
+        })
+    }
+
     fn register_active(
         &self,
         id: TransferId,
@@ -675,6 +666,42 @@ impl TransferManager {
         self.update_active_state(id, state, transferred_bytes, error);
         rec
     }
+}
+
+// A partial file can contain holes from out-of-order writes, or belong
+// to a different source. Length and a matching tail cannot establish identity.
+async fn prefix_matches(
+    session: &dyn ProtocolSession,
+    remote: &RemotePath,
+    local: &Path,
+    len: u64,
+    cancel: &CancellationToken,
+    limiter: Option<&dyn RateLimiter>,
+) -> CoreResult<bool> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(local).await?;
+    let mut buf = vec![0; 1024 * 1024];
+    let mut pos = 0;
+    while pos < len {
+        let n = (len - pos).min(buf.len() as u64) as usize;
+        if let Some(limit) = limiter {
+            limit.acquire(n, cancel).await?;
+        }
+        let bytes = tokio::select! {
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            result = session.read_range(remote, pos, n) => match result {
+                Ok(bytes) => bytes,
+                Err(CoreError::Unsupported(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            },
+        };
+        file.read_exact(&mut buf[..n]).await?;
+        if bytes.as_ref() != &buf[..n] {
+            return Ok(false);
+        }
+        pos += n as u64;
+    }
+    Ok(true)
 }
 
 fn resume_offset(part: &Path, size: u64) -> CoreResult<u64> {

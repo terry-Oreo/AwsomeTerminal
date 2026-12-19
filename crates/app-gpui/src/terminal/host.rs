@@ -1,5 +1,6 @@
 //! One PTY per helper process. Only the current user's private socket directory
 //! is used. Neither the byte replay buffer nor shell commands are saved to disk.
+use crate::i18n::tr;
 use alacritty_terminal::{
     event::{OnResize, WindowSize},
     tty,
@@ -61,7 +62,7 @@ pub fn attach(id: Uuid) -> io::Result<UnixStream> {
     let mut ok = [0];
     stream.read_exact(&mut ok)?;
     if ok != [1] {
-        return Err(io::Error::other("会话已在其他窗口打开"));
+        return Err(io::Error::other(tr("会话已在其他窗口打开")));
     }
     stream.set_read_timeout(None)?;
     Ok(stream)
@@ -83,7 +84,7 @@ pub fn launch(opts: &Launch) -> io::Result<(Uuid, UnixStream)> {
         let _ = child.wait();
     });
     if line.trim() != "ready" {
-        return Err(io::Error::other(format!("PTY 启动失败 {line}")));
+        return Err(io::Error::other(tf!("PTY 启动失败 {line}", "Could not start PTY {line}")));
     }
     Ok((id, attach(id)?))
 }

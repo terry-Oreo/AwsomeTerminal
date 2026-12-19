@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::*;
 use alacritty_terminal::{
     grid::Dimensions,
@@ -98,7 +99,7 @@ impl Workspace {
                     let lines = t.lines().count();
                     let first = t.lines().next().unwrap_or("").trim();
                     let label = if lines > 1 {
-                        format!("[{lines} 行] {first}")
+                        tf!("[{lines} 行] {first}", "[{lines} lines] {first}")
                     } else {
                         t.clone()
                     };
@@ -179,7 +180,7 @@ impl Workspace {
                 hits
             }
             Some(Tool::Integrate) => vec![Hit {
-                label: "确认当前是空白 zsh / bash 提示符，按 ↵ 插入脚本，再按 ↵ 执行".into(),
+                label: tr("确认当前是空白 zsh / bash 提示符，按 ↵ 插入脚本，再按 ↵ 执行").into(),
                 value: None,
                 target: None,
             }],
@@ -223,6 +224,7 @@ impl Workspace {
             return;
         };
         if let Some((t, p, a, b)) = hit.target {
+            self.commit_settings_field();
             self.active = t;
             self.tabs[t].active = p;
             self.maximized = false;
@@ -332,13 +334,13 @@ impl Workspace {
     }
     pub(super) fn tool_view(&self, tool: Tool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let title = match tool {
-            Tool::Global => "全部终端",
-            Tool::History => "命令历史",
-            Tool::Dirs => "历史目录 (↵ 填入 cd 命令)",
-            Tool::Complete => "自动补全",
-            Tool::PasteHistory => "粘贴历史 (⌘E 编辑后粘贴)",
-            Tool::PasteEdit => "编辑后粘贴 (⌘↵ 粘贴 · Esc 取消)",
-            Tool::Integrate => "启用当前 Shell 的目录与命令标记",
+            Tool::Global => tr("全部终端"),
+            Tool::History => tr("命令历史"),
+            Tool::Dirs => tr("历史目录 (↵ 填入 cd 命令)"),
+            Tool::Complete => tr("自动补全"),
+            Tool::PasteHistory => tr("粘贴历史 (⌘E 编辑后粘贴)"),
+            Tool::PasteEdit => tr("编辑后粘贴 (⌘↵ 粘贴 · Esc 取消)"),
+            Tool::Integrate => tr("启用当前 Shell 的目录与命令标记"),
         };
         let first = self.tool_index.saturating_sub(5);
         div()
@@ -441,8 +443,7 @@ impl Workspace {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::text_secondary())
-                                        .child(format!(
-                                            "{} / {}   ↑↓ 选择   ↵ 确认   Esc 关闭",
+                                        .child(tf!("{} / {}   ↑↓ 选择   ↵ 确认   Esc 关闭", "{} / {}   ↑↓ Select   ↵ Confirm   Esc Close",
                                             if self.hits.is_empty() {
                                                 0
                                             } else {
@@ -490,7 +491,7 @@ impl Workspace {
                                         .text_color(theme::text_secondary())
                                         .text_size(px(12.))
                                         .hover(|d| d.bg(theme::bg_hover()))
-                                        .child("取消")
+                                        .child(tr("取消"))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|s, _, _, cx| {
@@ -512,7 +513,7 @@ impl Workspace {
                                         .bg(theme::accent_blue())
                                         .text_color(rgb(0xffffff))
                                         .text_size(px(12.))
-                                        .child("粘贴到终端 (⌘↵)")
+                                        .child(tr("粘贴到终端 (⌘↵)"))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|s, _, w, cx| s.choose_hit(0, w, cx)),
@@ -537,9 +538,9 @@ impl Workspace {
                                 .text_size(px(13.))
                                 .text_color(theme::text_secondary())
                                 .child(if tool == Tool::Global && self.tool_query.is_empty() {
-                                    "输入关键词，搜索所有标签和分屏"
+                                    tr("输入关键词，搜索所有标签和分屏")
                                 } else {
-                                    "没有匹配项"
+                                    tr("没有匹配项")
                                 }),
                         )
                     })
@@ -565,7 +566,7 @@ impl Workspace {
                                         let val = hit.value.clone().unwrap_or_default();
                                         d.child(crate::app::tiny_btn(
                                             ("edit-paste", i),
-                                            "编辑",
+                                            tr("编辑"),
                                             cx.listener(move |s, _, _, cx| {
                                                 s.start_paste_edit(val.clone());
                                                 cx.notify();

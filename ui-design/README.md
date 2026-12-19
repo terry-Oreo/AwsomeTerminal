@@ -1,5 +1,11 @@
 # MySftp UI 设计体系（现代科技风 · Obsidian Cyber）
 
+**简体中文** | [English](README.en.md)
+
+> 此文保留 MySftp 时期的设计方案。现行 OreoTerm 使用独立设置窗口、按需打开的书签弹窗和手动开关的传输浮窗。当前交互以[项目说明](../README.md)为准。
+
+[组件规范](component-spec.md) · [设计对照表](ui-spec-comparison.md) · [图标](icon/README.md) · [中文手册](MySftp-UI-Design-System.pdf) · [English PDF](MySftp-UI-Design-System.en.pdf)
+
 本目录沉淀了 **MySftp**（基于 Rust + GPUI/Metal 的 macOS 终端与 SFTP/S3 文件传输工具）的现代科技风 UI 设计规范与视觉效果图。
 
 ## 目录结构

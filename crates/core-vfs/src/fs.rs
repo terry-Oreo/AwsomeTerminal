@@ -287,6 +287,26 @@ impl SftpNfsVfs {
     pub async fn flush_all(&self) -> CoreResult<usize> {
         self.0.flush_all().await
     }
+
+    // A retained inode blob alone does not identify the file to recover.
+    pub(crate) fn save_recovery_index(&self) -> CoreResult<()> {
+        let entries: Vec<_> = {
+            let store = self.0.store.lock().unwrap();
+            store.nodes.values().filter_map(|node| {
+                let meta = node.meta.lock().unwrap();
+                (meta.kind == FileKind::File).then(|| (meta.id, meta.remote_path.clone()))
+            }).collect()
+        };
+        let mut index = String::new();
+        for (id, remote) in entries {
+            let blob = self.0.blob_path(id);
+            if blob.exists() {
+                index.push_str(&format!("inode_{id}.blob\t{:?}\n", remote.as_str()));
+            }
+        }
+        std::fs::write(self.0.cache_dir.join("RECOVERY.txt"), index)?;
+        Ok(())
+    }
 }
 
 impl SftpNfsInner {

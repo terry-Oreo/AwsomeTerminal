@@ -332,7 +332,7 @@ impl Render for TextInput {
                 None => div()
                     .truncate()
                     .text_color(theme::text_muted())
-                    .child(self.placeholder.clone()),
+                    .child(crate::i18n::tr(&self.placeholder).to_owned()),
             })
     }
 }

@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 /// Active on-demand lazy NFSv3 folder mount backed by SFTP.
@@ -21,7 +21,7 @@ pub struct LazyFolderMount {
     pub port: u16,
     vfs: SftpNfsVfs,
     cancel: CancellationToken,
-    unmounted: bool,
+    detached: bool,
 }
 
 impl LazyFolderMount {
@@ -59,26 +59,62 @@ impl LazyFolderMount {
 
     /// Flushes all pending dirty writes to SFTP, unmounts the local directory, and stops the NFS server.
     pub async fn unmount(mut self) -> CoreResult<()> {
-        let _ = self.vfs.flush_all().await;
-        unmount_path_async(&self.mount_point).await;
-        self.cancel.cancel();
+        self.try_unmount().await
+    }
+
+    /// Retain the handle after failure so the caller can retry the pending flush.
+    pub async fn try_unmount(&mut self) -> CoreResult<()> {
+        self.finish_unmount().await.map_err(|err| {
+            if let Err(e) = self.vfs.save_recovery_index() {
+                warn!("could not index retained cache: {e}");
+            }
+            CoreError::Other(format!(
+                "{err}. Local cache retained at {}",
+                self.cache_dir.display()
+            ))
+        })
+    }
+
+    async fn finish_unmount(&mut self) -> CoreResult<()> {
+        if !self.detached {
+            self.vfs.flush_all().await?;
+            let output = tokio::process::Command::new("/sbin/umount")
+                .arg(&self.mount_point)
+                .output()
+                .await?;
+            if !output.status.success() {
+                return Err(CoreError::Other(format!(
+                    "unmount {} failed: {}",
+                    self.mount_point.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            self.detached = true;
+            self.cancel.cancel();
+        }
+        // umount may have delivered the kernel's last buffered writes.
+        self.vfs.flush_all().await?;
         self.vfs.metrics().emit(VfsEvent::Unmounted {
             remote_root: self.remote_root.clone(),
         });
         let _ = std::fs::remove_dir(&self.mount_point);
-        let _ = std::fs::remove_dir_all(&self.cache_dir);
-        self.unmounted = true;
+        std::fs::remove_dir_all(&self.cache_dir)?;
         Ok(())
     }
 }
 
 impl Drop for LazyFolderMount {
     fn drop(&mut self) {
-        if !self.unmounted {
-            unmount_path(&self.mount_point);
+        // Drop cannot await an upload. Never discard unconfirmed writes here.
+        if !self.detached {
+            let _ = Command::new("/sbin/umount").arg(&self.mount_point).status();
             self.cancel.cancel();
             let _ = std::fs::remove_dir(&self.mount_point);
-            let _ = std::fs::remove_dir_all(&self.cache_dir);
+            let _ = self.vfs.save_recovery_index();
+            warn!(
+                "mount dropped without confirmed flush; cache retained at {}",
+                self.cache_dir.display()
+            );
         }
     }
 }
@@ -110,8 +146,12 @@ pub async fn mount_remote_folder(
             .unwrap_or_else(std::env::temp_dir)
             .join("MySftp")
     });
-    let mount_point = base_dir.join("mounts").join(format!("{safe_label}_{short_id}"));
-    let cache_dir = base_dir.join("vfs_cache").join(format!("{safe_label}_{short_id}"));
+    let mount_point = base_dir
+        .join("mounts")
+        .join(format!("{safe_label}_{short_id}"));
+    let cache_dir = base_dir
+        .join("vfs_cache")
+        .join(format!("{safe_label}_{short_id}"));
 
     std::fs::create_dir_all(&mount_point)?;
     std::fs::create_dir_all(&cache_dir)?;
@@ -160,7 +200,7 @@ pub async fn mount_remote_folder(
         port,
         vfs,
         cancel,
-        unmounted: false,
+        detached: false,
     })
 }
 
@@ -191,40 +231,52 @@ async fn mount_nfs_loopback(port: u16, mount_point: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-async fn unmount_path_async(mount_point: &Path) {
-    if !mount_point.exists() {
-        return;
-    }
-    let ok = tokio::process::Command::new("/sbin/umount")
-        .arg(mount_point)
-        .status()
-        .await
-        .is_ok_and(|s| s.success());
-    if !ok {
-        let _ = tokio::process::Command::new("/usr/sbin/diskutil")
-            .arg("unmount")
-            .arg("force")
-            .arg(mount_point)
-            .status()
-            .await;
-    }
-    debug!("unmounted {}", mount_point.display());
-}
+#[cfg(test)]
+#[path = "../../core-proto/tests/common/offline_session.rs"]
+mod offline_session;
 
-fn unmount_path(mount_point: &Path) {
-    if !mount_point.exists() {
-        return;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfsserve::vfs::NFSFileSystem;
+
+    #[tokio::test]
+    async fn failed_final_flush_keeps_cache_until_retry_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = RemotePath::root();
+        let cache_dir = tmp.path().join("cache");
+        let vfs = SftpNfsVfs::new(
+            Arc::new(offline_session::Fake),
+            root.clone(),
+            cache_dir.clone(),
+        )
+        .unwrap();
+        let id = vfs
+            .lookup(vfs.root_dir(), &b"report"[..].into())
+            .await
+            .unwrap();
+        vfs.write(id, 0, b"failed").await.unwrap();
+        // Simulate pending writes delivered during umount, without requiring a kernel mount.
+        let mut mount = LazyFolderMount {
+            id: Uuid::new_v4(),
+            label: "test".into(),
+            remote_root: root,
+            mount_point: tmp.path().join("mount"),
+            cache_dir: cache_dir.clone(),
+            port: 0,
+            vfs,
+            cancel: CancellationToken::new(),
+            detached: true,
+        };
+        let err = mount.try_unmount().await.unwrap_err();
+        assert!(err.to_string().contains(&cache_dir.display().to_string()));
+        let index = std::fs::read_to_string(cache_dir.join("RECOVERY.txt")).unwrap();
+        assert!(index.contains("/report"));
+        let blob = cache_dir.join(format!("inode_{id}.blob"));
+        assert_eq!(std::fs::read(&blob).unwrap(), b"failed");
+        std::fs::write(blob, b"online").unwrap();
+        mount.try_unmount().await.unwrap();
+        assert_eq!(mount.metrics_snapshot().bytes_uploaded, 6);
+        assert!(!cache_dir.exists());
     }
-    let ok = Command::new("/sbin/umount")
-        .arg(mount_point)
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        let _ = Command::new("/usr/sbin/diskutil")
-            .arg("unmount")
-            .arg("force")
-            .arg(mount_point)
-            .status();
-    }
-    debug!("unmounted {}", mount_point.display());
 }

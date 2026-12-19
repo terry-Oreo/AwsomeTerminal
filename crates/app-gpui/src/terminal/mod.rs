@@ -4,7 +4,9 @@ mod layout;
 mod links;
 pub(crate) mod restore;
 mod shell;
+mod sidebar;
 mod tools;
+use crate::i18n::tr;
 use crate::theme;
 use appearance::Look;
 use layout::{Divider, Layout};
@@ -39,9 +41,11 @@ use std::{path::PathBuf, sync::Arc};
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Preferences {
+    pub language: crate::i18n::Language,
     profiles: Vec<Look>,
     selected: usize,
     shortcuts: Shortcuts,
+    ssh_sidebar_right: bool,
     pub restore: bool,
     pub debug_mode: bool,
 }
@@ -85,7 +89,11 @@ pub struct Workspace {
     activity: Option<Entity<Activity>>,
     debug: Option<Entity<crate::debug::DebugMonitor>>,
     settings: Option<Settings>,
+    main_window: gpui::AnyWindowHandle,
+    settings_window: Option<gpui::AnyWindowHandle>,
+    settings_marked: String,
     show_files: bool,
+    ssh_sidebar: Option<sidebar::Hosts>,
     prefs: Preferences,
     tabs: Vec<Tab>,
     active: usize,
@@ -135,6 +143,8 @@ enum Action {
     Restore,
     Maximize,
     RemoteFiles,
+    Sidebar,
+    SidebarRight(bool),
     CopyMode,
     PromptPrev,
     PromptNext,
@@ -174,7 +184,11 @@ impl Workspace {
             activity: None,
             debug: None,
             settings: None,
+            main_window: window.window_handle(),
+            settings_window: None,
+            settings_marked: String::new(),
             show_files: false,
+            ssh_sidebar: None,
             tabs: vec![],
             active: 0,
             next_id: 0,
@@ -421,12 +435,12 @@ impl Workspace {
                     {
                         s.tabs[tab_idx].profile = next_prof;
                         if tab_idx == s.active {
+                            s.commit_settings_field();
                             s.prefs.selected = next_prof;
                         }
                     }
                     if let Some((cmd, code, dur)) = notify_done {
-                        let msg = format!(
-                            "命令已完成 (退出码 {code} · {}s): {cmd}",
+                        let msg = tf!("命令已完成 (退出码 {code} · {}s): {cmd}", "Command finished (exit {code} · {}s): {cmd}",
                             dur.as_secs()
                         );
                         tracing::info!(target: "app_gpui::terminal", exit_code = code, secs = dur.as_secs(), "command finished: {cmd}");
@@ -468,7 +482,7 @@ impl Workspace {
     fn save(&mut self) {
         if let Err(e) = self.prefs.save() {
             tracing::error!(target: "app_gpui", "failed to save terminal settings: {e}");
-            self.error = Some(format!("无法保存终端设置 · {e}"));
+            self.error = Some(tf!("无法保存终端设置 · {e}", "Could not save terminal settings · {e}"));
         }
     }
 
@@ -514,7 +528,7 @@ impl Workspace {
             }
             Err(e) => {
                 tracing::error!(target: "app_gpui", "backend bridge init failed: {e}");
-                self.error = Some(format!("文件传输初始化失败 · {e}"));
+                self.error = Some(tf!("文件传输初始化失败 · {e}", "Could not initialize file transfer · {e}"));
                 cx.notify();
                 None
             }
@@ -561,7 +575,7 @@ impl Workspace {
             return;
         };
         let Some(remote) = p.active_remote().cloned() else {
-            self.error = Some("请先连接或进入 SSH 终端".into());
+            self.error = Some(tr("请先连接或进入 SSH 终端").into());
             return;
         };
         let dir = if remote_path.ends_with('/') {
@@ -606,35 +620,31 @@ impl Workspace {
             return;
         };
         if let Some(remote) = pane.active_remote().cloned() {
-            let cwd = pane
-                .active_remote_cwd()
-                .map(|d| d.to_string_lossy().into_owned());
-            let files_vec = paths.to_vec();
-            if let Some(idx) = self
-                .files
-                .iter()
-                .position(|f| f.read(cx).matches_remote(&remote.host, remote.port, remote.username.as_deref()))
-            {
-                self.file_index = idx;
-                self.show_files = true;
-                self.files[idx].update(cx, |file, cx| file.upload_local_paths(files_vec, cx));
-                self.focus_page(window, cx);
-                return;
-            }
-            let Some(bridge) = self.backend(cx) else {
-                return;
-            };
+            // A locally inferred SSH session may still have the local shell's cwd.
+            let cwd = pane.shell.remote_cwd.as_ref()
+                .or_else(|| pane.remote.as_ref().and(pane.shell.cwd.as_ref()))
+                .and_then(|p| p.to_str()).filter(|p| p.starts_with('/')).map(str::to_owned);
+            let confirm = pane.remote.is_none() || cwd.is_none();
+            let Some(bridge) = self.backend(cx) else { return };
             let mut profile = remote.profile(&bridge);
-            if let Some(d) = cwd {
-                profile.default_path = Some(d);
+            profile.default_path = cwd;
+            let paths = paths.to_vec();
+            if confirm {
+                let detail = tf!("目标主机 {}，用户 {}，端口 {}，目录 {}。同名文件会被覆盖。", "Host: {}   User: {}   Port: {}   Folder: {}. Files with matching names will be overwritten.",
+                    profile.host, profile.username.as_deref().unwrap_or(tr("SSH 默认用户")),
+                    profile.port.map(|p| p.to_string()).unwrap_or_else(|| tr("SSH 默认端口").into()),
+                    profile.default_path.as_deref().unwrap_or(tr("远端主目录")));
+                let answer = window.prompt(gpui::PromptLevel::Info, tr("确认 SSH 拖拽上传目标"),
+                    Some(&detail), &[tr("取消"), tr("上传")], cx);
+                let main = window.window_handle().downcast::<Self>().unwrap();
+                cx.spawn(async move |_, cx| {
+                    if matches!(answer.await, Ok(1)) {
+                        let _ = main.update(cx, |s, w, cx| s.upload_drop(profile, paths, w, cx));
+                    }
+                }).detach();
+            } else {
+                self.upload_drop(profile, paths, window, cx);
             }
-            self.add_file_tab(window, cx);
-            self.files[self.file_index].update(cx, |file, cx| {
-                file.queue_uploads(files_vec);
-                file.connect_profile(profile, cx);
-            });
-            self.show_files = true;
-            self.focus_page(window, cx);
         } else {
             let mut joined = paths
                 .iter()
@@ -644,6 +654,25 @@ impl Workspace {
             joined.push(' ');
             pane.session.paste(&joined);
         }
+    }
+
+    fn upload_drop(&mut self, profile: core_model::SftpProfile, paths: Vec<PathBuf>,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dir) = profile.default_path.as_deref()
+            && let Some(idx) = self.files.iter().position(|f| f.read(cx).matches_remote(&profile))
+        {
+            self.file_index = idx;
+            self.files[idx].update(cx, |file, cx| {
+                file.upload_to(paths, core_model::RemotePath::new(dir), cx)
+            });
+        } else {
+            self.add_file_tab(window, cx);
+            self.files[self.file_index].update(cx, |file, cx| {
+                file.connect_and_upload(profile, None, paths, cx);
+            });
+        }
+        self.show_files = true;
+        self.focus_page(window, cx);
     }
 
     fn add_file_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -667,6 +696,12 @@ impl Workspace {
             },
         )
         .detach();
+        cx.subscribe(&file, |s, _, _: &crate::app::BookmarksChanged, cx| {
+            if s.ssh_sidebar.is_some() {
+                s.load_hosts(cx);
+            }
+        })
+        .detach();
         cx.observe(&file, |s, _, cx| {
             if s.show_files {
                 cx.notify()
@@ -678,7 +713,7 @@ impl Workspace {
     }
 
     fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_files && self.settings.is_none() {
+        if self.show_files {
             window.focus(&self.files[self.file_index].read(cx).focus_handle(cx), cx);
         } else {
             window.focus(&self.focus, cx);
@@ -687,6 +722,29 @@ impl Workspace {
     }
 
     fn action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Action::Settings) {
+            if window.window_handle() == self.main_window {
+                self.show_settings(cx);
+            } else if !self.dismiss_settings(window, cx) {
+                window.remove_window();
+            }
+            return;
+        }
+        if window.window_handle() != self.main_window {
+            // Native appearance, split actions and checkpoints belong to the terminal window.
+            self.commit_settings_field();
+            let main = self.main_window.downcast::<Self>().unwrap();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |s, w, cx| {
+                    if matches!(action, Action::Tool(_) | Action::Split(_) | Action::Maximize | Action::CopyMode) {
+                        w.activate_window();
+                    }
+                    s.action(action, w, cx)
+                });
+            });
+            return;
+        }
+        self.commit_settings_field();
         self.error = None;
         self.search = None;
         self.marked.clear();
@@ -711,6 +769,7 @@ impl Workspace {
                 | Action::RemoveImage
                 | Action::Mix(_)
                 | Action::Fit
+                | Action::SidebarRight(_)
                 | Action::Restore
                 | Action::DebugMode
         );
@@ -792,7 +851,6 @@ impl Workspace {
                 }
             }
             Action::CopyMode => {
-                self.settings = None;
                 self.copy_visual = None;
                 if let Some(p) = self.current() {
                     let mut term = p.session.term.lock();
@@ -817,7 +875,7 @@ impl Workspace {
                         term.scroll_to_point(Point::new(alacritty_terminal::index::Line(line), Column(0)));
                     } else {
                         drop(term);
-                        self.error = Some(if prev { "没有更早的提示符" } else { "没有更晚的提示符" }.into());
+                        self.error = Some(if prev { tr("没有更早的提示符") } else { tr("没有更晚的提示符") }.into());
                     }
                 }
             }
@@ -840,7 +898,7 @@ impl Workspace {
                         term.scroll_to_point(Point::new(alacritty_terminal::index::Line(start), Column(0)));
                     } else {
                         drop(term);
-                        self.error = Some("当前尚无可用的命令输出标记".into());
+                        self.error = Some(tr("当前尚无可用的命令输出标记").into());
                     }
                 }
             }
@@ -873,13 +931,19 @@ impl Workspace {
             }
             Action::Maximize => {
                 self.maximized = !self.maximized;
-                self.settings = None;
                 self.show_files = false;
             }
             Action::Tool(tool) => {
                 self.start_tool(tool);
-                self.settings = None;
             }
+            Action::Sidebar => {
+                if self.ssh_sidebar.take().is_none() {
+                    self.load_hosts(cx);
+                }
+                cx.notify();
+                return;
+            }
+            Action::SidebarRight(right) => self.prefs.ssh_sidebar_right = right,
             Action::RemoteFiles => {
                 if let Some(p) = self.current()
                     && let Some(remote) = p.active_remote().cloned()
@@ -899,17 +963,10 @@ impl Workspace {
                         .update(cx, |file, cx| file.connect_profile(profile, cx));
                     self.show_files = true;
                 } else {
-                    self.error = Some("请先从 SFTP 标签打开或手动运行 SSH".into())
+                    self.error = Some(tr("请先从 SFTP 标签打开或手动运行 SSH").into())
                 }
             }
-            Action::Settings => {
-                if self.settings.take().is_none() {
-                    self.settings = Some(Settings::default());
-                } else if self.sliding {
-                    self.sliding = false;
-                    self.save();
-                }
-            }
+            Action::Settings => unreachable!("handled before workspace actions"),
             Action::Progress => {
                 if self.activity.take().is_none() {
                     let Some(bridge) = self.backend(cx) else {
@@ -958,7 +1015,6 @@ impl Workspace {
                         tracing::debug!(target: "app_gpui::terminal", pane_id = pane.id, title = %pane.title, "opened terminal pane");
                         self.maximized = false;
                         self.show_files = false;
-                        self.settings = None;
                         if let Action::Split(stacked) = action
                             && !self.tabs.is_empty()
                         {
@@ -983,7 +1039,7 @@ impl Workspace {
                     }
                     Err(e) => {
                         tracing::error!(target: "app_gpui::terminal", "shell launch failed: {e}");
-                        self.error = Some(format!("Shell 启动失败 · {e}"));
+                        self.error = Some(tf!("Shell 启动失败 · {e}", "Could not start shell · {e}"));
                     }
                 }
             }
@@ -1092,12 +1148,12 @@ impl Workspace {
             )
     }
 
-    fn set_slider(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_slider(&mut self, x: Pixels, _window: &mut Window, cx: &mut Context<Self>) {
         self.prefs.transparency =
             (((x - self.slider.left()) / self.slider.size.width).clamp(0., 1.) * 100.).round()
                 as u8;
         self.prefs.opaque = false;
-        self.prefs.apply(window);
+        let _ = self.main_window.update(cx, |_, main, _| self.prefs.apply(main));
         cx.notify();
     }
 
@@ -1123,7 +1179,7 @@ impl Workspace {
                 (
                     i == self.active,
                     if pane.exited {
-                        "已退出".into()
+                        tr("已退出").into()
                     } else {
                         pane.title.clone()
                     },
@@ -1177,6 +1233,7 @@ impl Workspace {
             .border_color(theme::border())
             .text_size(px(13.))
             .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+            .child(self.button("ssh-sidebar", "SSH", self.ssh_sidebar.is_some(), Action::Sidebar, cx))
             .child(tabs)
             .child(self.button("new", "＋", false, Action::Tab, cx))
             .child(self.button("close", "×", false, Action::Close, cx))
@@ -1186,14 +1243,14 @@ impl Workspace {
                 |d| {
                     d.child(self.button(
                         "integrate",
-                        "目录联动",
+                        tr("目录联动"),
                         false,
                         Action::Tool(tools::Tool::Integrate),
                         cx,
                     ))
                     .child(self.button(
                         "remote-files",
-                        "当前目录",
+                        tr("当前目录"),
                         false,
                         Action::RemoteFiles,
                         cx,
@@ -1203,7 +1260,7 @@ impl Workspace {
             .when(self.bridge.get().is_some(), |d| {
                 d.child(self.button(
                     "progress",
-                    "传输进度",
+                    tr("传输进度"),
                     self.activity.is_some(),
                     Action::Progress,
                     cx,
@@ -1212,9 +1269,9 @@ impl Workspace {
             .child(self.button(
                 "files",
                 if self.show_files {
-                    "返回终端"
+                    tr("返回终端")
                 } else {
-                    "文件传输"
+                    tr("文件传输")
                 },
                 self.show_files,
                 Action::Files,
@@ -1259,9 +1316,7 @@ impl Render for Workspace {
             .id("workspace")
             .relative()
             .on_action(cx.listener(|s, _: &settings::ShowSettings, w, cx| {
-                if s.settings.is_none() {
-                    s.action(Action::Settings, w, cx)
-                }
+                s.action(Action::Settings, w, cx)
             }))
             .on_action(cx.listener(|s, _: &settings::ToggleDebugMode, w, cx| {
                 s.action(Action::DebugMode, w, cx)
@@ -1273,7 +1328,7 @@ impl Render for Workspace {
             .font_family(".SystemUIFont")
             .text_color(rgb(0xe5ebf7))
             .capture_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(|s, e: &gpui::MouseMoveEvent, w, cx| {
+            .on_mouse_move(cx.listener(|s, e: &gpui::MouseMoveEvent, _, cx| {
                 if let Some(divider) = &s.divider {
                     if e.pressed_button == Some(MouseButton::Left) {
                         s.tabs[s.active].layout.resize(divider, e.position);
@@ -1282,9 +1337,6 @@ impl Render for Workspace {
                         s.divider = None;
                     }
                 }
-                if s.sliding {
-                    s.set_slider(e.position.x, w, cx);
-                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1292,30 +1344,28 @@ impl Render for Workspace {
                     if s.divider.take().is_some() {
                         s.checkpoint(w);
                     }
-                    if s.sliding {
-                        s.sliding = false;
-                        s.save();
-                    }
                 }),
             )
             .child(self.toolbar(cx));
-        if self.show_files {
-            root = root.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.files[self.file_index].clone()),
-            );
-        } else {
-            root = root.child(self.terminal_view(window, cx));
+        let mut body = div().flex().flex_1().min_h_0().overflow_hidden();
+        if let Some(hosts) = &self.ssh_sidebar {
+            body = body
+                .when(self.prefs.ssh_sidebar_right, |d| d.flex_row_reverse())
+                .child(self.host_list(hosts, cx));
         }
+        body = if self.show_files {
+            body.child(div().flex_1().min_w_0().h_full().relative()
+                .child(self.files[self.file_index].clone()))
+        } else {
+            body.child(self.terminal_view(window, cx))
+        };
+        root = root.child(body);
         let file_overlay = self.show_files
             && self
                 .files
                 .get(self.file_index)
                 .is_some_and(|f| f.read(cx).has_overlay());
         if let Some(panel) = &self.activity
-            && self.settings.is_none()
             && !file_overlay
         {
             root = root.child(panel.clone());
@@ -1325,12 +1375,8 @@ impl Render for Workspace {
         }
         if let Some(debug) = &self.debug
             && debug.read(cx).is_expanded()
-            && self.settings.is_none()
         {
             root = root.child(debug.clone());
-        }
-        if let Some(settings) = &self.settings {
-            root = root.child(self.settings_view(settings, window, cx));
         }
         if let Some((tracker, vsync_probe)) = debug_probe {
             root = root.child(
@@ -1355,7 +1401,10 @@ impl Render for Workspace {
 
 impl Workspace {
     fn terminal_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut root = div().flex().flex_col().min_h_0().flex_1();
+        let sidebar = if self.ssh_sidebar.is_some() { px(sidebar::WIDTH) } else { px(0.) };
+        let left = if self.prefs.ssh_sidebar_right { px(0.) } else { sidebar };
+        let width = window.viewport_size().width - sidebar;
+        let mut root = div().flex().flex_col().min_w_0().min_h_0().flex_1();
         let mut panes = div()
             .flex_1()
             .relative()
@@ -1379,9 +1428,9 @@ impl Workspace {
         }
         if let Some(tab) = self.tabs.get(self.active) {
             let area = Bounds::new(
-                gpui::point(px(0.), px(38.)),
+                gpui::point(left, px(38.)),
                 gpui::size(
-                    window.viewport_size().width,
+                    width,
                     window.viewport_size().height - px(66.),
                 ),
             );
@@ -1398,7 +1447,7 @@ impl Workspace {
                 let pane = div()
                     .id(("pane", i))
                     .absolute()
-                    .left(b.left())
+                    .left(b.left() - left)
                     .top(b.top() - px(38.))
                     .w(b.size.width)
                     .h(b.size.height)
@@ -1456,7 +1505,7 @@ impl Workspace {
                             move |bounds, _, w, cx| {
                                 view.update(cx, |s, cx| {
                                     let debug_search = s.debug_search_focused(w, cx);
-                                    if focused && s.settings.is_none() && !debug_search {
+                                    if focused && !debug_search {
                                         w.handle_input(
                                             &s.focus,
                                             ElementInputHandler::new(bounds, cx.entity()),
@@ -1476,7 +1525,6 @@ impl Workspace {
                                         focused
                                             && !pane.exited
                                             && w.is_window_active()
-                                            && s.settings.is_none()
                                             && s.tool.is_none()
                                             && !debug_search,
                                         if s.search.is_some() || s.tool.is_some() {
@@ -1501,7 +1549,7 @@ impl Workspace {
                     div()
                         .id(("divider", n))
                         .absolute()
-                        .left(b.left())
+                        .left(b.left() - left)
                         .top(b.top() - px(38.))
                         .w(b.size.width)
                         .h(b.size.height)
@@ -1537,11 +1585,11 @@ impl Workspace {
             .is_some_and(|p| p.session.term.lock().mode().contains(TermMode::VI));
         if let Some(search) = &self.search {
             let count_txt = if search.invalid_regex {
-                "正则无效".to_owned()
+                tr("正则无效").to_owned()
             } else if search.query.is_empty() {
                 String::new()
             } else {
-                format!("{} 项", search.match_count)
+                tf!("{} 项", "{} items", search.match_count)
             };
             let regex_on = search.regex;
             let case_on = search.case_sensitive;
@@ -1550,8 +1598,7 @@ impl Workspace {
                     div()
                         .flex_1()
                         .truncate()
-                        .child(format!(
-                            "查找   {}{}▏     ↵ 上一处   ⇧↵ 下一处   Esc 退出",
+                        .child(tf!("查找   {}{}▏     ↵ 上一处   ⇧↵ 下一处   Esc 退出", "Find   {}{}▏     ↵ Previous   ⇧↵ Next   Esc Close",
                             search.query, self.marked
                         )),
                 )
@@ -1646,23 +1693,23 @@ impl Workspace {
                         .text_color(theme::accent_amber())
                         .text_size(px(10.))
                         .font_weight(gpui::FontWeight::BOLD)
-                        .child("复制模式"),
+                        .child(tr("复制模式")),
                 )
                 .child(
                     div()
                         .flex_1()
                         .truncate()
-                        .child("hjkl 移动 · w/b/e 词 · v/V/Ctrl+V 选择 · / 搜索 · y 复制 · Esc 退出"),
+                        .child(tr("hjkl 移动 · w/b/e 词 · v/V/Ctrl+V 选择 · / 搜索 · y 复制 · Esc 退出")),
                 );
         } else {
-            let wide = window.viewport_size().width > px(1030.);
+            let wide = width > px(1030.);
             for (index, name) in [
-                (0, "新建"),
-                (1, "关闭"),
-                (2, "分屏"),
-                (5, "查找"),
-                (4, "透明"),
-                (6, "文件传输"),
+                (0, tr("新建")),
+                (1, tr("关闭")),
+                (2, tr("分屏")),
+                (5, tr("查找")),
+                (4, tr("透明")),
+                (6, tr("文件传输")),
             ] {
                 if !wide && matches!(index, 1 | 4 | 6) {
                     continue;
@@ -1672,9 +1719,9 @@ impl Workspace {
             }
             let p = self.current();
             let desc = if p.is_some_and(|p| p.exited) {
-                "Shell 已退出".into()
+                tr("Shell 已退出").into()
             } else if self.maximized {
-                "当前分屏已放大 · ⌘↵ 还原".into()
+                tr("当前分屏已放大 · ⌘↵ 还原").into()
             } else {
                 p.and_then(|p| p.active_remote_cwd())
                     .map(|d| d.to_string_lossy().into_owned())
@@ -1683,12 +1730,12 @@ impl Workspace {
             status = status.child(div().flex_1().min_w_0().text_right().truncate().child(desc));
             if let Some(p) = p {
                 if p.shell.busy {
-                    status = status.child("运行中");
+                    status = status.child(tr("运行中"));
                 } else if let Some(code) = p.shell.status.filter(|c| *c != 0) {
                     status = status.child(
                         div()
                             .text_color(theme::accent_red())
-                            .child(format!("退出码 {code}")),
+                            .child(tf!("退出码 {code}", "Exit {code}")),
                     );
                 }
             }
@@ -1709,19 +1756,15 @@ fn resolve_ssh_remote(parsed: &shell::ParsedSsh, bridge: Option<&BackendBridge>)
         let bookmarks = b.list_bookmarks();
         if let Some(bm) = bookmarks.iter().find(|p| {
             !p.is_s3()
-                && (p.host.eq_ignore_ascii_case(&parsed.host)
-                    || p.nickname.eq_ignore_ascii_case(&parsed.host))
-                && (parsed.port.is_none() || p.port == parsed.port)
-                && (parsed.user.is_none() || p.username == parsed.user)
+                && p.host.eq_ignore_ascii_case(&parsed.host)
+                && p.port == parsed.port
+                && p.username == parsed.user
         }) {
             return Remote::from_profile(bm);
         }
         let hosts = b.discover_ssh_config_hosts();
         if let Some(h) = hosts.iter().find(|h| {
             h.alias.eq_ignore_ascii_case(&parsed.host)
-                || h.hostname
-                    .as_deref()
-                    .is_some_and(|hn| hn.eq_ignore_ascii_case(&parsed.host))
         }) {
             return Remote {
                 id: uuid::Uuid::new_v4(),

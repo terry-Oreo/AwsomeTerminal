@@ -1,5 +1,7 @@
 # OreoTerm 项目规则
 
+**简体中文** | [English](AGENTS.en.md)
+
 ## 更新后自动打包（必须执行）
 
 每次修改 `crates/`、`ui-design/icon/` 或 `scripts/build-macos.sh` 中的代码或资源后，结束任务前必须自动执行以下流程：

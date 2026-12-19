@@ -1,5 +1,9 @@
 # MySftp 现代科技风 UI 组件规范（Component Specification）
 
+**简体中文** | [English](component-spec.en.md)
+
+> 此文保留 MySftp 时期的设计方案。现行 OreoTerm 使用独立设置窗口、按需打开的书签弹窗和手动开关的传输浮窗。当前交互以[项目说明](../README.md)为准。
+
 本规范面向 `crates/app-gpui`（GPUI / Metal），所有颜色、间距、圆角与状态均提供可直接落地到 `theme.rs` 与组件渲染代码的精确数值。
 
 ---

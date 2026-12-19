@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::{
     app::tiny_btn,
     sparkline::metric_sparkline,
@@ -1139,7 +1140,7 @@ impl Render for DebugMonitor {
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text_primary())
-                    .child("Debug 监控与日志"),
+                    .child(tr("Debug 监控与日志")),
             )
             .child(
                 div()
@@ -1156,9 +1157,9 @@ impl Render for DebugMonitor {
             .child(tiny_btn(
                 "debug-vsync-toggle",
                 if self.vsync_probe {
-                    "连续测帧"
+                    tr("连续测帧")
                 } else {
-                    "按需渲染"
+                    tr("按需渲染")
                 },
                 cx.listener(|this, _, _, cx| {
                     this.vsync_probe = !this.vsync_probe;
@@ -1167,14 +1168,14 @@ impl Render for DebugMonitor {
             ))
             .child(tiny_btn(
                 "debug-collapse",
-                "收起",
+                tr("收起"),
                 cx.listener(|this, _, _, cx| {
                     this.collapse(cx);
                 }),
             ))
             .child(tiny_btn(
                 "debug-disable",
-                "关闭 Debug",
+                tr("关闭 Debug"),
                 cx.listener(|_, _, _, cx| {
                     cx.emit(DebugMonitorEvent::DisableDebug);
                 }),
@@ -1192,8 +1193,7 @@ impl Render for DebugMonitor {
                 "FPS",
                 format!("{:.0} FPS", self.frames.fps),
                 self.fps_color(),
-                format!(
-                    "帧 {:.1}ms · 峰 {:.1}ms",
+                tf!("帧 {:.1}ms · 峰 {:.1}ms", "Frame {:.1}ms · Peak {:.1}ms",
                     self.frames.avg_frame_ms, self.frames.max_frame_ms
                 ),
                 metric_sparkline(
@@ -1210,8 +1210,7 @@ impl Render for DebugMonitor {
                 "CPU",
                 format!("{:.1}%", self.resources.cpu_percent),
                 self.cpu_color(),
-                format!(
-                    "{} 线程 · {} 核",
+                tf!("{} 线程 · {} 核", "{} threads · {} cores",
                     self.resources.thread_count, self.resources.cpu_cores
                 ),
                 metric_sparkline(
@@ -1225,7 +1224,7 @@ impl Render for DebugMonitor {
                 ),
             ))
             .child(metric_card(
-                "内存",
+                tr("内存"),
                 theme::format_bytes(self.resources.mem_phys_bytes),
                 theme::accent_cyan(),
                 format!(
@@ -1261,7 +1260,7 @@ impl Render for DebugMonitor {
                             .text_size(px(10.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::text_muted())
-                            .child("运行态"),
+                            .child(tr("运行态")),
                     )
                     .child(
                         div()
@@ -1269,7 +1268,7 @@ impl Render for DebugMonitor {
                             .text_size(px(11.))
                             .text_color(theme::text_primary())
                             .truncate()
-                            .child(format!("{} 标签 / {} 分屏", runtime.tabs, runtime.panes)),
+                            .child(tf!("{} 标签 / {} 分屏", "{} tabs / {} panes", runtime.tabs, runtime.panes)),
                     )
                     .child(
                         div()
@@ -1277,8 +1276,7 @@ impl Render for DebugMonitor {
                             .text_size(px(10.))
                             .text_color(theme::text_secondary())
                             .truncate()
-                            .child(format!(
-                                "SFTP {} · 挂载 {}",
+                            .child(tf!("SFTP {} · 挂载 {}", "SFTP {} · Mounts {}",
                                 runtime.file_tabs, runtime.mounts
                             )),
                     )
@@ -1288,8 +1286,7 @@ impl Render for DebugMonitor {
                             .text_size(px(10.))
                             .text_color(theme::text_muted())
                             .truncate()
-                            .child(format!(
-                                "{}×{} @{:.0}x · {}帧",
+                            .child(tf!("{}×{} @{:.0}x · {}帧", "{}×{} @{:.0}x · {} frames",
                                 runtime.viewport_w,
                                 runtime.viewport_h,
                                 runtime.scale_factor,
@@ -1315,7 +1312,7 @@ impl Render for DebugMonitor {
                     .gap(px(4.))
                     .child(filter_chip(
                         "dbg-filter-all",
-                        format!("全部 {}", self.log_counts.total),
+                        tf!("全部 {}", "All {}", self.log_counts.total),
                         self.level_filter == LogFilter::All,
                         theme::accent_cyan(),
                         cx.listener(|this, _, _, cx| {
@@ -1361,9 +1358,9 @@ impl Render for DebugMonitor {
                     .child(filter_chip(
                         "dbg-trace-toggle",
                         if trace_on {
-                            "TRACE 开".into()
+                            tr("TRACE 开").into()
                         } else {
-                            "TRACE 关".into()
+                            tr("TRACE 关").into()
                         },
                         trace_on,
                         theme::accent_cyan(),
@@ -1383,9 +1380,9 @@ impl Render for DebugMonitor {
                     .child(tiny_btn(
                         "dbg-order",
                         if self.newest_first {
-                            "新→旧"
+                            tr("新→旧")
                         } else {
-                            "旧→新"
+                            tr("旧→新")
                         },
                         cx.listener(|this, _, _, cx| {
                             this.newest_first = !this.newest_first;
@@ -1395,7 +1392,7 @@ impl Render for DebugMonitor {
                     ))
                     .child(tiny_btn(
                         "dbg-pause",
-                        if self.paused { "继续" } else { "暂停" },
+                        if self.paused { tr("继续") } else { tr("暂停") },
                         cx.listener(|this, _, _, cx| {
                             this.paused = !this.paused;
                             if !this.paused {
@@ -1406,7 +1403,7 @@ impl Render for DebugMonitor {
                     ))
                     .child(tiny_btn(
                         "dbg-copy",
-                        if copied { "已复制" } else { "复制" },
+                        if copied { tr("已复制") } else { tr("复制") },
                         cx.listener(|this, _, _, cx| {
                             let text = this
                                 .filtered_logs
@@ -1421,7 +1418,7 @@ impl Render for DebugMonitor {
                     ))
                     .child(tiny_btn(
                         "dbg-clear",
-                        "清空",
+                        tr("清空"),
                         cx.listener(|this, _, _, cx| {
                             log_store().clear();
                             this.selected_seq = None;
@@ -1440,7 +1437,7 @@ impl Render for DebugMonitor {
                     div()
                         .text_size(px(12.))
                         .text_color(theme::text_muted())
-                        .child("暂无匹配的日志记录"),
+                        .child(tr("暂无匹配的日志记录")),
                 )
             })
             .when(row_count > 0, |d| {
@@ -1504,7 +1501,7 @@ impl Render for DebugMonitor {
                         )
                         .child(tiny_btn(
                             "dbg-copy-entry",
-                            "复制此条",
+                            tr("复制此条"),
                             cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
                                 this.copied_until =

@@ -1116,6 +1116,7 @@ name = "core-vfs"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "core-model",
  "core-proto",

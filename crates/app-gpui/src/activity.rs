@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::{
     app::{tab_btn, tiny_btn},
     bridge::BackendBridge,
@@ -92,12 +93,12 @@ impl Activity {
     ) -> impl IntoElement + use<> {
         let id = rec.id;
         let (status, color) = match rec.state {
-            TransferState::Completed => ("已完成", theme::accent_green()),
-            TransferState::Running => ("传输中", theme::accent_cyan()),
-            TransferState::Failed => ("失败", theme::accent_red()),
-            TransferState::Cancelled => ("已取消", theme::text_secondary()),
-            TransferState::Queued => ("等待中", theme::text_secondary()),
-            TransferState::Paused => ("已暂停", theme::accent_amber()),
+            TransferState::Completed => (tr("已完成"), theme::accent_green()),
+            TransferState::Running => (tr("传输中"), theme::accent_cyan()),
+            TransferState::Failed => (tr("失败"), theme::accent_red()),
+            TransferState::Cancelled => (tr("已取消"), theme::text_secondary()),
+            TransferState::Queued => (tr("等待中"), theme::text_secondary()),
+            TransferState::Paused => (tr("已暂停"), theme::accent_amber()),
         };
         let speed = self.speeds.get(&id).copied().unwrap_or_default();
         let eta = if speed > 0. && snap.total_bytes > snap.bytes_transferred {
@@ -107,10 +108,10 @@ impl Activity {
             String::new()
         };
         let direction = match rec.direction {
-            TransferDirection::Upload => "↑ 上传",
-            TransferDirection::Download => "↓ 下载",
-            TransferDirection::ServerCopy => "复制",
-            TransferDirection::Sync => "同步",
+            TransferDirection::Upload => tr("↑ 上传"),
+            TransferDirection::Download => tr("↓ 下载"),
+            TransferDirection::ServerCopy => tr("复制"),
+            TransferDirection::Sync => tr("同步"),
         };
         let fraction = if rec.state == TransferState::Completed {
             1.
@@ -144,7 +145,7 @@ impl Activity {
                         |d| {
                             d.child(tiny_btn(
                                 SharedString::from(format!("pause-{id}")),
-                                if snap.paused { "继续" } else { "暂停" },
+                                if snap.paused { tr("继续") } else { tr("暂停") },
                                 cx.listener(move |s, _, _, cx| {
                                     s.bridge.manager.pause(id, !snap.paused);
                                     s.sample();
@@ -161,7 +162,7 @@ impl Activity {
                         |d| {
                             d.child(tiny_btn(
                                 SharedString::from(format!("cancel-{id}")),
-                                "取消",
+                                tr("取消"),
                                 cx.listener(move |s, _, _, cx| {
                                     s.bridge.manager.cancel(id);
                                     cx.notify()
@@ -238,7 +239,7 @@ impl Activity {
                         .text_size(px(12.))
                         .text_color(theme::text_muted())
                         .child(
-                            "尚无按需下载/回传记录。挂载目录后，仅在打开具体文件时触发按需下载。",
+                            tr("尚无按需下载/回传记录。挂载目录后，仅在打开具体文件时触发按需下载。"),
                         ),
                 )
             })
@@ -262,7 +263,7 @@ impl Activity {
                     } => (
                         "LIST",
                         theme::text_secondary(),
-                        format!("{remote_dir} ({entries} 项元数据，0 文件下载)"),
+                        tf!("{remote_dir} ({entries} 项元数据，0 文件下载)", "{remote_dir} ({entries} entries, 0 files downloaded)"),
                     ),
                     VfsEvent::FileHydrating { remote_path, size } => (
                         "FETCHING",
@@ -270,20 +271,20 @@ impl Activity {
                         format!("{remote_path} ({})", theme::format_bytes(size)),
                     ),
                     VfsEvent::FileHydrated { remote_path, bytes } => (
-                        "按需下载",
+                        tr("按需下载"),
                         theme::accent_blue(),
                         format!("{remote_path} ({})", theme::format_bytes(bytes)),
                     ),
                     VfsEvent::FileDirty { remote_path } => {
-                        ("待回传", theme::accent_amber(), format!("{remote_path}"))
+                        (tr("待回传"), theme::accent_amber(), format!("{remote_path}"))
                     }
                     VfsEvent::FileUploaded { remote_path, bytes } => (
-                        "自动回传",
+                        tr("自动回传"),
                         theme::accent_green(),
                         format!("{remote_path} ({})", theme::format_bytes(bytes)),
                     ),
                     VfsEvent::FileUploadError { remote_path, error } => (
-                        "回传失败",
+                        tr("回传失败"),
                         theme::accent_red(),
                         format!("{remote_path}: {error}"),
                     ),
@@ -342,7 +343,7 @@ impl Render for Activity {
                     .gap(px(8.))
                     .child(tab_btn(
                         "tab-xfer",
-                        format!("传输队列 ({running})"),
+                        tf!("传输队列 ({running})", "Transfers ({running})"),
                         !self.mounts_view,
                         cx.listener(|s, _, _, cx| {
                             s.mounts_view = false;
@@ -351,8 +352,7 @@ impl Render for Activity {
                     ))
                     .child(tab_btn(
                         "tab-vfs",
-                        format!(
-                            "挂载动态 ({})",
+                        tf!("挂载动态 ({})", "Mounts ({})",
                             self.bridge.mounted_folders_snapshot().len()
                         ),
                         self.mounts_view,
@@ -364,7 +364,7 @@ impl Render for Activity {
                     .child(div().flex_1())
                     .child(tiny_btn(
                         "collapse",
-                        if self.collapsed { "展开" } else { "收起" },
+                        if self.collapsed { tr("展开") } else { tr("收起") },
                         cx.listener(|s, _, _, cx| {
                             s.collapsed = !s.collapsed;
                             cx.notify()
@@ -372,7 +372,7 @@ impl Render for Activity {
                     ))
                     .child(tiny_btn(
                         "hide-activity",
-                        "隐藏",
+                        tr("隐藏"),
                         cx.listener(|_, _, _, cx| cx.emit(HideActivity)),
                     )),
             )
@@ -398,7 +398,7 @@ impl Render for Activity {
                                         .justify_center()
                                         .text_color(theme::text_secondary())
                                         .text_size(px(13.))
-                                        .child("所有标签的上传和下载会显示在这里"),
+                                        .child(tr("所有标签的上传和下载会显示在这里")),
                                 )
                             })
                             .children(
@@ -424,8 +424,7 @@ impl Render for Activity {
                         .child(
                             div()
                                 .font_family(theme::mono_font())
-                                .child(format!(
-                                    "总速率   {}",
+                                .child(tf!("总速率   {}", "Total   {}",
                                     theme::format_speed(*self.history.last().unwrap())
                                 )),
                         )

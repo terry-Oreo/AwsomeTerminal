@@ -1,5 +1,9 @@
 # MySftp 行业标准 UI 设计流程与要素规范对照表
 
+**简体中文** | [English](ui-spec-comparison.en.md)
+
+> 此文保留 MySftp 时期的设计方案。现行 OreoTerm 使用独立设置窗口、按需打开的书签弹窗和手动开关的传输浮窗。当前交互以[项目说明](../README.md)为准。
+
 本文档遵循软件开发行业通用的 **6 阶段 UI 设计与工程交付流程（Design System Workflow）**，针对 **字体、按钮、窗口、输入控件、数据表格与状态栏** 六大核心要素，给出「现状实现（v0.x）」与「现代科技风目标规范（v1.0 · Obsidian Cyber）」的逐项对照，配合同目录的 [design-tokens.json](design-tokens.json) 与 [MySftp-UI-Design-System.pdf](MySftp-UI-Design-System.pdf) 完成设计到研发的闭环交付。
 
 ---

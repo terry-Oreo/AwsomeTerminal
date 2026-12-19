@@ -151,9 +151,11 @@ fn default_profiles() -> Vec<Look> {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            language: crate::i18n::Language::default(),
             profiles: default_profiles(),
             selected: 0,
             shortcuts: Shortcuts::default(),
+            ssh_sidebar_right: false,
             restore: false,
             debug_mode: false,
         }
@@ -239,7 +241,7 @@ impl Preferences {
     pub fn add_profile(&mut self) -> usize {
         let mut n = self.profiles.len() + 1;
         let name = loop {
-            let candidate = format!("配置 {n}");
+            let candidate = tf!("配置 {n}", "Profile {n}");
             if !self.profiles.iter().any(|p| p.name == candidate) {
                 break candidate;
             }
@@ -418,6 +420,23 @@ mod tests {
         assert!(p.remove_profile(2));
         assert!(p.remove_profile(1));
         assert!(!p.remove_profile(0));
+    }
+
+    #[test]
+    fn language_migrates_without_changing_profiles() {
+        use crate::i18n::Language;
+        let mut p = Preferences::decode(br#"{"font_size":19}"#).unwrap();
+        assert_eq!(p.language, Language::Chinese);
+        p.language = Language::English;
+        p.profiles[0].name = "业务专用".into();
+        let encoded = serde_json::to_value(&p).unwrap();
+        assert_eq!(encoded["language"], "en");
+        let p = Preferences::decode(&serde_json::to_vec(&encoded).unwrap()).unwrap();
+        assert_eq!(p.language, Language::English);
+        assert_eq!(p.profiles[0].name, "业务专用");
+        let p = Preferences::decode(br#"{"language":"future","font_size":18}"#).unwrap();
+        assert_eq!(p.language, Language::Chinese);
+        assert_eq!(p.font_size, 18);
     }
 
     #[test]

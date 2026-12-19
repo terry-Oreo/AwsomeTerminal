@@ -1,3 +1,5 @@
+#[macro_use]
+mod i18n;
 mod activity;
 mod app;
 mod bridge;
@@ -78,11 +80,12 @@ fn main() -> anyhow::Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
+            let mut preferences = Preferences::load();
+            preferences.language.activate();
             terminal::install_menu(cx);
             #[cfg(target_os = "macos")]
             install_app_icon();
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let mut preferences = Preferences::load();
             if force_debug {
                 preferences.debug_mode = true;
             }

@@ -1,5 +1,7 @@
 # OreoTerm macOS 应用图标规范（Border Collie × Terminal）
 
+**简体中文** | [English](README.en.md)
+
 本目录包含严格遵循 **Apple macOS Human Interface Guidelines (Big Sur / Sequoia)** 标准的科技风应用图标成品，可直接用于 `OreoTerm.app` 打包。
 
 ## 文件清单

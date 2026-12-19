@@ -840,15 +840,22 @@ impl ProtocolSession for S3SessionHandle {
             }
             Err(e) => return Err(e),
         };
-        let status = resp.status();
-        let data = resp.bytes().await.map_err(map_reqwest_error)?;
-        if status == StatusCode::PARTIAL_CONTENT {
-            Ok(data)
-        } else {
-            let start = (offset as usize).min(data.len());
-            let end_slice = start.saturating_add(len).min(data.len());
-            Ok(data.slice(start..end_slice))
+        // Some endpoints ignore Range. Retain only the requested slice, even
+        // when validating a small prefix of a multi-gigabyte object.
+        let mut skip = if resp.status() == StatusCode::PARTIAL_CONTENT { 0 } else { offset };
+        let mut stream = resp.bytes_stream();
+        let mut data = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(map_reqwest_error)?;
+            let start = skip.min(chunk.len() as u64) as usize;
+            skip -= start as u64;
+            let take = (len - data.len()).min(chunk.len() - start);
+            data.extend_from_slice(&chunk[start..start + take]);
+            if data.len() == len {
+                break;
+            }
         }
+        Ok(Bytes::from(data))
     }
 
     async fn download_to_file(

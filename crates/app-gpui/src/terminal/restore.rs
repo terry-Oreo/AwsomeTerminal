@@ -123,7 +123,7 @@ impl Workspace {
                 .collect(),
         };
         if let Err(e) = appearance::write_json(path(), &data) {
-            self.error = Some(format!("布局保存失败 · {e}"))
+            self.error = Some(tf!("布局保存失败 · {e}", "Could not save layout · {e}"))
         }
     }
     pub(super) fn restore_tabs(&mut self, cx: &mut Context<Self>) {
@@ -167,8 +167,7 @@ impl Workspace {
             self.active = saved.active.min(self.tabs.len() - 1);
             self.prefs.selected = self.tabs[self.active].profile;
             if restarted > 0 {
-                self.error = Some(format!(
-                    "已恢复布局 · {restarted} 个会话已结束或不可用，已改为新本地终端"
+                self.error = Some(tf!("已恢复布局 · {restarted} 个会话已结束或不可用，已改为新本地终端", "Layout restored · {restarted} unavailable sessions replaced with new local shells"
                 ))
             }
         }

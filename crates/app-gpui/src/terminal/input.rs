@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::{Action, Pane, Workspace, links, session::special_key};
 use alacritty_terminal::{
     grid::Scroll,
@@ -185,7 +186,7 @@ impl Workspace {
             if let Some(s) = self.search.as_mut() {
                 s.match_count = 0;
             }
-            self.error = Some(format!("未找到   {query}▏     Esc 退出"));
+            self.error = Some(tf!("未找到   {query}▏     Esc 退出", "No matches   {query}▏     Esc Close"));
         }
     }
 
@@ -347,7 +348,7 @@ impl Workspace {
         if let Some(text) = copied {
             self.record_paste(&text);
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.error = Some("已复制选区到剪贴板".into());
+            self.error = Some(tr("已复制选区到剪贴板").into());
         }
         cx.notify();
         true
@@ -372,20 +373,6 @@ impl Workspace {
                 self.action(Action::DebugMode, w, cx);
                 cx.stop_propagation();
                 w.prevent_default();
-            }
-            return;
-        }
-        if self.settings.is_some() {
-            if self.marked.is_empty() {
-                self.settings_key(ks, w, cx);
-                let editing_text = self
-                    .settings
-                    .as_ref()
-                    .is_some_and(|s| s.font.is_some() || s.editing_field.is_some());
-                if !editing_text || m.platform || matches!(key, "escape" | "enter" | "backspace") {
-                    cx.stop_propagation();
-                    w.prevent_default();
-                }
             }
             return;
         }
@@ -453,6 +440,7 @@ impl Workspace {
                     "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                         Action::Select(key.parse::<usize>().unwrap() - 1)
                     }
+                    "s" if m.alt && !m.shift && !m.control => Action::Sidebar,
                     _ if self.show_files => return,
                     "g" if m.shift => Action::Tool(super::tools::Tool::Global),
                     "i" if m.shift => Action::Tool(super::tools::Tool::Integrate),
@@ -704,15 +692,25 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    fn composition(&self, window: &Window) -> &str {
+        if window.window_handle() == self.main_window { &self.marked } else { &self.settings_marked }
+    }
+
+    fn composition_mut(&mut self, window: &Window) -> &mut String {
+        if window.window_handle() == self.main_window { &mut self.marked } else { &mut self.settings_marked }
+    }
+}
+
 impl EntityInputHandler for Workspace {
     fn text_for_range(
         &mut self,
         range: Range<usize>,
         actual: &mut Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let units: Vec<_> = self.marked.encode_utf16().collect();
+        let units: Vec<_> = self.composition(window).encode_utf16().collect();
         let part = units.get(range.clone())?;
         *actual = Some(range);
         String::from_utf16(part).ok()
@@ -720,35 +718,36 @@ impl EntityInputHandler for Workspace {
     fn selected_text_range(
         &mut self,
         _: bool,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.marked.encode_utf16().count();
+        let end = self.composition(window).encode_utf16().count();
         Some(UTF16Selection {
             range: end..end,
             reversed: false,
         })
     }
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        (!self.marked.is_empty()).then(|| 0..self.marked.encode_utf16().count())
+    fn marked_text_range(&self, window: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        (!self.composition(window).is_empty()).then(|| 0..self.composition(window).encode_utf16().count())
     }
-    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked.clear();
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composition_mut(window).clear();
         cx.notify();
     }
     fn replace_text_in_range(
         &mut self,
         _: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked.clear();
-        if self.settings.is_some() {
+        if window.window_handle() != self.main_window {
+            self.settings_marked.clear();
             self.settings_input(text);
             cx.notify();
             return;
         }
+        self.marked.clear();
         if self.tool.is_some() {
             self.tool_input(text);
         } else if self.search.is_some() {
@@ -767,26 +766,29 @@ impl EntityInputHandler for Workspace {
         _: Option<Range<usize>>,
         text: &str,
         _: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
+        if window.window_handle() != self.main_window && self
             .settings
             .as_ref()
             .is_some_and(|s| s.font.is_none() && s.editing_field.is_none())
         {
             return;
         }
-        self.marked = text.replace(['\r', '\n'], "");
+        *self.composition_mut(window) = text.replace(['\r', '\n'], "");
         cx.notify();
     }
     fn bounds_for_range(
         &mut self,
         _: Range<usize>,
         _: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if window.window_handle() != self.main_window {
+            return self.settings.as_ref()?.input_bounds;
+        }
         self.current().map(|p| p.cursor)
     }
     fn character_index_for_point(

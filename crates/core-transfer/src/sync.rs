@@ -406,17 +406,24 @@ async fn scan_remote_tree(
     if !required && !session.exists(root).await? {
         return Ok(map);
     }
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
+    // Build relative keys from validated direct children. SFTP joins "." without
+    // a prefix, while S3 always lists absolute paths even for relative roots.
+    let mut stack = vec![(root.clone(), String::new())];
+    while let Some((dir, parent)) = stack.pop() {
         let mut rx = session.list_stream(&dir, 128).await?;
         while let Some(batch) = rx.recv().await {
             for entry in batch? {
-                let Some(rel) = entry.path.relative_to(root) else {
-                    continue;
-                };
-                if rel.is_empty() {
-                    continue;
+                let name = &entry.name;
+                let expected = dir.join(name);
+                if matches!(name.as_str(), "" | "." | "..") || name.contains('/')
+                    || (entry.path != expected && (dir.is_absolute()
+                        || entry.path != RemotePath::root().join(expected.as_str())))
+                {
+                    return Err(CoreError::InvalidPath(format!(
+                        "unexpected child {} in {dir}, sync aborted", entry.path
+                    )));
                 }
+                let rel = format!("{parent}{name}");
                 if map.contains_key(&rel) {
                     return Err(CoreError::InvalidPath(format!("conflicting remote entries: {rel}")));
                 }
@@ -426,6 +433,7 @@ async fn scan_remote_tree(
                     .map(|dt| dt.timestamp())
                     .unwrap_or(0);
                 if entry.is_dir_or_link_to_dir() {
+                    stack.push((entry.path, format!("{rel}/")));
                     map.insert(
                         rel,
                         TreeItem {
@@ -434,7 +442,6 @@ async fn scan_remote_tree(
                             mtime,
                         },
                     );
-                    stack.push(entry.path);
                 } else if entry.kind == FileKind::File {
                     map.insert(
                         rel,
