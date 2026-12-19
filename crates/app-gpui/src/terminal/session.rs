@@ -1,0 +1,423 @@
+use super::host::{self, Launch};
+use alacritty_terminal::{
+    Term,
+    event::{Event, EventListener, WindowSize},
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point},
+    sync::FairMutex,
+    term::{Config, TermMode},
+    vte::ansi::Processor,
+};
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
+};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Listener(mpsc::UnboundedSender<Event>, Arc<AtomicBool>);
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        if self.1.load(Ordering::Relaxed) && !matches!(event, Event::Title(_) | Event::ResetTitle) {
+            return;
+        }
+        // Clipboard access is exclusively initiated by the user.
+        if matches!(
+            event,
+            Event::Wakeup
+                | Event::Exit
+                | Event::ChildExit(_)
+                | Event::Title(_)
+                | Event::ResetTitle
+                | Event::PtyWrite(_)
+                | Event::TextAreaSizeRequest(_)
+                | Event::ColorRequest(..)
+        ) {
+            let _ = self.0.send(event);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct GridSize(pub WindowSize);
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+    fn screen_lines(&self) -> usize {
+        self.0.num_lines as usize
+    }
+    fn columns(&self) -> usize {
+        self.0.num_cols as usize
+    }
+}
+
+pub struct Session {
+    pub term: Arc<FairMutex<Term<Listener>>>,
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
+    pub id: Uuid,
+    pub size: WindowSize,
+    scrolled: Arc<AtomicI64>,
+}
+
+fn line_fingerprint(term: &Term<Listener>, line: Line) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let cols = term.columns().min(48);
+    let grid = term.grid();
+    for c in 0..cols {
+        grid[Point::new(line, Column(c))].c.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn advance_and_track_scroll(
+    parser: &mut Processor,
+    term: &mut Term<Listener>,
+    bytes: &[u8],
+    scrolled: &AtomicI64,
+) {
+    let track = !term.mode().contains(TermMode::ALT_SCREEN);
+    let before_hist = if track { term.grid().history_size() } else { 0 };
+    let before_fp = if track {
+        Some(line_fingerprint(term, Line(0)))
+    } else {
+        None
+    };
+    parser.advance(term, bytes);
+    if !track || term.mode().contains(TermMode::ALT_SCREEN) {
+        return;
+    }
+    let after_hist = term.grid().history_size();
+    if after_hist > before_hist {
+        scrolled.fetch_add((after_hist - before_hist) as i64, Ordering::Relaxed);
+    } else if before_hist > 0
+        && let Some(fp) = before_fp
+        && line_fingerprint(term, Line(0)) != fp
+    {
+        let limit = after_hist.min(256) as i32;
+        for delta in 1..=limit {
+            if line_fingerprint(term, Line(-delta)) == fp {
+                scrolled.fetch_add(delta as i64, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+}
+
+impl Session {
+    pub fn start(
+        launch: Launch,
+        restore: Option<Uuid>,
+        keep: bool,
+        scrollback: usize,
+    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+        let (id, stream) = if let Some(id) = restore {
+            (id, host::attach(id)?)
+        } else {
+            host::launch(&launch)?
+        };
+        Self::connect(id, stream, keep, scrollback)
+    }
+
+    fn connect(
+        id: Uuid,
+        mut stream: UnixStream,
+        keep: bool,
+        scrollback: usize,
+    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+        let size = host::DEFAULT_SIZE;
+        let (send, rx) = mpsc::unbounded_channel();
+        let replaying = Arc::new(AtomicBool::new(true));
+        let scrolled = Arc::new(AtomicI64::new(0));
+        let listener = Listener(send.clone(), replaying.clone());
+        let config = Config {
+            scrolling_history: scrollback.clamp(1_000, 200_000),
+            ..Default::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &GridSize(size), listener)));
+        let (tx, messages) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut writer = stream.try_clone()?;
+        let grid = term.clone();
+        let scroll_counter = scrolled.clone();
+        std::thread::spawn(move || {
+            for message in messages {
+                if writer.write_all(&message).is_err() {
+                    break;
+                }
+            }
+            let _ = writer.shutdown(std::net::Shutdown::Write);
+        });
+        std::thread::spawn(move || {
+            let mut parser: Processor = Processor::new();
+            let Ok(data) = host::read_replay(&mut stream) else {
+                let _ = send.send(Event::Exit);
+                return;
+            };
+            parser.advance(&mut *grid.lock(), &data);
+            replaying.store(false, Ordering::Relaxed);
+            let _ = send.send(Event::Wakeup);
+            let mut buf = [0; 32768];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                advance_and_track_scroll(&mut parser, &mut *grid.lock(), &buf[..n], &scroll_counter);
+                if send.send(Event::Wakeup).is_err() {
+                    break;
+                }
+            }
+            let _ = send.send(Event::Exit);
+        });
+        let session = Self {
+            term,
+            tx,
+            size,
+            id,
+            scrolled,
+        };
+        session.persist(keep);
+        Ok((session, rx))
+    }
+
+    pub fn take_scrolled(&self) -> i32 {
+        self.scrolled.swap(0, Ordering::Relaxed) as i32
+    }
+
+    pub fn set_scrollback(&self, lines: usize) {
+        self.term.lock().set_options(Config {
+            scrolling_history: lines.clamp(1_000, 200_000),
+            ..Default::default()
+        });
+    }
+
+    pub fn persist(&self, keep: bool) {
+        let _ = self.tx.send(vec![if keep { 3 } else { 4 }]);
+    }
+    pub fn close(&self) {
+        let _ = self.tx.send(vec![0]);
+    }
+    pub fn resize(&mut self, size: WindowSize) {
+        if (
+            self.size.num_cols,
+            self.size.num_lines,
+            self.size.cell_width,
+            self.size.cell_height,
+        ) == (
+            size.num_cols,
+            size.num_lines,
+            size.cell_width,
+            size.cell_height,
+        ) {
+            return;
+        }
+        self.size = size;
+        self.term.lock().resize(GridSize(size));
+        let mut msg = vec![2];
+        for n in [
+            size.num_lines,
+            size.num_cols,
+            size.cell_width,
+            size.cell_height,
+        ] {
+            msg.extend(n.to_be_bytes())
+        }
+        let _ = self.tx.send(msg);
+    }
+
+    pub fn send(&self, text: String) {
+        self.send_bytes(text.as_bytes());
+    }
+    pub fn send_bytes(&self, text: &[u8]) {
+        for chunk in text.chunks(u16::MAX as usize) {
+            let mut msg = vec![1];
+            msg.extend((chunk.len() as u16).to_be_bytes());
+            msg.extend(chunk);
+            let _ = self.tx.send(msg);
+        }
+    }
+
+    pub fn input(&self, text: String) {
+        let mut term = self.term.lock();
+        term.selection = None;
+        if term.grid().display_offset() > 0 {
+            term.scroll_display(Scroll::Bottom);
+        }
+        drop(term);
+        self.send(text);
+    }
+
+    pub fn paste(&self, text: &str) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        self.input(paste_text(text, bracketed));
+    }
+}
+
+fn paste_text(text: &str, bracketed: bool) -> String {
+    let text = text.replace(['\x1b', '\x03'], "").replace("\r\n", "\n");
+    if bracketed {
+        format!("\x1b[200~{text}\x1b[201~")
+    } else {
+        text.replace('\n', "\r")
+    }
+}
+
+pub fn special_key(
+    key: &str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    app_cursor: bool,
+) -> Option<String> {
+    let cursor = match key {
+        "up" => "A",
+        "down" => "B",
+        "right" => "C",
+        "left" => "D",
+        "home" => "H",
+        "end" => "F",
+        _ => "",
+    };
+    if !cursor.is_empty() {
+        let modifier = 1 + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8;
+        return Some(if modifier > 1 {
+            format!("\x1b[1;{modifier}{cursor}")
+        } else if app_cursor {
+            format!("\x1bO{cursor}")
+        } else {
+            format!("\x1b[{cursor}")
+        });
+    }
+    if ctrl {
+        let byte = match key {
+            "space" | "@" => 0,
+            "?" => 127,
+            _ if key.len() == 1
+                && (b'@'..=b'_').contains(&key.as_bytes()[0].to_ascii_uppercase()) =>
+            {
+                key.as_bytes()[0] & 31
+            }
+            _ => return None,
+        };
+        return Some((byte as char).to_string());
+    }
+    Some(
+        match key {
+            "enter" => "\r",
+            "escape" => "\x1b",
+            "tab" if shift => "\x1b[Z",
+            "tab" => "\t",
+            "backspace" if alt => "\x1b\x7f",
+            "backspace" => "\x7f",
+            "delete" => "\x1b[3~",
+            "insert" => "\x1b[2~",
+            "pageup" => "\x1b[5~",
+            "pagedown" => "\x1b[6~",
+            "f1" => "\x1bOP",
+            "f2" => "\x1bOQ",
+            "f3" => "\x1bOR",
+            "f4" => "\x1bOS",
+            "f5" => "\x1b[15~",
+            "f6" => "\x1b[17~",
+            "f7" => "\x1b[18~",
+            "f8" => "\x1b[19~",
+            "f9" => "\x1b[20~",
+            "f10" => "\x1b[21~",
+            "f11" => "\x1b[23~",
+            "f12" => "\x1b[24~",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_keys_and_paste() {
+        assert_eq!(special_key("c", true, false, false, false).unwrap(), "\x03");
+        assert_eq!(
+            special_key("up", false, false, false, true).unwrap(),
+            "\x1bOA"
+        );
+        assert_eq!(paste_text("a\r\nb\x1b", true), "\x1b[200~a\nb\x1b[201~");
+        assert_eq!(paste_text("a\nb", false), "a\rb");
+    }
+
+    #[test]
+    fn interactive_pty_resize_color_and_unicode() {
+        let id = Uuid::new_v4();
+        let listener = std::os::unix::net::UnixListener::bind(host::socket(id).unwrap()).unwrap();
+        std::thread::spawn(move || {
+            use alacritty_terminal::tty;
+            let mut pty = tty::new(
+                &tty::Options {
+                    shell: Some(tty::Shell::new("/bin/sh".into(), vec!["-i".into()])),
+                    ..Default::default()
+                },
+                host::DEFAULT_SIZE,
+                0,
+            )
+            .unwrap();
+            host::serve(&mut pty, &listener).unwrap();
+            let _ = std::fs::remove_file(host::socket(id).unwrap());
+        });
+        let (mut session, _rx) = Session::connect(id, host::attach(id).unwrap(), true, 10_000).unwrap();
+        session.resize(WindowSize {
+            num_cols: 85,
+            num_lines: 25,
+            ..session.size
+        });
+        session.input("stty size; printf '\\033[31m终端%s\\033[0m\\n' OK\r".into());
+        for _ in 0..150 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let term = session.term.lock();
+            let text: String = term
+                .renderable_content()
+                .display_iter
+                .map(|i| i.c)
+                .collect();
+            if text.contains("25 85")
+                && text.contains("OK")
+                && term.renderable_content().display_iter.any(|i| {
+                    i.c == '终'
+                        && i.fg
+                            == alacritty_terminal::vte::ansi::Color::Named(
+                                alacritty_terminal::vte::ansi::NamedColor::Red,
+                            )
+                })
+            {
+                drop(term);
+                drop(session);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let (resumed, _events) =
+                    Session::connect(id, host::attach(id).unwrap(), false, 10_000).unwrap();
+                resumed.input("printf 'reattach%s\\n' ed\r".into());
+                for _ in 0..100 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    let text: String = resumed
+                        .term
+                        .lock()
+                        .renderable_content()
+                        .display_iter
+                        .map(|i| i.c)
+                        .collect();
+                    if text.contains("reattached") && text.contains("终") {
+                        resumed.close();
+                        return;
+                    }
+                }
+                panic!("session did not reattach");
+            }
+        }
+        panic!("shell did not emit expected PTY output");
+    }
+}

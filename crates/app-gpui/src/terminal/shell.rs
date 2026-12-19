@@ -1,0 +1,496 @@
+//! Shell hooks use OSC titles for notifications, never to start a process or select a server.
+use super::host::Launch;
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::PathBuf,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+const COMMON: &str = r#"_ms_emit() { local x; x=$(printf '%s' "$2" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;MySftp/%s/%s\007' "$1" "$x"; }"#;
+const ZSH: &str = r#"_ms_before() { [[ "$1" == ' '* ]] || _ms_emit cmd "$1"; }; _ms_prompt() { local rc=$?; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; autoload -Uz add-zsh-hook; add-zsh-hook preexec _ms_before; add-zsh-hook precmd _ms_prompt"#;
+const BASH: &str = r#"_ms_prompt() { local rc=$? line; line=$(HISTTIMEFORMAT= builtin history 1); if [[ -n "${_ms_last+x}" && "$line" != "$_ms_last" ]]; then _ms_emit cmd "$(builtin fc -ln -1 | sed 's/^[[:space:]]*//')"; fi; _ms_last=$line; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; PROMPT_COMMAND="_ms_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}""#;
+const FISH: &str = r#"function _ms_emit; set -l x (printf '%s' "$argv[2]" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;MySftp/%s/%s\007' "$argv[1]" "$x"; end; function _ms_preexec --on-event fish_preexec; _ms_emit cmd "$argv[1]"; end; function _ms_postexec --on-event fish_postexec; set -l rc $status; _ms_emit host "$USER@"(hostname -s 2>/dev/null || hostname); _ms_emit $rc "$PWD"; end"#;
+
+pub fn integration() -> String {
+    format!(
+        "{COMMON}; if [ -n \"$ZSH_VERSION\" ]; then {ZSH}; elif [ -n \"$BASH_VERSION\" ]; then {BASH}; fi"
+    )
+}
+
+pub fn local_hostname() -> &'static str {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let name = String::from_utf8_lossy(&buf[..end]).into_owned();
+            name.split('.').next().unwrap_or(&name).to_ascii_lowercase()
+        } else {
+            String::new()
+        }
+    })
+}
+pub fn launch(ssh: Option<&[String]>, cwd: Option<PathBuf>) -> io::Result<Launch> {
+    let mut env = HashMap::from([
+        ("TERM".into(), "xterm-256color".into()),
+        ("COLORTERM".into(), "truecolor".into()),
+        ("TERM_PROGRAM".into(), "MySftp".into()),
+    ]);
+    if let Some(args) = ssh {
+        return Ok(Launch {
+            program: "/usr/bin/ssh".into(),
+            args: args.to_vec(),
+            cwd: dirs::home_dir(),
+            env,
+        });
+    }
+    let program = std::env::var("SHELL")
+        .ok()
+        .filter(|s| s.starts_with('/'))
+        .unwrap_or_else(|| "/bin/zsh".into());
+    let mut args = vec!["-l".into()];
+    let dir = super::Preferences::path().with_file_name("shell-v1");
+    let shell = program.rsplit('/').next().unwrap();
+    if matches!(shell, "zsh" | "bash") {
+        fs::create_dir_all(&dir)?;
+        let write = |name: &str, content: String| -> io::Result<()> {
+            let path = dir.join(name);
+            if fs::read_to_string(&path).ok().as_deref() != Some(&content) {
+                let tmp = dir.join(uuid::Uuid::new_v4().to_string());
+                fs::write(&tmp, content)?;
+                fs::rename(tmp, path)?;
+            }
+            Ok(())
+        };
+        if shell == "zsh" {
+            // Keep normal login startup files, including a custom ZDOTDIR.
+            for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+                let tail = if name == ".zlogin" {
+                    format!("{COMMON}\n{ZSH}")
+                } else {
+                    "_MS_DOT=$ZDOTDIR; ZDOTDIR=$_MS_HOOK".into()
+                };
+                write(
+                    name,
+                    format!(
+                        "ZDOTDIR=${{_MS_DOT:-$HOME}}\n[[ ! -r \"$ZDOTDIR/{name}\" ]] || source \"$ZDOTDIR/{name}\"\n{tail}\n"
+                    ),
+                )?;
+            }
+            env.insert(
+                "_MS_DOT".into(),
+                std::env::var("ZDOTDIR").unwrap_or_default(),
+            );
+            for key in ["_MS_HOOK", "ZDOTDIR"] {
+                env.insert(key.into(), dir.to_string_lossy().into_owned());
+            }
+        } else {
+            write(
+                "bashrc",
+                format!(
+                    r#"[[ ! -r /etc/profile ]] || source /etc/profile
+for f in ~/.bash_profile ~/.bash_login ~/.profile; do if [[ -r "$f" ]]; then source "$f"; break; fi; done
+{COMMON}
+{BASH}
+"#
+                ),
+            )?;
+            args = vec![
+                "--rcfile".into(),
+                dir.join("bashrc").to_string_lossy().into_owned(),
+                "-i".into(),
+            ];
+        }
+    } else if shell == "fish" {
+        args = vec!["-l".into(), "--init-command".into(), FISH.into()];
+    }
+    Ok(Launch {
+        program,
+        args,
+        cwd: cwd.or_else(dirs::home_dir),
+        env,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSsh {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') => quote = None,
+            (Some('"'), '"') => quote = None,
+            (Some('"'), '\\') | (None, '\\') => escaped = true,
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+pub fn parse_ssh_command(cmd: &str) -> Option<ParsedSsh> {
+    let words = split_shell_words(cmd.trim());
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if w == "command" || w == "env" {
+            i += 1;
+            continue;
+        }
+        if w.contains('=') && !w.starts_with('-') && i < words.len() - 1 {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let bin = words.get(i)?.rsplit('/').next()?;
+    if bin != "ssh" {
+        return None;
+    }
+    i += 1;
+    let mut user: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut target: Option<&str> = None;
+    const ARG_FLAGS: &str = "bcDEeFIiJLlmOoQRSWw";
+    while i < words.len() {
+        let w = words[i].as_str();
+        if w == "--" {
+            target = words.get(i + 1).map(String::as_str);
+            break;
+        }
+        if w == "-p" {
+            port = words.get(i + 1).and_then(|s| s.parse().ok());
+            i += 2;
+            continue;
+        }
+        if let Some(p) = w.strip_prefix("-p")
+            && !p.is_empty()
+        {
+            port = p.parse().ok();
+            i += 1;
+            continue;
+        }
+        if w == "-l" {
+            user = words.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if let Some(u) = w.strip_prefix("-l")
+            && !u.is_empty()
+        {
+            user = Some(u.to_owned());
+            i += 1;
+            continue;
+        }
+        if let Some(flag) = w.strip_prefix('-')
+            && !flag.is_empty()
+        {
+            if flag.len() == 1 && ARG_FLAGS.contains(flag) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        target = Some(w);
+        break;
+    }
+    let raw = target?;
+    if raw.is_empty() {
+        return None;
+    }
+    let (parsed_user, host) = match raw.split_once('@') {
+        Some((u, h)) if !h.is_empty() => (Some(u.to_owned()), h),
+        _ => (None, raw),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    Some(ParsedSsh {
+        user: user.or(parsed_user),
+        host: host.to_owned(),
+        port,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptMark {
+    pub prompt_line: i32,
+    pub cmd_line: Option<i32>,
+    pub output_end_line: Option<i32>,
+    pub cmd: String,
+    pub cwd: Option<PathBuf>,
+    pub status: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellEvent {
+    Cmd(String),
+    Host { user: String, host: String },
+    Prompt { status: i32, cwd: PathBuf },
+}
+
+#[derive(Default)]
+pub struct ShellState {
+    pub cwd: Option<PathBuf>,
+    pub remote_cwd: Option<PathBuf>,
+    pub host: Option<(String, String)>,
+    pub status: Option<i32>,
+    pub history: Vec<String>,
+    pub dirs: Vec<PathBuf>,
+    pub prompts: Vec<PromptMark>,
+    pub cmd_started: Option<(Instant, String)>,
+    pub last_finished: Option<(String, i32, Duration)>,
+    pub busy: bool,
+}
+impl ShellState {
+    pub fn observe(&mut self, title: &str) -> Option<ShellEvent> {
+        let rest = title.strip_prefix("MySftp/")?;
+        let (kind, raw) = rest.split_once('/')?;
+        if raw.len() > 16384 {
+            return None;
+        }
+        let text = hex::decode(raw)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())?;
+        if text.chars().any(char::is_control) {
+            return None;
+        }
+        if kind == "cmd" {
+            self.busy = true;
+            let cmd = text.trim();
+            if !cmd.is_empty() && !cmd.contains("_ms_emit") {
+                self.cmd_started = Some((Instant::now(), cmd.to_owned()));
+                self.history.retain(|s| s != cmd);
+                self.history.push(cmd.into());
+                if self.history.len() > 300 {
+                    self.history.remove(0);
+                }
+                return Some(ShellEvent::Cmd(cmd.to_owned()));
+            }
+            return None;
+        } else if kind == "host" {
+            let (user, host) = match text.split_once('@') {
+                Some((u, h)) => (u.trim().to_owned(), h.trim().to_owned()),
+                None => (String::new(), text.trim().to_owned()),
+            };
+            if !host.is_empty() {
+                let short = host.split('.').next().unwrap_or(&host).to_ascii_lowercase();
+                self.host = Some((user.clone(), short.clone()));
+                return Some(ShellEvent::Host { user, host: short });
+            }
+            return None;
+        } else if let Ok(code) = kind.parse()
+            && text.starts_with('/')
+        {
+            let cwd = PathBuf::from(&text);
+            self.busy = false;
+            self.status = Some(code);
+            if let Some((started, cmd)) = self.cmd_started.take() {
+                let elapsed = started.elapsed();
+                if elapsed >= Duration::from_secs(5) {
+                    self.last_finished = Some((cmd, code, elapsed));
+                }
+            }
+            let is_remote = self
+                .host
+                .as_ref()
+                .is_some_and(|(_, h)| !local_hostname().is_empty() && h != local_hostname());
+            if is_remote {
+                self.remote_cwd = Some(cwd.clone());
+            } else {
+                self.cwd = Some(cwd.clone());
+                self.dirs.retain(|d| d != &cwd);
+                self.dirs.push(cwd.clone());
+                if self.dirs.len() > 100 {
+                    self.dirs.remove(0);
+                }
+            }
+            return Some(ShellEvent::Prompt { status: code, cwd });
+        }
+        None
+    }
+
+    pub fn shift_lines(&mut self, delta: i32, topmost: i32) {
+        if delta == 0 {
+            return;
+        }
+        for mark in &mut self.prompts {
+            mark.prompt_line -= delta;
+            if let Some(cl) = &mut mark.cmd_line {
+                *cl -= delta;
+            }
+            if let Some(el) = &mut mark.output_end_line {
+                *el -= delta;
+            }
+        }
+        self.prompts.retain(|m| m.prompt_line >= topmost);
+    }
+
+    pub fn mark_command(&mut self, cursor_line: i32, cmd: String) {
+        if let Some(last) = self.prompts.last_mut()
+            && last.cmd_line.is_none()
+        {
+            last.cmd_line = Some(cursor_line);
+            last.cmd = cmd;
+        } else {
+            self.prompts.push(PromptMark {
+                prompt_line: cursor_line,
+                cmd_line: Some(cursor_line),
+                output_end_line: None,
+                cmd,
+                cwd: self.cwd.clone(),
+                status: None,
+            });
+            if self.prompts.len() > 500 {
+                self.prompts.remove(0);
+            }
+        }
+    }
+
+    pub fn mark_prompt(&mut self, cursor_line: i32, status: i32, cwd: PathBuf) {
+        if let Some(last) = self.prompts.last_mut()
+            && last.cmd_line.is_some()
+            && last.output_end_line.is_none()
+        {
+            last.output_end_line = Some((cursor_line - 1).max(last.cmd_line.unwrap()));
+            last.status = Some(status);
+        }
+        self.prompts.push(PromptMark {
+            prompt_line: cursor_line,
+            cmd_line: None,
+            output_end_line: None,
+            cmd: String::new(),
+            cwd: Some(cwd),
+            status: None,
+        });
+        if self.prompts.len() > 500 {
+            self.prompts.remove(0);
+        }
+    }
+
+    pub fn prev_prompt(&self, from_line: i32) -> Option<i32> {
+        self.prompts
+            .iter()
+            .rev()
+            .map(|m| m.prompt_line)
+            .find(|&line| line < from_line)
+    }
+
+    pub fn next_prompt(&self, from_line: i32) -> Option<i32> {
+        self.prompts
+            .iter()
+            .map(|m| m.prompt_line)
+            .find(|&line| line > from_line)
+    }
+
+    pub fn output_range(&self, around_line: i32, bottom_line: i32) -> Option<(i32, i32)> {
+        let mark = self
+            .prompts
+            .iter()
+            .rev()
+            .find(|m| m.cmd_line.is_some() && m.prompt_line <= around_line)?;
+        let start = mark.cmd_line? + 1;
+        let end = mark.output_end_line.unwrap_or(bottom_line);
+        (start <= end).then_some((start, end))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn command_directory_and_exit_status() {
+        let mut s = ShellState::default();
+        assert_eq!(
+            s.observe("MySftp/cmd/6c73"),
+            Some(ShellEvent::Cmd("ls".into()))
+        );
+        assert!(s.busy);
+        assert_eq!(s.history, ["ls"]);
+        assert_eq!(
+            s.observe("MySftp/1/2f746d70"),
+            Some(ShellEvent::Prompt {
+                status: 1,
+                cwd: "/tmp".into()
+            })
+        );
+        assert_eq!(s.cwd, Some("/tmp".into()));
+        assert_eq!(s.status, Some(1));
+        assert_eq!(s.dirs, [PathBuf::from("/tmp")]);
+        assert!(s.observe("MySftp/0/2f0a").is_none());
+        assert_eq!(s.cwd, Some("/tmp".into()));
+        assert!(matches!(
+            s.observe(&format!("MySftp/host/{}", hex::encode("alice@web01.example.com"))),
+            Some(ShellEvent::Host { user, host }) if user == "alice" && host == "web01"
+        ));
+    }
+
+    #[test]
+    fn ssh_command_parser_handles_flags_and_targets() {
+        assert_eq!(
+            parse_ssh_command("ssh -p 2222 -i ~/.ssh/id_ed25519 alice@prod.example.com"),
+            Some(ParsedSsh {
+                user: Some("alice".into()),
+                host: "prod.example.com".into(),
+                port: Some(2222),
+            })
+        );
+        assert_eq!(
+            parse_ssh_command("ssh -l bob -o StrictHostKeyChecking=no web01"),
+            Some(ParsedSsh {
+                user: Some("bob".into()),
+                host: "web01".into(),
+                port: None,
+            })
+        );
+        assert_eq!(
+            parse_ssh_command("env FOO=1 /usr/bin/ssh -p2200 [::1]"),
+            Some(ParsedSsh {
+                user: None,
+                host: "::1".into(),
+                port: Some(2200),
+            })
+        );
+        assert_eq!(parse_ssh_command("ls -la"), None);
+        assert_eq!(parse_ssh_command("echo ssh host"), None);
+    }
+
+    #[test]
+    fn prompt_marks_shift_navigate_and_select_output() {
+        let mut s = ShellState::default();
+        s.mark_prompt(0, 0, "/tmp".into());
+        s.mark_command(0, "echo hi".into());
+        s.mark_prompt(4, 0, "/tmp".into());
+        s.shift_lines(2, -100);
+        assert_eq!(s.prev_prompt(2), Some(-2));
+        assert_eq!(s.next_prompt(-2), Some(2));
+        assert_eq!(s.output_range(1, 10), Some((-1, 1)));
+        s.shift_lines(10, -5);
+        assert!(s.prompts.is_empty());
+    }
+}

@@ -1,7 +1,7 @@
 use crate::theme;
 use gpui::{
     ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, Styled, Window, div, px,
+    ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 type TextInputCallback = Box<dyn Fn(&str, &mut Window, &mut Context<TextInput>)>;
@@ -12,6 +12,8 @@ pub struct TextInput {
     cursor: usize,
     placeholder: SharedString,
     masked: bool,
+    address: bool,
+    connected: Option<String>,
     selected_all: bool,
     on_submit: Option<TextInputCallback>,
     on_change: Option<TextInputCallback>,
@@ -25,10 +27,29 @@ impl TextInput {
             cursor: 0,
             placeholder: placeholder.into(),
             masked: false,
+            address: false,
+            connected: None,
             selected_all: false,
             on_submit: None,
             on_change: None,
         }
+    }
+
+    pub fn address(mut self) -> Self {
+        self.address = true;
+        self
+    }
+
+    pub fn connected(&mut self, uri: Option<String>, cx: &mut Context<Self>) {
+        self.connected = uri;
+        self.clear(cx);
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.value.clear();
+        self.cursor = 0;
+        self.selected_all = false;
+        cx.notify();
     }
 
     pub fn masked(mut self, masked: bool) -> Self {
@@ -77,6 +98,24 @@ impl TextInput {
         cx.notify();
     }
 
+    fn materialize_connected(&mut self, select_all: bool) {
+        if self.address
+            && self.value.is_empty()
+            && let Some(uri) = self.connected.clone()
+        {
+            self.value = uri;
+            self.cursor = self.value.len();
+            self.selected_all = select_all;
+        }
+    }
+
+    fn copy_text(&self) -> Option<String> {
+        if self.masked {
+            return None;
+        }
+        copy_source(&self.value, self.connected.as_deref(), self.address)
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -87,13 +126,14 @@ impl TextInput {
         if ks.modifiers.platform || ks.modifiers.control {
             match ks.key.as_str() {
                 "a" => {
+                    self.materialize_connected(true);
                     self.selected_all = true;
                     cx.notify();
                     return;
                 }
                 "c" => {
-                    if !self.masked && !self.value.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(self.value.clone()));
+                    if let Some(text) = self.copy_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                     return;
                 }
@@ -119,6 +159,7 @@ impl TextInput {
                 return;
             }
             "backspace" => {
+                self.materialize_connected(false);
                 if self.selected_all {
                     self.value.clear();
                     self.cursor = 0;
@@ -136,6 +177,7 @@ impl TextInput {
                 return;
             }
             "delete" => {
+                self.materialize_connected(false);
                 if self.selected_all {
                     self.value.clear();
                     self.cursor = 0;
@@ -152,6 +194,7 @@ impl TextInput {
                 return;
             }
             "left" => {
+                self.materialize_connected(false);
                 self.selected_all = false;
                 if self.cursor > 0 {
                     self.cursor = prev_char_boundary(&self.value, self.cursor);
@@ -160,6 +203,7 @@ impl TextInput {
                 return;
             }
             "right" => {
+                self.materialize_connected(false);
                 self.selected_all = false;
                 if self.cursor < self.value.len() {
                     self.cursor = next_char_boundary(&self.value, self.cursor);
@@ -168,12 +212,14 @@ impl TextInput {
                 return;
             }
             "home" => {
+                self.materialize_connected(false);
                 self.selected_all = false;
                 self.cursor = 0;
                 cx.notify();
                 return;
             }
             "end" => {
+                self.materialize_connected(false);
                 self.selected_all = false;
                 self.cursor = self.value.len();
                 cx.notify();
@@ -213,13 +259,21 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
         let display_text = if self.value.is_empty() {
-            None
+            self.connected.clone()
         } else if self.masked {
             Some("•".repeat(self.value.chars().count()))
         } else {
             Some(self.value.clone())
         };
 
+        let address = display_text.as_deref().unwrap_or_default();
+        let (tag, color) = if address.starts_with("s3:") || address.starts_with("s3+") {
+            ("S3", theme::accent_cyan())
+        } else if address.starts_with("ssh:") {
+            ("SSH", theme::badge_link())
+        } else {
+            ("SFTP", theme::badge_dir())
+        };
         div()
             .id(("text-input", cx.entity_id()))
             .track_focus(&self.focus_handle)
@@ -227,38 +281,69 @@ impl Render for TextInput {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus_handle, cx);
-                    this.selected_all = false;
+                    if this.address && this.value.is_empty() && this.connected.is_some() {
+                        this.materialize_connected(true);
+                    } else {
+                        this.selected_all = false;
+                    }
                     cx.notify();
                 }),
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
             .items_center()
-            .h(px(28.))
+            .h(px(if self.address { 32. } else { 28. }))
             .px(px(10.))
             .rounded(px(6.))
             .bg(theme::bg_base())
             .border_1()
             .border_color(if focused {
-                theme::accent_blue()
+                theme::border_glow()
             } else {
                 theme::border()
             })
             .text_size(px(12.5))
             .cursor_text()
             .overflow_hidden()
+            .when(self.address, |d| {
+                d.font_family(theme::mono_font()).text_size(px(12.)).gap(px(8.)).child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(color)
+                        .bg(theme::bg_elevated())
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .child(tag),
+                )
+            })
             .child(match display_text {
                 Some(txt) => {
-                    let mut el = div().text_color(theme::text_primary()).child(txt);
+                    let mut el = div()
+                        .whitespace_nowrap()
+                        .text_color(theme::text_primary())
+                        .child(txt);
                     if self.selected_all {
                         el = el.bg(theme::bg_selected());
                     }
                     el
                 }
                 None => div()
+                    .truncate()
                     .text_color(theme::text_muted())
                     .child(self.placeholder.clone()),
             })
+    }
+}
+
+fn copy_source(value: &str, connected: Option<&str>, address: bool) -> Option<String> {
+    if !value.is_empty() {
+        Some(value.to_owned())
+    } else if address {
+        connected.map(str::to_owned)
+    } else {
+        None
     }
 }
 
@@ -276,4 +361,22 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_copy_falls_back_to_connected_uri() {
+        assert_eq!(
+            copy_source("", Some("sftp://u@host:22/tmp"), true).as_deref(),
+            Some("sftp://u@host:22/tmp")
+        );
+        assert_eq!(
+            copy_source("s3://bucket", Some("sftp://u@host:22/tmp"), true).as_deref(),
+            Some("s3://bucket")
+        );
+        assert_eq!(copy_source("", Some("sftp://u@host:22/tmp"), false), None);
+    }
 }

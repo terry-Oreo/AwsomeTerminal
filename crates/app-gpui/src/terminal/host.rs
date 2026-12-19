@@ -1,0 +1,300 @@
+//! One PTY per helper process. Only the current user's private socket directory
+//! is used. Neither the byte replay buffer nor shell commands are saved to disk.
+use alacritty_terminal::{
+    event::{OnResize, WindowSize},
+    tty,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{self, BufRead, Read, Write},
+    os::fd::AsRawFd,
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+pub struct Launch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: std::collections::HashMap<String, String>,
+}
+
+pub const DEFAULT_SIZE: WindowSize = WindowSize {
+    num_lines: 30,
+    num_cols: 100,
+    cell_width: 9,
+    cell_height: 21,
+};
+const REPLAY: usize = 2 * 1024 * 1024;
+const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+
+pub(super) fn socket(id: Uuid) -> io::Result<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let dir = PathBuf::from(format!("/private/tmp/mysftp-pty-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "PTY directory is not private",
+        ));
+    }
+    Ok(dir.join(id.to_string()))
+}
+
+pub fn attach(id: Uuid) -> io::Result<UnixStream> {
+    let mut stream = UnixStream::connect(socket(id)?)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut ok = [0];
+    stream.read_exact(&mut ok)?;
+    if ok != [1] {
+        return Err(io::Error::other("会话已在其他窗口打开"));
+    }
+    stream.set_read_timeout(None)?;
+    Ok(stream)
+}
+
+pub fn launch(opts: &Launch) -> io::Result<(Uuid, UnixStream)> {
+    let id = Uuid::new_v4();
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--pty-host", &id.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    serde_json::to_writer(child.stdin.take().unwrap(), opts)?;
+    let mut line = String::new();
+    io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    if line.trim() != "ready" {
+        return Err(io::Error::other(format!("PTY 启动失败 {line}")));
+    }
+    Ok((id, attach(id)?))
+}
+
+pub fn main(id: Uuid) -> io::Result<()> {
+    let opts: Launch = serde_json::from_reader(io::stdin().lock())?;
+    let mut pty = tty::new(
+        &tty::Options {
+            shell: Some(tty::Shell::new(opts.program, opts.args)),
+            working_directory: opts.cwd,
+            env: opts.env,
+            ..Default::default()
+        },
+        DEFAULT_SIZE,
+        0,
+    )?;
+    let path = socket(id)?;
+    let listener = UnixListener::bind(&path)?;
+    println!("ready");
+    let result = serve(&mut pty, &listener);
+    let _ = fs::remove_file(path);
+    result
+}
+
+fn watch(fd: i32, events: i16) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }
+}
+enum ClientMsg {
+    Close,
+    Input(Vec<u8>),
+    Resize(WindowSize),
+    Keep(bool),
+}
+
+fn read_client_msg(c: &mut impl Read) -> io::Result<ClientMsg> {
+    let mut kind = [0];
+    c.read_exact(&mut kind)?;
+    match kind[0] {
+        0 => Ok(ClientMsg::Close),
+        1 => {
+            let mut n = [0; 2];
+            c.read_exact(&mut n)?;
+            let n = u16::from_be_bytes(n) as usize;
+            let mut bytes = vec![0; n];
+            c.read_exact(&mut bytes)?;
+            Ok(ClientMsg::Input(bytes))
+        }
+        2 => {
+            let mut bytes = [0; 8];
+            c.read_exact(&mut bytes)?;
+            let [num_lines, num_cols, cell_width, cell_height] =
+                [0, 2, 4, 6].map(|i| u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            Ok(ClientMsg::Resize(WindowSize {
+                num_lines,
+                num_cols,
+                cell_width,
+                cell_height,
+            }))
+        }
+        3 => Ok(ClientMsg::Keep(true)),
+        4 => Ok(ClientMsg::Keep(false)),
+        _ => Ok(ClientMsg::Close),
+    }
+}
+
+pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<()> {
+    let mut client: Option<UnixStream> = None;
+    let mut history = VecDeque::with_capacity(REPLAY);
+    let mut pending = VecDeque::<u8>::new();
+    let mut keep = false;
+    let mut detached = Instant::now();
+    let mut buf = [0u8; 32768];
+    loop {
+        let mut fds = [
+            watch(listener.as_raw_fd(), libc::POLLIN),
+            watch(
+                pty.file().as_raw_fd(),
+                libc::POLLIN | if pending.is_empty() { 0 } else { libc::POLLOUT },
+            ),
+            watch(client.as_ref().map_or(-1, AsRawFd::as_raw_fd), libc::POLLIN),
+        ];
+        // All descriptors remain open throughout poll. The helper has one thread.
+        let result = unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as _,
+                if client.is_some() { -1 } else { 1000 },
+            )
+        };
+        if result < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if client.is_none()
+            && detached.elapsed() > if keep { IDLE } else { Duration::from_secs(10) }
+        {
+            break;
+        }
+        if fds[2].revents != 0 {
+            let c = client.as_mut().unwrap();
+            match read_client_msg(c) {
+                Err(_) => {
+                    client = None;
+                    detached = Instant::now();
+                    if !keep {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::Close) => break,
+                Ok(ClientMsg::Input(bytes)) => pending.extend(bytes),
+                Ok(ClientMsg::Resize(size)) => pty.on_resize(size),
+                Ok(ClientMsg::Keep(value)) => keep = value,
+            }
+        }
+        if fds[0].revents != 0 {
+            let (mut c, _) = listener.accept()?;
+            c.set_read_timeout(Some(Duration::from_secs(3)))?;
+            c.set_write_timeout(Some(Duration::from_secs(5)))?;
+            if client.is_some() {
+                let _ = c.write_all(&[0]);
+                continue;
+            }
+            let data = history.make_contiguous();
+            if c.write_all(&[1])
+                .and_then(|_| c.write_all(&(data.len() as u32).to_be_bytes()))
+                .and_then(|_| c.write_all(data))
+                .is_ok()
+            {
+                client = Some(c);
+            }
+        }
+        if fds[1].revents & libc::POLLOUT != 0 {
+            match pty.file().write(pending.as_slices().0) {
+                Ok(n) => {
+                    pending.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let n = match pty.file().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+            };
+            history.drain(..(history.len() + n).saturating_sub(REPLAY));
+            history.extend(&buf[..n]);
+            if let Some(c) = client.as_mut()
+                && c.write_all(&buf[..n]).is_err()
+            {
+                client = None;
+                detached = Instant::now();
+                if !keep {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn read_replay(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    stream.read_exact(&mut len)?;
+    let mut data = vec![0; (u32::from_be_bytes(len) as usize).min(REPLAY)];
+    stream.read_exact(&mut data)?;
+    Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_messages_decode_and_reject_truncated_frames() {
+        let mut cursor = io::Cursor::new(vec![0u8]);
+        assert!(matches!(read_client_msg(&mut cursor), Ok(ClientMsg::Close)));
+
+        let mut input = vec![1u8, 0, 3];
+        input.extend_from_slice(b"abc");
+        let mut cursor = io::Cursor::new(input);
+        match read_client_msg(&mut cursor).unwrap() {
+            ClientMsg::Input(b) => assert_eq!(b, b"abc"),
+            _ => panic!("expected input"),
+        }
+
+        let mut resize = vec![2u8];
+        for n in [40u16, 120, 9, 22] {
+            resize.extend(n.to_be_bytes());
+        }
+        let mut cursor = io::Cursor::new(resize);
+        match read_client_msg(&mut cursor).unwrap() {
+            ClientMsg::Resize(sz) => {
+                assert_eq!((sz.num_lines, sz.num_cols, sz.cell_width, sz.cell_height), (40, 120, 9, 22));
+            }
+            _ => panic!("expected resize"),
+        }
+
+        assert!(matches!(read_client_msg(&mut io::Cursor::new([3u8])), Ok(ClientMsg::Keep(true))));
+        assert!(matches!(read_client_msg(&mut io::Cursor::new([4u8])), Ok(ClientMsg::Keep(false))));
+        assert!(read_client_msg(&mut io::Cursor::new([1u8, 0, 5, b'a'])).is_err());
+        assert!(read_client_msg(&mut io::Cursor::new([2u8, 0, 10])).is_err());
+        assert!(read_client_msg(&mut io::Cursor::new([])).is_err());
+    }
+}

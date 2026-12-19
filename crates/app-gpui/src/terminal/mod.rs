@@ -1,0 +1,1732 @@
+mod appearance;
+pub(crate) mod host;
+mod layout;
+mod links;
+pub(crate) mod restore;
+mod shell;
+mod tools;
+use crate::theme;
+use appearance::Look;
+use layout::{Divider, Layout};
+use restore::Remote;
+mod input;
+mod paint;
+mod session;
+mod settings;
+
+use crate::activity::{Activity, HideActivity};
+pub use settings::install_menu;
+use settings::{Settings, Shortcuts};
+
+use crate::{app::MySftpApp, bridge::BackendBridge};
+use alacritty_terminal::{
+    event::Event,
+    grid::Dimensions,
+    index::{Column, Point, Side},
+    selection::{Selection, SelectionType},
+    term::TermMode,
+    vte::ansi::Rgb,
+};
+use gpui::{
+    Bounds, Context, ElementInputHandler, Entity, FocusHandle, Focusable, MouseButton, Pixels,
+    StyledImage, Window, canvas, div, prelude::*, px, rgb, rgba,
+};
+use paint::MINT;
+use serde::{Deserialize, Serialize};
+use session::Session;
+use std::{path::PathBuf, sync::Arc};
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Preferences {
+    profiles: Vec<Look>,
+    selected: usize,
+    shortcuts: Shortcuts,
+    pub restore: bool,
+    quick_controls: bool,
+}
+
+struct Pane {
+    id: usize,
+    session: Session,
+    shell: shell::ShellState,
+    remote: Option<Remote>,
+    inferred_remote: Option<Remote>,
+    saved_local_profile: Option<usize>,
+    title: String,
+    exited: bool,
+    bounds: Bounds<Pixels>,
+    cursor: Bounds<Pixels>,
+    wheel: f32,
+    mouse_down: Option<MouseButton>,
+}
+
+impl Pane {
+    pub(super) fn active_remote(&self) -> Option<&Remote> {
+        self.remote.as_ref().or(self.inferred_remote.as_ref())
+    }
+    pub(super) fn active_remote_cwd(&self) -> Option<&PathBuf> {
+        self.shell.remote_cwd.as_ref().or(self.shell.cwd.as_ref())
+    }
+}
+
+struct Tab {
+    panes: Vec<Pane>,
+    active: usize,
+    layout: Layout,
+    profile: usize,
+}
+
+pub struct Workspace {
+    focus: FocusHandle,
+    bridge: Arc<std::sync::OnceLock<Arc<BackendBridge>>>,
+    files: Vec<Entity<MySftpApp>>,
+    file_index: usize,
+    activity: Option<Entity<Activity>>,
+    settings: Option<Settings>,
+    show_files: bool,
+    prefs: Preferences,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: usize,
+    marked: String,
+    search: Option<input::SearchState>,
+    error: Option<String>,
+    slider: Bounds<Pixels>,
+    sliding: bool,
+    divider: Option<Divider>,
+    maximized: bool,
+    blink_on: bool,
+    hits: Vec<tools::Hit>,
+    tool: Option<tools::Tool>,
+    tool_query: String,
+    tool_index: usize,
+    tool_prefix: String,
+    tool_regex: bool,
+    tool_case: bool,
+    paste_history: Vec<String>,
+    copy_visual: Option<SelectionType>,
+    hovered_link: Option<(usize, links::DetectedLink)>,
+    fonts: Vec<String>,
+    mono_fonts: Option<Vec<String>>,
+    cwd_changed: bool,
+}
+
+#[derive(Clone)]
+enum Action {
+    Ssh(Vec<String>, Remote, PathBuf),
+    Restart(Option<PathBuf>),
+    Profile(usize),
+    NewProfile,
+    DeleteProfile(usize),
+    Scrollback(i8),
+    Scheme,
+    Font(bool),
+    Face(bool, String),
+    Cursor,
+    Blink,
+    SolidAnsi,
+    Strength(i8),
+    Image,
+    RemoveImage,
+    Fit,
+    Mix(i8),
+    Restore,
+    Quick,
+    Maximize,
+    RemoteFiles,
+    CopyMode,
+    PromptPrev,
+    PromptNext,
+    SelectOutput,
+    Tool(tools::Tool),
+    Find,
+    Tab,
+    Select(usize),
+    Split(bool),
+    Close,
+    Files,
+    Progress,
+    Settings,
+    Toggle,
+    Blur,
+    Zoom(i8),
+    ResetZoom,
+}
+
+impl Workspace {
+    pub fn new(
+        bridge: Arc<std::sync::OnceLock<Arc<BackendBridge>>>,
+        mut prefs: Preferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let fonts = window.text_system().all_font_names();
+        theme::init_mono_font(&fonts);
+        prefs.detect_default_font_if_fresh(&fonts);
+        let mut this = Self {
+            bridge,
+            prefs,
+            focus: cx.focus_handle(),
+            files: Vec::new(),
+            file_index: 0,
+            activity: None,
+            settings: None,
+            show_files: false,
+            tabs: vec![],
+            active: 0,
+            next_id: 0,
+            marked: String::new(),
+            search: None,
+            error: None,
+            slider: Bounds::default(),
+            sliding: false,
+            divider: None,
+            maximized: false,
+            blink_on: true,
+            hits: vec![],
+            tool: None,
+            tool_query: String::new(),
+            tool_index: 0,
+            tool_prefix: String::new(),
+            tool_regex: false,
+            tool_case: false,
+            paste_history: Vec::new(),
+            copy_visual: None,
+            hovered_link: None,
+            cwd_changed: false,
+            fonts,
+            mono_fonts: None,
+        };
+        if this.prefs.restore {
+            this.restore_tabs(cx);
+        }
+        if this.tabs.is_empty() {
+            this.action(Action::Tab, window, cx);
+        } else {
+            this.focus_page(window, cx);
+            this.checkpoint(window);
+        }
+        this.prefs.apply(window);
+        cx.observe_window_bounds(window, |s, w, cx| {
+            s.checkpoint(w);
+            cx.notify();
+        })
+        .detach();
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(550))
+                    .await;
+                if this
+                    .update(cx, |s, cx| {
+                        if !s.show_files && s.prefs.blink {
+                            s.blink_on = !s.blink_on;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        this
+    }
+
+    fn current(&self) -> Option<&Pane> {
+        let tab = self.tabs.get(self.active)?;
+        tab.panes.get(tab.active)
+    }
+
+    fn open_pane(
+        &mut self,
+        action: &Action,
+        restore: Option<&restore::SavedPane>,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<Pane> {
+        let (args, remote, cwd) = match action {
+            Action::Ssh(args, remote, dir) => (
+                Some(args.as_slice()),
+                Some(remote.clone()),
+                Some(dir.clone()),
+            ),
+            Action::Restart(dir) => (None, None, dir.clone()),
+            _ if restore.is_some() => {
+                let p = restore.unwrap();
+                (None, p.remote.clone(), p.cwd.clone())
+            }
+            _ => (
+                None,
+                None,
+                self.current()
+                    .filter(|p| p.remote.is_none())
+                    .and_then(|p| p.shell.cwd.clone())
+                    .filter(|d| d.is_dir()),
+            ),
+        };
+        let launch = shell::launch(args, cwd.clone())?;
+        let title = remote
+            .as_ref()
+            .map(|r| r.nickname.clone())
+            .unwrap_or_else(|| {
+                launch
+                    .program
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("shell")
+                    .to_owned()
+            });
+        let initial_title = title.clone();
+        let scrollback = self.prefs.scrollback;
+        let (session, mut rx) =
+            Session::start(launch, restore.map(|p| p.id), self.prefs.restore, scrollback)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.recv().await {
+                let Ok(alive) = this.update(cx, |s, cx| {
+                    let Some((tab_idx, pane_idx)) = s.tabs.iter().enumerate().find_map(|(ti, tab)| {
+                        tab.panes
+                            .iter()
+                            .position(|p| p.id == id)
+                            .map(|pi| (ti, pi))
+                    }) else {
+                        return false;
+                    };
+                    let mut notify_done: Option<(String, i32, std::time::Duration)> = None;
+                    let mut auto_profile: Option<usize> = None;
+                    let mut restore_profile: Option<usize> = None;
+                    let profile_idx = s.tabs[tab_idx].profile.min(s.prefs.profiles.len() - 1);
+                    for event in std::iter::once(event)
+                        .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(255))
+                    {
+                        match event {
+                            Event::Title(t) => {
+                                let (cursor_line, topmost) = {
+                                    let p = &s.tabs[tab_idx].panes[pane_idx];
+                                    let term = p.session.term.lock();
+                                    (term.grid().cursor.point.line.0, term.topmost_line().0)
+                                };
+                                let delta = s.tabs[tab_idx].panes[pane_idx].session.take_scrolled();
+                                let observed = {
+                                    let p = &mut s.tabs[tab_idx].panes[pane_idx];
+                                    p.shell.shift_lines(delta, topmost);
+                                    p.shell.observe(&t)
+                                };
+                                match observed {
+                                    Some(shell::ShellEvent::Cmd(cmd)) => {
+                                        let p = &mut s.tabs[tab_idx].panes[pane_idx];
+                                        p.shell.mark_command(cursor_line, cmd.clone());
+                                        if p.remote.is_none()
+                                            && let Some(parsed) = shell::parse_ssh_command(&cmd)
+                                        {
+                                            let remote = resolve_ssh_remote(
+                                                &parsed,
+                                                s.bridge.get().map(Arc::as_ref),
+                                            );
+                                            let host_name = remote.host.clone();
+                                            p.inferred_remote = Some(remote);
+                                            if p.saved_local_profile.is_none() {
+                                                p.saved_local_profile = Some(profile_idx);
+                                            }
+                                            auto_profile = Some(
+                                                s.prefs
+                                                    .matching_profile(Some(&host_name), None)
+                                                    .unwrap_or_else(|| s.prefs.remote_default_index()),
+                                            );
+                                        }
+                                    }
+                                    Some(shell::ShellEvent::Host { user, host }) => {
+                                        let p = &mut s.tabs[tab_idx].panes[pane_idx];
+                                        let local = shell::local_hostname();
+                                        if !local.is_empty() && host != local {
+                                            if p.remote.is_none() {
+                                                let parsed = shell::ParsedSsh {
+                                                    user: (!user.is_empty()).then_some(user),
+                                                    host: host.clone(),
+                                                    port: None,
+                                                };
+                                                p.inferred_remote = Some(resolve_ssh_remote(
+                                                    &parsed,
+                                                    s.bridge.get().map(Arc::as_ref),
+                                                ));
+                                                if p.saved_local_profile.is_none() {
+                                                    p.saved_local_profile = Some(profile_idx);
+                                                }
+                                            }
+                                            if let Some(m) =
+                                                s.prefs.matching_profile(Some(&host), None)
+                                            {
+                                                auto_profile = Some(m);
+                                            }
+                                        } else if p.remote.is_none() {
+                                            p.inferred_remote = None;
+                                            p.shell.remote_cwd = None;
+                                            restore_profile = p.saved_local_profile.take();
+                                        }
+                                    }
+                                    Some(shell::ShellEvent::Prompt { status, cwd }) => {
+                                        s.cwd_changed = true;
+                                        let p = &mut s.tabs[tab_idx].panes[pane_idx];
+                                        p.shell.mark_prompt(cursor_line, status, cwd.clone());
+                                        if let Some(fin) = p.shell.last_finished.take() {
+                                            notify_done = Some(fin);
+                                        }
+                                        let active_host = p.active_remote().map(|r| r.host.clone());
+                                        let matched = s
+                                            .prefs
+                                            .matching_profile(active_host.as_deref(), Some(&cwd));
+                                        if matched.is_some() {
+                                            auto_profile = matched;
+                                        }
+                                    }
+                                    None if !t.starts_with("MySftp/") => {
+                                        s.tabs[tab_idx].panes[pane_idx].title =
+                                            t.chars().filter(|c| !c.is_control()).take(80).collect();
+                                    }
+                                    None => {}
+                                }
+                            }
+                            Event::ResetTitle => {
+                                s.tabs[tab_idx].panes[pane_idx].title = title.clone()
+                            }
+                            Event::Exit | Event::ChildExit(_) => {
+                                s.tabs[tab_idx].panes[pane_idx].exited = true
+                            }
+                            Event::PtyWrite(t) => s.tabs[tab_idx].panes[pane_idx].session.send(t),
+                            Event::TextAreaSizeRequest(reply) => {
+                                let p = &s.tabs[tab_idx].panes[pane_idx];
+                                p.session.send(reply(p.session.size))
+                            }
+                            Event::ColorRequest(i, reply) => {
+                                let look = &s.prefs.profiles[profile_idx];
+                                let [_, r, g, b] = paint::palette_for(i, look).to_be_bytes();
+                                s.tabs[tab_idx].panes[pane_idx]
+                                    .session
+                                    .send(reply(Rgb { r, g, b }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(next_prof) = auto_profile.or(restore_profile)
+                        && next_prof < s.prefs.profiles.len()
+                        && s.tabs[tab_idx].profile != next_prof
+                    {
+                        s.tabs[tab_idx].profile = next_prof;
+                        if tab_idx == s.active {
+                            s.prefs.selected = next_prof;
+                        }
+                    }
+                    if let Some((cmd, code, dur)) = notify_done {
+                        let msg = format!(
+                            "命令已完成 (退出码 {code} · {}s): {cmd}",
+                            dur.as_secs()
+                        );
+                        s.error = Some(msg.clone());
+                        send_macos_notification("MySftp", &msg);
+                    }
+                    if !s.show_files && tab_idx == s.active {
+                        cx.notify();
+                    }
+                    true
+                }) else {
+                    break;
+                };
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Ok(Pane {
+            id,
+            session,
+            title: initial_title,
+            remote,
+            inferred_remote: None,
+            saved_local_profile: None,
+            shell: shell::ShellState {
+                cwd,
+                ..Default::default()
+            },
+            exited: false,
+            bounds: Bounds::default(),
+            cursor: Bounds::default(),
+            wheel: 0.,
+            mouse_down: None,
+        })
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = self.prefs.save() {
+            self.error = Some(format!("无法保存终端设置 · {e}"));
+        }
+    }
+
+    fn backend(&mut self, cx: &mut Context<Self>) -> Option<Arc<BackendBridge>> {
+        if let Some(bridge) = self.bridge.get() {
+            return Some(bridge.clone());
+        }
+        match BackendBridge::new() {
+            Ok(bridge) => {
+                let _ = self.bridge.set(bridge.clone());
+                Some(bridge)
+            }
+            Err(e) => {
+                self.error = Some(format!("文件传输初始化失败 · {e}"));
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    pub(super) fn record_paste(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.paste_history.retain(|item| item != text);
+        self.paste_history.push(text.to_owned());
+        if self.paste_history.len() > 50 {
+            self.paste_history.remove(0);
+        }
+    }
+
+    pub(super) fn open_link(
+        &mut self,
+        target: links::LinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            links::LinkTarget::Url(url) => cx.open_url(&url),
+            links::LinkTarget::LocalPath { path, .. } => {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg(&path)
+                    .spawn();
+            }
+            links::LinkTarget::RemotePath(rp) => {
+                self.open_remote_path_in_files(rp, window, cx);
+            }
+        }
+    }
+
+    fn open_remote_path_in_files(
+        &mut self,
+        remote_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = self.current() else {
+            return;
+        };
+        let Some(remote) = p.active_remote().cloned() else {
+            self.error = Some("请先连接或进入 SSH 终端".into());
+            return;
+        };
+        let dir = if remote_path.ends_with('/') {
+            remote_path
+        } else {
+            let last = remote_path.rsplit('/').next().unwrap_or("");
+            if last.contains('.') {
+                let parent = std::path::Path::new(&remote_path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "/".into());
+                if parent.is_empty() { "/".into() } else { parent }
+            } else {
+                remote_path
+            }
+        };
+        let Some(bridge) = self.backend(cx) else {
+            return;
+        };
+        let mut profile = remote.profile(&bridge);
+        profile.default_path = Some(dir);
+        self.add_file_tab(window, cx);
+        self.files[self.file_index].update(cx, |file, cx| file.connect_profile(profile, cx));
+        self.show_files = true;
+        self.focus_page(window, cx);
+    }
+
+    fn drop_files_on_pane(
+        &mut self,
+        pane_idx: usize,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let Some(pane) = tab.panes.get(pane_idx) else {
+            return;
+        };
+        if let Some(remote) = pane.active_remote().cloned() {
+            let cwd = pane
+                .active_remote_cwd()
+                .map(|d| d.to_string_lossy().into_owned());
+            let files_vec = paths.to_vec();
+            if let Some(idx) = self
+                .files
+                .iter()
+                .position(|f| f.read(cx).matches_remote(&remote.host, remote.port, remote.username.as_deref()))
+            {
+                self.file_index = idx;
+                self.show_files = true;
+                self.files[idx].update(cx, |file, cx| file.upload_local_paths(files_vec, cx));
+                self.ensure_activity(Some(false), cx);
+                self.focus_page(window, cx);
+                return;
+            }
+            let Some(bridge) = self.backend(cx) else {
+                return;
+            };
+            let mut profile = remote.profile(&bridge);
+            if let Some(d) = cwd {
+                profile.default_path = Some(d);
+            }
+            self.add_file_tab(window, cx);
+            self.files[self.file_index].update(cx, |file, cx| {
+                file.queue_uploads(files_vec);
+                file.connect_profile(profile, cx);
+            });
+            self.show_files = true;
+            self.ensure_activity(Some(false), cx);
+            self.focus_page(window, cx);
+        } else {
+            let mut joined = paths
+                .iter()
+                .map(|p| core_model::shell_quote_str(&p.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            joined.push(' ');
+            pane.session.paste(&joined);
+        }
+    }
+
+    fn ensure_activity(&mut self, mounts_view: Option<bool>, cx: &mut Context<Self>) {
+        if self.activity.is_none() {
+            let Some(bridge) = self.backend(cx) else {
+                return;
+            };
+            let panel = cx.new(|cx| Activity::new(bridge, cx));
+            cx.subscribe(&panel, |s, _, _: &HideActivity, cx| {
+                s.activity = None;
+                s.sync_activity(cx);
+                cx.notify();
+            })
+            .detach();
+            self.activity = Some(panel);
+        }
+        if let (Some(panel), Some(mv)) = (&self.activity, mounts_view) {
+            panel.update(cx, |p, cx| {
+                p.show_tab(mv);
+                cx.notify();
+            });
+        }
+        self.sync_activity(cx);
+        cx.notify();
+    }
+
+    fn add_file_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bridge) = self.backend(cx) else {
+            return;
+        };
+        let file = cx.new(|cx| MySftpApp::new(bridge, window, cx));
+        cx.subscribe_in(
+            &file,
+            window,
+            |s, _, event: &crate::app::OpenSshTerminal, w, cx| {
+                s.action(
+                    Action::Ssh(
+                        event.0.clone(),
+                        Remote::from_profile(&event.1),
+                        event.2.as_str().into(),
+                    ),
+                    w,
+                    cx,
+                );
+            },
+        )
+        .detach();
+        cx.subscribe(&file, |s, _, event: &crate::app::ShowActivity, cx| {
+            s.ensure_activity(Some(event.mounts_view), cx);
+        })
+        .detach();
+        cx.observe(&file, |s, _, cx| {
+            if s.show_files {
+                cx.notify()
+            }
+        })
+        .detach();
+        self.file_index = self.files.len();
+        self.files.push(file);
+    }
+
+    fn sync_activity(&self, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.activity {
+            panel.update(cx, |p, cx| {
+                p.docked = self.show_files;
+                cx.notify()
+            });
+        }
+        if self.show_files {
+            self.files[self.file_index].update(cx, |file, cx| {
+                file.drawer = self.activity.as_ref().map(Entity::downgrade);
+                cx.notify();
+            });
+        }
+    }
+
+    fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_activity(cx);
+        if self.show_files && self.settings.is_none() {
+            window.focus(&self.files[self.file_index].read(cx).focus_handle(cx), cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.search = None;
+        self.marked.clear();
+        self.tool = None;
+        self.divider = None;
+        let changed = matches!(
+            action,
+            Action::Toggle
+                | Action::Blur
+                | Action::Zoom(_)
+                | Action::ResetZoom
+                | Action::Profile(_)
+                | Action::NewProfile
+                | Action::DeleteProfile(_)
+                | Action::Scrollback(_)
+                | Action::Scheme
+                | Action::Face(..)
+                | Action::Cursor
+                | Action::Blink
+                | Action::SolidAnsi
+                | Action::Strength(_)
+                | Action::RemoveImage
+                | Action::Mix(_)
+                | Action::Fit
+                | Action::Restore
+                | Action::Quick
+        );
+        match action {
+            Action::Profile(index) => {
+                let idx = index.min(self.prefs.profiles.len() - 1);
+                self.prefs.selected = idx;
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.profile = idx;
+                }
+            }
+            Action::NewProfile => {
+                let idx = self.prefs.add_profile();
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.profile = idx;
+                }
+            }
+            Action::DeleteProfile(idx) => {
+                if self.prefs.remove_profile(idx) {
+                    for tab in &mut self.tabs {
+                        if tab.profile == idx {
+                            tab.profile = 0;
+                        } else if tab.profile > idx {
+                            tab.profile -= 1;
+                        }
+                    }
+                }
+            }
+            Action::Scrollback(dir) => {
+                let steps = appearance::SCROLLBACK_STEPS;
+                let cur = self.prefs.scrollback;
+                let pos = steps.iter().position(|&v| v >= cur).unwrap_or(steps.len() - 1);
+                let next_pos = (pos as isize + dir as isize).clamp(0, steps.len() as isize - 1) as usize;
+                let new_val = steps[next_pos];
+                self.prefs.scrollback = new_val;
+                let sel_prof = self.prefs.selected;
+                for tab in &self.tabs {
+                    if tab.profile == sel_prof {
+                        for p in &tab.panes {
+                            p.session.set_scrollback(new_val);
+                        }
+                    }
+                }
+            }
+            Action::Scheme => {
+                self.prefs.scheme = (self.prefs.scheme + 1) % appearance::SCHEMES.len()
+            }
+            Action::Font(alt) => {
+                if self.mono_fonts.is_none() {
+                    let fonts = window.text_system();
+                    let list = self
+                        .fonts
+                        .iter()
+                        .filter(|name| {
+                            let face = fonts.resolve_font(&gpui::font((*name).clone()));
+                            let wi = fonts.advance(face, px(14.), 'i').map(|s| f32::from(s.width));
+                            let ww = fonts.advance(face, px(14.), 'W').map(|s| f32::from(s.width));
+                            matches!((wi, ww), (Ok(a), Ok(b)) if (a - b).abs() < 0.5 && a > 0.)
+                        })
+                        .cloned()
+                        .collect();
+                    self.mono_fonts = Some(list);
+                }
+                if let Some(settings) = &mut self.settings {
+                    settings.font = Some(alt);
+                    settings.font_query.clear();
+                    settings.editing_field = None;
+                }
+            }
+            Action::Face(alt, ref name) => {
+                if alt {
+                    self.prefs.alternate = name.clone()
+                } else {
+                    self.prefs.font = name.clone()
+                }
+                if let Some(settings) = &mut self.settings {
+                    settings.font = None;
+                    settings.font_query.clear();
+                }
+            }
+            Action::CopyMode => {
+                self.settings = None;
+                self.copy_visual = None;
+                if let Some(p) = self.current() {
+                    let mut term = p.session.term.lock();
+                    term.toggle_vi_mode();
+                    if !term.mode().contains(TermMode::VI) {
+                        term.selection = None;
+                    }
+                }
+            }
+            Action::PromptPrev | Action::PromptNext => {
+                let prev = matches!(action, Action::PromptPrev);
+                if let Some(p) = self.current() {
+                    let mut term = p.session.term.lock();
+                    let offset = term.grid().display_offset() as i32;
+                    let anchor = if prev { -offset } else { -offset + 1 };
+                    let target = if prev {
+                        p.shell.prev_prompt(anchor)
+                    } else {
+                        p.shell.next_prompt(anchor)
+                    };
+                    if let Some(line) = target {
+                        term.scroll_to_point(Point::new(alacritty_terminal::index::Line(line), Column(0)));
+                    } else {
+                        drop(term);
+                        self.error = Some(if prev { "没有更早的提示符" } else { "没有更晚的提示符" }.into());
+                    }
+                }
+            }
+            Action::SelectOutput => {
+                if let Some(p) = self.current() {
+                    let mut term = p.session.term.lock();
+                    let around = term.grid().cursor.point.line.0;
+                    let bottom = term.bottommost_line().0;
+                    if let Some((start, end)) = p.shell.output_range(around, bottom) {
+                        let mut sel = Selection::new(
+                            SelectionType::Lines,
+                            Point::new(alacritty_terminal::index::Line(start), Column(0)),
+                            Side::Left,
+                        );
+                        sel.update(
+                            Point::new(alacritty_terminal::index::Line(end), term.last_column()),
+                            Side::Right,
+                        );
+                        term.selection = Some(sel);
+                        term.scroll_to_point(Point::new(alacritty_terminal::index::Line(start), Column(0)));
+                    } else {
+                        drop(term);
+                        self.error = Some("当前尚无可用的命令输出标记".into());
+                    }
+                }
+            }
+            Action::Cursor => self.prefs.cursor = (self.prefs.cursor + 1) % 4,
+            Action::Blink => {
+                self.blink_on = true;
+                self.prefs.blink = !self.prefs.blink;
+            }
+            Action::SolidAnsi => self.prefs.solid_ansi = !self.prefs.solid_ansi,
+            Action::Strength(d) => {
+                self.prefs.blur_strength =
+                    self.prefs.blur_strength.saturating_add_signed(d).min(100);
+                self.prefs.blur = self.prefs.blur_strength > 0;
+            }
+            Action::Image => self.pick_image(cx),
+            Action::RemoveImage => self.prefs.image = None,
+            Action::Fit => self.prefs.fit = (self.prefs.fit + 1) % 3,
+            Action::Mix(d) => {
+                self.prefs.opacity = self.prefs.opacity.saturating_add_signed(d).min(100)
+            }
+            Action::Restore => self.toggle_restore(),
+            Action::Quick => self.prefs.quick_controls = !self.prefs.quick_controls,
+            Action::Maximize => {
+                self.maximized = !self.maximized;
+                self.settings = None;
+                self.show_files = false;
+            }
+            Action::Tool(tool) => {
+                self.start_tool(tool);
+                self.settings = None;
+            }
+            Action::RemoteFiles => {
+                if let Some(p) = self.current()
+                    && let Some(remote) = p.active_remote().cloned()
+                {
+                    let dir = p
+                        .active_remote_cwd()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".into());
+                    let Some(bridge) = self.backend(cx) else {
+                        return;
+                    };
+                    let mut profile = remote.profile(&bridge);
+                    profile.default_path = Some(dir);
+                    self.add_file_tab(window, cx);
+                    self.files[self.file_index]
+                        .update(cx, |file, cx| file.connect_profile(profile, cx));
+                    self.show_files = true;
+                } else {
+                    self.error = Some("请先从 SFTP 标签打开或手动运行 SSH".into())
+                }
+            }
+            Action::Settings => {
+                if self.settings.take().is_none() {
+                    self.settings = Some(Settings::default());
+                } else if self.sliding {
+                    self.sliding = false;
+                    self.save();
+                }
+            }
+            Action::Progress => {
+                if self.activity.take().is_some() {
+                    self.sync_activity(cx);
+                    cx.notify();
+                } else {
+                    self.ensure_activity(None, cx);
+                }
+                return;
+            }
+            Action::Files => {
+                if self.files.is_empty() {
+                    self.add_file_tab(window, cx);
+                }
+                self.show_files = !self.show_files && !self.files.is_empty();
+                if !self.show_files && self.tabs.is_empty() {
+                    self.action(Action::Tab, window, cx);
+                    return;
+                }
+            }
+            Action::Tab if self.show_files => self.add_file_tab(window, cx),
+            Action::Select(n) if self.show_files => {
+                if n < self.files.len() {
+                    self.file_index = n;
+                }
+            }
+            Action::Close if self.show_files => {
+                self.files.remove(self.file_index);
+                self.file_index = self.file_index.min(self.files.len().saturating_sub(1));
+                self.show_files = !self.files.is_empty();
+                if !self.show_files && self.tabs.is_empty() {
+                    self.action(Action::Tab, window, cx);
+                    return;
+                }
+            }
+            Action::Find => self.search = Some(input::SearchState::default()),
+            Action::Tab | Action::Restart(_) | Action::Ssh(..) | Action::Split(_) => {
+                match self.open_pane(&action, None, cx) {
+                    Ok(pane) => {
+                        self.maximized = false;
+                        self.show_files = false;
+                        self.settings = None;
+                        if let Action::Split(stacked) = action
+                            && !self.tabs.is_empty()
+                        {
+                            let tab = &mut self.tabs[self.active];
+                            tab.layout.split(tab.active, tab.panes.len(), stacked);
+                            tab.active = tab.panes.len();
+                            tab.panes.push(pane);
+                        } else {
+                            self.active = self.tabs.len();
+                            let pane_is_remote = pane.remote.is_some();
+                            self.tabs.push(Tab {
+                                panes: vec![pane],
+                                active: 0,
+                                layout: Layout::Pane(0),
+                                profile: if pane_is_remote {
+                                    self.prefs.remote_default_index()
+                                } else {
+                                    self.prefs.selected.min(self.prefs.profiles.len() - 1)
+                                },
+                            });
+                        }
+                    }
+                    Err(e) => self.error = Some(format!("Shell 启动失败 · {e}")),
+                }
+            }
+            Action::Select(n) => {
+                if n < self.tabs.len() {
+                    self.maximized = false;
+                    self.active = n;
+                }
+            }
+            Action::Close => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    self.maximized = false;
+                    tab.panes.remove(tab.active).session.close();
+                    tab.layout = tab
+                        .layout
+                        .clone()
+                        .remove(tab.active)
+                        .unwrap_or(Layout::Pane(0));
+                    if tab.panes.is_empty() {
+                        self.tabs.remove(self.active);
+                        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                    } else {
+                        tab.active = tab.active.min(tab.panes.len() - 1);
+                    }
+                }
+                if self.tabs.is_empty() {
+                    self.checkpoint(window);
+                    if !self.files.is_empty() {
+                        self.show_files = true;
+                        self.focus_page(window, cx);
+                        return;
+                    }
+                    window.remove_window();
+                    return;
+                }
+            }
+            Action::Toggle => {
+                if self.prefs.transparency == 0 {
+                    self.prefs.transparency = 22;
+                    self.prefs.opaque = false;
+                } else {
+                    self.prefs.opaque = !self.prefs.opaque;
+                }
+            }
+            Action::Blur => {
+                self.prefs.blur = !self.prefs.blur;
+                if self.prefs.blur_strength == 0 {
+                    self.prefs.blur_strength = 80;
+                }
+            }
+            Action::Zoom(d) => {
+                self.prefs.font_size = self.prefs.font_size.saturating_add_signed(d).clamp(10, 32)
+            }
+            Action::ResetZoom => self.prefs.font_size = 15,
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.prefs.selected = tab.profile
+        }
+        self.prefs.apply(window);
+        if changed {
+            self.save();
+        }
+        self.checkpoint(window);
+        self.focus_page(window, cx);
+    }
+
+    fn button<L: Into<gpui::SharedString>>(
+        &self,
+        id: &'static str,
+        label: L,
+        active: bool,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<L> {
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(8.))
+            .h(px(26.))
+            .when(matches!(id, "new" | "close"), |d| {
+                d.px(px(0.)).w(px(24.)).justify_center()
+            })
+            .when(id == "files" || active, |d| {
+                d.border_1().border_color(gpui::rgba(0x22d3ee66))
+            })
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(rgb(if active || id == "files" {
+                MINT
+            } else {
+                0xc4ccdc
+            }))
+            .when(active, |d| d.bg(rgba(0x22d3ee18)))
+            .hover(|d| d.bg(rgba(0x213048ff)))
+            .child(label.into())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    s.action(action.clone(), w, cx)
+                }),
+            )
+    }
+
+    fn set_slider(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs.transparency =
+            (((x - self.slider.left()) / self.slider.size.width).clamp(0., 1.) * 100.).round()
+                as u8;
+        self.prefs.opaque = false;
+        self.prefs.apply(window);
+        cx.notify();
+    }
+
+    fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut tabs = div()
+            .id("sessions")
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap(px(4.))
+            .overflow_x_scroll();
+        let count = if self.show_files {
+            self.files.len()
+        } else {
+            self.tabs.len()
+        };
+        for i in 0..count {
+            let (active, title) = if self.show_files {
+                (i == self.file_index, self.files[i].read(cx).tab_title())
+            } else {
+                let tab = &self.tabs[i];
+                let pane = &tab.panes[tab.active];
+                (
+                    i == self.active,
+                    if pane.exited {
+                        "已退出".into()
+                    } else {
+                        pane.title.clone()
+                    },
+                )
+            };
+            tabs = tabs.child(
+                div()
+                    .id(("tab", i))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .h(px(26.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(rgba(0x22d3ee59))
+                    })
+                    .hover(|d| d.bg(rgba(0x213048ff)))
+                    .when(!self.show_files, |d| {
+                        d.child(theme::dot(!self.tabs[i].panes[self.tabs[i].active].exited))
+                    })
+                    .child(
+                        div()
+                            .text_color(rgb(if active { MINT } else { 0x8792a7 }))
+                            .child(format!("{}", i + 1)),
+                    )
+                    .child(div().max_w(px(150.)).truncate().child(title))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.action(Action::Select(i), w, cx)
+                        }),
+                    ),
+            );
+        }
+        div()
+            .h(px(38.))
+            .pl(px(76.))
+            .pr(px(10.))
+            .gap(px(4.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(theme::bg_surface())
+            .border_b_1()
+            .border_color(theme::border())
+            .text_size(px(13.))
+            .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+            .child(tabs)
+            .child(self.button("new", "＋", false, Action::Tab, cx))
+            .child(self.button("close", "×", false, Action::Close, cx))
+            .child(div().flex_1().min_w(px(8.)))
+            .when(
+                !self.show_files
+                    && self.prefs.quick_controls
+                    && self.settings.is_none()
+                    && window.viewport_size().width > px(1000.),
+                |d| {
+                    d.child(self.button("side", "左右分屏", false, Action::Split(false), cx))
+                        .child(self.button("stack", "上下分屏", false, Action::Split(true), cx))
+                        .child(
+                            div()
+                                .h(px(16.))
+                                .w(px(1.))
+                                .mx(px(4.))
+                                .bg(theme::border_strong()),
+                        )
+                        .child(self.button(
+                            "toggle",
+                            "透明",
+                            self.prefs.percent() > 0,
+                            Action::Toggle,
+                            cx,
+                        ))
+                        .child(self.slider_view(104., cx))
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .ml(px(5.))
+                                .text_size(px(11.))
+                                .font_family("Menlo")
+                                .text_color(theme::accent_cyan())
+                                .child(format!("{}%", self.prefs.percent())),
+                        )
+                        .child(self.button("blur", "磨砂", self.prefs.blur, Action::Blur, cx))
+                },
+            )
+            .when(
+                !self.show_files && self.current().is_some_and(|p| p.active_remote().is_some()),
+                |d| {
+                    d.child(self.button(
+                        "integrate",
+                        "目录联动",
+                        false,
+                        Action::Tool(tools::Tool::Integrate),
+                        cx,
+                    ))
+                    .child(self.button(
+                        "remote-files",
+                        "当前目录",
+                        false,
+                        Action::RemoteFiles,
+                        cx,
+                    ))
+                },
+            )
+            .when(self.bridge.get().is_some(), |d| {
+                d.child(self.button(
+                    "progress",
+                    "传输进度",
+                    self.activity.is_some(),
+                    Action::Progress,
+                    cx,
+                ))
+            })
+            .child(self.button(
+                "files",
+                if self.show_files {
+                    "返回终端"
+                } else {
+                    "文件传输"
+                },
+                self.show_files,
+                Action::Files,
+                cx,
+            ))
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.cwd_changed) {
+            self.checkpoint(window);
+        }
+        let mut root = div()
+            .id("workspace")
+            .relative()
+            .on_action(cx.listener(|s, _: &settings::ShowSettings, w, cx| {
+                if s.settings.is_none() {
+                    s.action(Action::Settings, w, cx)
+                }
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .font_family(".SystemUIFont")
+            .text_color(rgb(0xe5ebf7))
+            .capture_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(|s, e: &gpui::MouseMoveEvent, w, cx| {
+                if let Some(divider) = &s.divider {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        s.tabs[s.active].layout.resize(divider, e.position);
+                        cx.notify();
+                    } else {
+                        s.divider = None;
+                    }
+                }
+                if s.sliding {
+                    s.set_slider(e.position.x, w, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, w, _| {
+                    if s.divider.take().is_some() {
+                        s.checkpoint(w);
+                    }
+                    if s.sliding {
+                        s.sliding = false;
+                        s.save();
+                    }
+                }),
+            )
+            .child(self.toolbar(window, cx));
+        if self.show_files {
+            root = root.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.files[self.file_index].clone()),
+            );
+        } else {
+            root = root.child(self.terminal_view(window, cx));
+        }
+        if let Some(panel) = &self.activity
+            && self.settings.is_none()
+            && !self.show_files
+        {
+            root = root.child(panel.clone());
+        }
+        if let Some(tool) = self.tool {
+            root = root.child(self.tool_view(tool, cx));
+        }
+        if let Some(settings) = &self.settings {
+            root = root.child(self.settings_view(settings, window, cx));
+        }
+        root
+    }
+}
+
+impl Workspace {
+    fn terminal_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut root = div().flex().flex_col().min_h_0().flex_1();
+        let mut panes = div()
+            .flex_1()
+            .relative()
+            .overflow_hidden()
+            .min_h_0()
+            .bg(self.prefs.background());
+        if let Some(path) = &self.prefs.image {
+            let fit = match self.prefs.fit {
+                1 => gpui::ObjectFit::Contain,
+                2 => gpui::ObjectFit::Fill,
+                _ => gpui::ObjectFit::Cover,
+            };
+            panes = panes.child(
+                gpui::img(path.clone())
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(fit)
+                    .opacity(self.prefs.opacity as f32 / 100.),
+            );
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            let area = Bounds::new(
+                gpui::point(px(0.), px(38.)),
+                gpui::size(
+                    window.viewport_size().width,
+                    window.viewport_size().height - px(66.),
+                ),
+            );
+            let (mut rects, mut bars) = (Vec::new(), Vec::new());
+            if self.maximized {
+                rects.push((tab.active, area));
+            } else {
+                tab.layout
+                    .arrange(area, &mut Vec::new(), &mut rects, &mut bars);
+            }
+            for (i, b) in rects {
+                let view = cx.entity();
+                let focused = i == tab.active;
+                let pane = div()
+                    .id(("pane", i))
+                    .absolute()
+                    .left(b.left())
+                    .top(b.top() - px(38.))
+                    .w(b.size.width)
+                    .h(b.size.height)
+                    .overflow_hidden()
+                    .p(px(10.))
+                    .cursor_text()
+                    .when(
+                        self.hovered_link
+                            .as_ref()
+                            .is_some_and(|(pid, _)| *pid == tab.panes[i].id),
+                        |d| d.cursor_pointer(),
+                    )
+                    .drag_over::<gpui::ExternalPaths>(|s, _, _, _| {
+                        s.border_2().border_color(theme::accent_cyan())
+                    })
+                    .on_drop(cx.listener(move |s, paths: &gpui::ExternalPaths, w, cx| {
+                        s.drop_files_on_pane(i, paths.paths(), w, cx);
+                    }))
+                    .when(tab.panes.len() > 1 && !self.maximized, |d| {
+                        d.rounded(px(7.)).border_1().border_color(if focused {
+                            theme::border_glow()
+                        } else {
+                            theme::border()
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e, w, cx| s.select(i, e, w, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, e, w, cx| s.select(i, e, w, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |s, e, w, cx| s.select(i, e, w, cx)),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |s, e, _, _| s.release(i, e)),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |s, e, _, _| s.release(i, e)),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |s, e, _, _| s.release(i, e)),
+                    )
+                    .on_mouse_move(cx.listener(move |s, e, _, cx| s.drag(i, e, cx)))
+                    .on_scroll(cx.listener(move |s, e, _, cx| s.scroll(i, e, cx)))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, w, cx| {
+                                view.update(cx, |s, cx| {
+                                    if focused && s.settings.is_none() {
+                                        w.handle_input(
+                                            &s.focus,
+                                            ElementInputHandler::new(bounds, cx.entity()),
+                                            cx,
+                                        );
+                                    }
+                                    let hover_link = s
+                                        .hovered_link
+                                        .as_ref()
+                                        .filter(|(pid, _)| *pid == s.tabs[s.active].panes[i].id)
+                                        .map(|(_, l)| (l.start, l.end));
+                                    let pane = &mut s.tabs[s.active].panes[i];
+                                    pane.draw(
+                                        bounds,
+                                        &s.prefs,
+                                        s.blink_on,
+                                        focused
+                                            && !pane.exited
+                                            && w.is_window_active()
+                                            && s.settings.is_none()
+                                            && s.tool.is_none(),
+                                        if s.search.is_some() || s.tool.is_some() {
+                                            ""
+                                        } else {
+                                            &s.marked
+                                        },
+                                        hover_link,
+                                        w,
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
+                        .size_full(),
+                    );
+                panes = panes.child(pane);
+            }
+            for (n, divider) in bars.into_iter().enumerate() {
+                let b = divider.bar;
+                panes = panes.child(
+                    div()
+                        .id(("divider", n))
+                        .absolute()
+                        .left(b.left())
+                        .top(b.top() - px(38.))
+                        .w(b.size.width)
+                        .h(b.size.height)
+                        .occlude()
+                        .when(divider.stacked, |d| d.cursor_row_resize())
+                        .when(!divider.stacked, |d| d.cursor_col_resize())
+                        .hover(|d| d.bg(theme::border_glow()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, _, cx| {
+                                s.divider = Some(divider.clone());
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+        }
+        root = root.child(panes);
+        let mut status = div()
+            .h(px(28.))
+            .flex_none()
+            .px(px(12.))
+            .flex()
+            .gap(px(8.))
+            .items_center()
+            .border_t_1()
+            .border_color(theme::border())
+            .bg(theme::bg_surface())
+            .text_size(px(11.))
+            .text_color(theme::text_secondary());
+        let in_copy_mode = self
+            .current()
+            .is_some_and(|p| p.session.term.lock().mode().contains(TermMode::VI));
+        if let Some(search) = &self.search {
+            let count_txt = if search.invalid_regex {
+                "正则无效".to_owned()
+            } else if search.query.is_empty() {
+                String::new()
+            } else {
+                format!("{} 项", search.match_count)
+            };
+            let regex_on = search.regex;
+            let case_on = search.case_sensitive;
+            status = status
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .child(format!(
+                            "查找   {}{}▏     ↵ 上一处   ⇧↵ 下一处   Esc 退出",
+                            search.query, self.marked
+                        )),
+                )
+                .child(
+                    div()
+                        .id("search-regex")
+                        .flex_none()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .font_family(theme::mono_font())
+                        .text_size(px(10.))
+                        .bg(if regex_on {
+                            theme::bg_selected()
+                        } else {
+                            theme::bg_elevated().into()
+                        })
+                        .text_color(if regex_on {
+                            theme::accent_cyan()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .child(".*")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(st) = s.search.as_mut() {
+                                    st.regex = !st.regex;
+                                }
+                                s.find(false, false);
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("search-case")
+                        .flex_none()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .font_family(theme::mono_font())
+                        .text_size(px(10.))
+                        .bg(if case_on {
+                            theme::bg_selected()
+                        } else {
+                            theme::bg_elevated().into()
+                        })
+                        .text_color(if case_on {
+                            theme::accent_cyan()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .child("Aa")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(st) = s.search.as_mut() {
+                                    st.case_sensitive = !st.case_sensitive;
+                                }
+                                s.find(false, false);
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .when(!count_txt.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_color(if search.invalid_regex {
+                                theme::accent_red()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .child(count_txt),
+                    )
+                });
+        } else if let Some(hint) = self.error.clone() {
+            status = status.child(div().flex_1().truncate().child(hint));
+        } else if in_copy_mode {
+            status = status
+                .child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgba(0xf59e0b2e))
+                        .border_1()
+                        .border_color(rgba(0xf59e0b80))
+                        .text_color(theme::accent_amber())
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("复制模式"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .child("hjkl 移动 · w/b/e 词 · v/V/Ctrl+V 选择 · / 搜索 · y 复制 · Esc 退出"),
+                );
+        } else {
+            let wide = window.viewport_size().width > px(1030.);
+            for (index, name) in [
+                (0, "新建"),
+                (1, "关闭"),
+                (2, "分屏"),
+                (5, "查找"),
+                (4, "透明"),
+                (6, "文件传输"),
+            ] {
+                if !wide && matches!(index, 1 | 4 | 6) {
+                    continue;
+                }
+                let key = self.prefs.shortcuts.label(index);
+                status = status.child(theme::kbd_chip(key)).child(name);
+            }
+            let p = self.current();
+            let desc = if p.is_some_and(|p| p.exited) {
+                "Shell 已退出".into()
+            } else if self.maximized {
+                "当前分屏已放大 · ⌘↵ 还原".into()
+            } else {
+                p.and_then(|p| p.active_remote_cwd())
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            status = status.child(div().flex_1().min_w_0().text_right().truncate().child(desc));
+            if let Some(p) = p {
+                if p.shell.busy {
+                    status = status.child("运行中");
+                } else if let Some(code) = p.shell.status.filter(|c| *c != 0) {
+                    status = status.child(
+                        div()
+                            .text_color(theme::accent_red())
+                            .child(format!("退出码 {code}")),
+                    );
+                }
+            }
+        }
+        root.child(
+            status
+                .child(div().flex_none().font_family(theme::mono_font()).child(format!(
+                    "{} {} pt   ·   UTF-8",
+                    self.prefs.font, self.prefs.font_size
+                )))
+                .child(theme::dot(self.current().is_some_and(|p| !p.exited))),
+        )
+    }
+}
+
+fn resolve_ssh_remote(parsed: &shell::ParsedSsh, bridge: Option<&BackendBridge>) -> Remote {
+    if let Some(b) = bridge {
+        let bookmarks = b.list_bookmarks();
+        if let Some(bm) = bookmarks.iter().find(|p| {
+            !p.is_s3()
+                && (p.host.eq_ignore_ascii_case(&parsed.host)
+                    || p.nickname.eq_ignore_ascii_case(&parsed.host))
+                && (parsed.port.is_none() || p.port == parsed.port)
+                && (parsed.user.is_none() || p.username == parsed.user)
+        }) {
+            return Remote::from_profile(bm);
+        }
+        let hosts = b.discover_ssh_config_hosts();
+        if let Some(h) = hosts.iter().find(|h| {
+            h.alias.eq_ignore_ascii_case(&parsed.host)
+                || h.hostname
+                    .as_deref()
+                    .is_some_and(|hn| hn.eq_ignore_ascii_case(&parsed.host))
+        }) {
+            return Remote {
+                id: uuid::Uuid::new_v4(),
+                host: h.alias.clone(),
+                username: parsed.user.clone().or_else(|| h.user.clone()),
+                port: parsed.port.or(h.port),
+                nickname: h.alias.clone(),
+            };
+        }
+    }
+    Remote {
+        id: uuid::Uuid::new_v4(),
+        host: parsed.host.clone(),
+        username: parsed.user.clone(),
+        port: parsed.port,
+        nickname: parsed.host.clone(),
+    }
+}
+
+fn send_macos_notification(title: &str, body: &str) {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title));
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::WindowBackgroundAppearance;
+    #[test]
+    fn transparent_window_and_opaque_toggle() {
+        let mut p = Preferences::default();
+        assert_eq!(p.appearance(), WindowBackgroundAppearance::Transparent);
+        assert!((p.background().a - 0.78).abs() < 0.005);
+        p.blur = true;
+        assert_eq!(p.appearance(), WindowBackgroundAppearance::Blurred);
+        p.opaque = true;
+        assert_eq!(p.appearance(), WindowBackgroundAppearance::Opaque);
+        assert_eq!(p.background().a, 1.);
+        p.opaque = false;
+        p.transparency = 100;
+        assert_eq!(p.background().a, 0.);
+    }
+}

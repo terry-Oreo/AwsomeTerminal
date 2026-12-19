@@ -9,30 +9,42 @@ pub fn speed_sparkline(samples: Vec<f64>) -> impl IntoElement {
             if samples.len() < 2 {
                 return;
             }
-            let max_v = samples
-                .iter()
-                .copied()
-                .fold(1024.0_f64, f64::max);
+            let max_v = samples.iter().copied().fold(1024.0_f64, f64::max);
             let w = f32::from(bounds.size.width).max(1.0);
             let h = f32::from(bounds.size.height).max(1.0);
             let step = w / ((samples.len() - 1) as f32);
 
-            let mut stroke = PathBuilder::stroke(px(1.6));
+            let mut stroke = PathBuilder::stroke(px(1.5));
+            let mut fill = PathBuilder::fill();
+            fill.move_to(point(bounds.left(), bounds.bottom()));
             for (idx, val) in samples.iter().enumerate() {
                 let x = bounds.origin.x + px(idx as f32 * step);
                 let norm = (*val / max_v).clamp(0.0, 1.0) as f32;
                 let y = bounds.origin.y + px(h - norm * (h - 4.0) - 2.0);
+                fill.line_to(point(x, y));
                 if idx == 0 {
                     stroke.move_to(point(x, y));
                 } else {
                     stroke.line_to(point(x, y));
                 }
             }
+            fill.line_to(point(bounds.right(), bounds.bottom()));
+            fill.close();
+            if let Ok(path) = fill.build() {
+                window.paint_path(
+                    path,
+                    gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(gpui::rgba(0x22d3ee30), 0.),
+                        gpui::linear_color_stop(gpui::rgba(0x22d3ee00), 1.),
+                    ),
+                );
+            }
             if let Ok(path) = stroke.build() {
-                window.paint_path(path, theme::accent_blue());
+                window.paint_path(path, theme::accent_cyan());
             }
         },
     )
-    .w(px(160.))
-    .h(px(26.))
+    .w(px(140.))
+    .h(px(20.))
 }

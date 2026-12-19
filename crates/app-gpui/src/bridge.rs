@@ -1,16 +1,15 @@
 use async_trait::async_trait;
 use core_model::{
     ArchiveFormat, Capabilities, ChecksumAlgo, CoreError, CoreResult, FileEntry, QuotaInfo,
-    RemotePath, S3SignatureVersion, SftpProfile, TransferId, TransferOptions, TransferState,
+    RemotePath, S3SignatureVersion, SftpProfile, TransferOptions,
 };
 use core_pool::SftpPool;
 use core_proto::{
     ChmodOptions, ConflictContext, ConflictResolution, HostKeyDecision, HostKeyPrompt,
-    InteractionHandler, KeyboardInteractivePrompt, ProtocolSession, TransferSnapshot,
+    InteractionHandler, KeyboardInteractivePrompt, ProtocolSession,
 };
 use core_store::{
-    AppStore, CredentialStore, default_db_path, import_duck_plist, s3_account_key,
-    sftp_account_key,
+    AppStore, CredentialStore, default_db_path, import_duck_plist, s3_account_key, sftp_account_key,
 };
 use core_transfer::{
     EditorSyncEvent, ExternalEditorSession, TransferManager, run_editor_watch_loop,
@@ -21,7 +20,7 @@ use core_vfs::{
 };
 use proto_s3::{ResolvedS3Config, S3Credentials, connect_s3};
 use proto_sftp::{AuthCredentials, connect_sftp};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -150,6 +149,50 @@ pub struct EditorWatchInfo {
     pub status: String,
 }
 
+// GUI downloads all share one local folder, including temporary files.
+#[derive(Default)]
+struct Downloads(Mutex<HashSet<String>>);
+
+struct Reservation<'a> {
+    downloads: &'a Downloads,
+    keys: [String; 2],
+}
+
+impl Downloads {
+    fn reserve(&self, name: &str) -> CoreResult<Reservation<'_>> {
+        if std::path::Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            != Some(name)
+        {
+            return Err(CoreError::InvalidPath(name.into()));
+        }
+        let key = name.to_lowercase();
+        let temp = core_transfer::part_file_path(std::path::Path::new(&key));
+        let keys = [key, temp.to_string_lossy().into_owned()];
+        let mut held = self.0.lock().unwrap();
+        if keys.iter().any(|k| held.contains(k)) {
+            return Err(CoreError::Other(format!(
+                "另一个任务正在下载同名文件或目录 {name}"
+            )));
+        }
+        held.extend(keys.iter().cloned());
+        Ok(Reservation {
+            downloads: self,
+            keys,
+        })
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut held = self.downloads.0.lock().unwrap();
+        for key in &self.keys {
+            held.remove(key);
+        }
+    }
+}
+
 pub struct BackendBridge {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub store: Arc<AppStore>,
@@ -158,8 +201,9 @@ pub struct BackendBridge {
     pub interaction: Arc<dyn InteractionHandler>,
     pub interaction_rx: Mutex<Option<mpsc::UnboundedReceiver<GuiInteractionRequest>>>,
     pub editors: Vec<LocalEditor>,
+    downloads: Arc<Downloads>,
     active_session: Mutex<Option<(SftpProfile, Arc<dyn ProtocolSession>)>>,
-    mounts: Mutex<HashMap<Uuid, LazyFolderMount>>,
+    mounts: Arc<Mutex<HashMap<Uuid, LazyFolderMount>>>,
     editor_watches: Arc<Mutex<HashMap<Uuid, (EditorWatchInfo, CancellationToken)>>>,
 }
 
@@ -192,10 +236,30 @@ impl BackendBridge {
             interaction,
             interaction_rx: Mutex::new(Some(rx)),
             editors,
+            downloads: Arc::default(),
             active_session: Mutex::new(None),
-            mounts: Mutex::new(HashMap::new()),
+            mounts: Arc::default(),
             editor_watches: Arc::new(Mutex::new(HashMap::new())),
         }))
+    }
+
+    /// Never retarget a session referenced by an in-flight file operation.
+    pub fn new_connection(&self, label: &str) -> Arc<Self> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { tx });
+        Arc::new(Self {
+            rt: self.rt.clone(),
+            store: self.store.clone(),
+            _pool: self._pool.clone(),
+            manager: Arc::new(self.manager.for_connection(label, interaction.clone())),
+            interaction,
+            interaction_rx: Mutex::new(Some(rx)),
+            editors: self.editors.clone(),
+            downloads: self.downloads.clone(),
+            active_session: Mutex::new(None),
+            mounts: self.mounts.clone(),
+            editor_watches: self.editor_watches.clone(),
+        })
     }
 
     pub fn take_interaction_rx(&self) -> Option<mpsc::UnboundedReceiver<GuiInteractionRequest>> {
@@ -351,10 +415,6 @@ impl BackendBridge {
         Ok((initial_dir, entries))
     }
 
-    pub fn disconnect(&self) {
-        *self.active_session.lock().unwrap() = None;
-    }
-
     pub async fn list_dir(&self, path: &RemotePath) -> CoreResult<Vec<FileEntry>> {
         let sess = self
             .current_session()
@@ -388,7 +448,7 @@ impl BackendBridge {
             .current_session()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
         if entry.is_dir_or_link_to_dir() {
-            sess.remove_recursive(&entry.path).await?;
+            sess.remove_dir_recursive(&entry.path).await?;
         } else {
             sess.remove_file(&entry.path).await?;
         }
@@ -426,11 +486,7 @@ impl BackendBridge {
         Ok(archive)
     }
 
-    pub async fn uncompress(
-        &self,
-        archive: &RemotePath,
-        dest_dir: &RemotePath,
-    ) -> CoreResult<()> {
+    pub async fn uncompress(&self, archive: &RemotePath, dest_dir: &RemotePath) -> CoreResult<()> {
         let sess = self
             .current_session()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
@@ -464,6 +520,7 @@ impl BackendBridge {
             .current_session()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
         let dl_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+        let _reservation = self.downloads.reserve(&entry.name)?;
         let dest = dl_dir.join(&entry.name);
         let opts = TransferOptions::default();
         let cancel = CancellationToken::new();
@@ -515,10 +572,7 @@ impl BackendBridge {
         let sess = self
             .current_session()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
-        let label = remote_dir
-            .file_name()
-            .unwrap_or("remote")
-            .to_string();
+        let label = remote_dir.file_name().unwrap_or("remote").to_string();
         let sess_trait: Arc<dyn ProtocolSession> = sess;
         let mount = mount_remote_folder(sess_trait, remote_dir, label, None).await?;
         open_path_in_editor(&editor, mount.mount_point())?;
@@ -675,30 +729,14 @@ impl BackendBridge {
         });
     }
 
-    pub fn transfer_snapshots(&self) -> Vec<(TransferId, TransferState, TransferSnapshot)> {
-        self.manager.snapshot_all()
-    }
-
-    pub fn open_terminal_for_dir(&self, dir: &RemotePath) -> CoreResult<()> {
+    pub fn terminal_args(&self, dir: &RemotePath) -> CoreResult<Vec<String>> {
         let sess = self
             .current_session()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
         if !sess.capabilities().contains(Capabilities::REMOTE_EXEC) {
-            return Err(CoreError::Unsupported(
-                "当前协议不支持远端 SSH 终端".into(),
-            ));
+            return Err(CoreError::Unsupported("当前协议不支持远端 SSH 终端".into()));
         }
-        let args = sess.open_terminal_args(dir);
-        let cmd = format!("ssh {}", args.join(" "));
-        let apple_script = format!(
-            "tell application \"Terminal\" to do script \"{}\"\ntell application \"Terminal\" to activate",
-            cmd.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        std::process::Command::new("/usr/bin/osascript")
-            .arg("-e")
-            .arg(apple_script)
-            .spawn()?;
-        Ok(())
+        Ok(sess.open_terminal_args(dir))
     }
 }
 
@@ -742,4 +780,21 @@ fn resolve_s3_keychain_creds(
         creds.secret_access_key = cred_store.get_password(&key).ok().flatten();
     }
     creds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_downloads_cannot_share_a_destination_or_partial_file() {
+        let downloads = Downloads::default();
+        let first = downloads.reserve("Export.csv").unwrap();
+        assert!(downloads.reserve("export.csv").is_err());
+        assert!(downloads.reserve("Export.csv.mysftp.part").is_err());
+        assert!(downloads.reserve("other.csv").is_ok());
+        assert!(downloads.reserve("../Export.csv").is_err());
+        drop(first);
+        assert!(downloads.reserve("Export.csv").is_ok());
+    }
 }
