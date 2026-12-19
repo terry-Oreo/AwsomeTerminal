@@ -44,7 +44,7 @@ fn install_app_icon() {
         }
         let data: *mut AnyObject = msg_send![
             class!(NSData),
-            dataWithBytes: ICON_PNG.as_ptr(),
+            dataWithBytes: ICON_PNG.as_ptr().cast::<std::ffi::c_void>(),
             length: ICON_PNG.len()
         ];
         if data.is_null() {
