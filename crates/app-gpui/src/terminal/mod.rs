@@ -677,8 +677,10 @@ impl Workspace {
                 cx.notify()
             });
         }
-        if self.show_files {
-            self.files[self.file_index].update(cx, |file, cx| {
+        if self.show_files
+            && let Some(file) = self.files.get(self.file_index)
+        {
+            file.update(cx, |file, cx| {
                 file.drawer = self.activity.as_ref().map(Entity::downgrade);
                 cx.notify();
             });
@@ -1196,7 +1198,7 @@ impl Workspace {
                                 .w(px(36.))
                                 .ml(px(5.))
                                 .text_size(px(11.))
-                                .font_family("Menlo")
+                                .font_family(theme::mono_font())
                                 .text_color(theme::accent_cyan())
                                 .child(format!("{}%", self.prefs.percent())),
                         )

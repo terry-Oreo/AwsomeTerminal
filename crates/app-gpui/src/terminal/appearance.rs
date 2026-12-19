@@ -155,7 +155,7 @@ impl Default for Preferences {
             selected: 0,
             shortcuts: Shortcuts::default(),
             restore: false,
-            quick_controls: true,
+            quick_controls: false,
         }
     }
 }
@@ -380,6 +380,7 @@ mod tests {
         let mut p =
             Preferences::decode(br#"{"transparency":67,"blur":true,"font_size":21}"#).unwrap();
         assert_eq!(p.font_size, 21);
+        assert!(!p.quick_controls);
         assert_eq!(p.profiles[0].name, "本地");
         assert_eq!(p.profiles[1].name, "远端");
         p.selected = 1;
@@ -394,6 +395,7 @@ mod tests {
     #[test]
     fn dynamic_profiles_and_match_rules() {
         let mut p = Preferences::default();
+        assert!(!p.quick_controls);
         let idx = p.add_profile();
         assert_eq!(idx, 3);
         p.profiles[idx].name = "生产".into();

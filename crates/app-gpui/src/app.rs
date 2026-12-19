@@ -123,8 +123,6 @@ pub struct MySftpApp {
     mounts: Vec<MountedFolderInfo>,
     editor_watches: Vec<EditorWatchInfo>,
     bookmarks_open: bool,
-    sidebar_width: f32,
-    sidebar_drag: bool,
     pub drawer: Option<gpui::WeakEntity<crate::activity::Activity>>,
     bookmark_updates: Option<gpui::Task<()>>,
     navigation: usize,
@@ -171,10 +169,6 @@ impl MySftpApp {
             })
         });
 
-        let bookmarks = bridge.list_bookmarks();
-        let ssh_hosts = bridge.discover_ssh_config_hosts();
-        let mounts = bridge.mounted_folders_snapshot();
-        let editor_watches = bridge.editor_watches_snapshot();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -184,13 +178,11 @@ impl MySftpApp {
             browser: BrowserState::new(),
             quick_connect_input,
             filter_input,
-            bookmarks,
-            ssh_hosts,
-            mounts,
-            editor_watches,
-            bookmarks_open: true,
-            sidebar_width: 240.,
-            sidebar_drag: false,
+            bookmarks: Vec::new(),
+            ssh_hosts: Vec::new(),
+            mounts: Vec::new(),
+            editor_watches: Vec::new(),
+            bookmarks_open: false,
             drawer: None,
             bookmark_updates: None,
             navigation: 0,
@@ -1091,26 +1083,28 @@ impl MySftpApp {
             )
     }
 
-    fn render_bookmarks(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_bookmarks(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bookmarks = self.bookmarks.clone();
         let ssh_hosts = self.ssh_hosts.clone();
         let mounts = self.mounts.clone();
         let watches = self.editor_watches.clone();
         let default_ed = self.default_folder_editor();
+        let popup_height = (window.viewport_size().height - px(140.)).clamp(px(320.), px(560.));
 
         let current = self.bridge.active_profile();
-        div()
-            .relative()
-            .w(px(self.sidebar_width))
-            .h_full()
-            .flex_none()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let card = div()
+            .id("bookmarks-popup")
+            .w(px(460.))
+            .h(popup_height)
+            .rounded(px(12.))
+            .bg(theme::bg_sidebar())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow_lg()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(theme::bg_sidebar())
-            .border_r_1()
-            .border_color(theme::border())
-            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 // Bookmarks header
                 div()
@@ -1543,25 +1537,22 @@ impl MySftpApp {
                                 ))
                         }))
                     }),
+            );
+
+        div()
+            .id("bookmarks-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(theme::modal_backdrop())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| s.toggle_bookmarks(cx)),
             )
-            .child(
-                div()
-                    .id("sidebar-resize")
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .right_0()
-                    .w(px(5.))
-                    .cursor_col_resize()
-                    .hover(|d| d.bg(theme::border_glow()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, _, cx| {
-                            s.sidebar_drag = true;
-                            cx.stop_propagation()
-                        }),
-                    ),
-            )
+            .child(card)
     }
 
     fn render_file_browser(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1715,6 +1706,16 @@ impl MySftpApp {
                                         .child(
                                             "在上方输入 SFTP 或 S3 地址，也可以从书签选择主机。",
                                         ),
+                                )
+                                .child(
+                                    div().mt(px(4.)).child(small_btn(
+                                        "empty-open-bookmarks",
+                                        "打开书签",
+                                        cx.listener(|this, _, window, cx| {
+                                            window.focus(&this.focus_handle, cx);
+                                            this.toggle_bookmarks(cx);
+                                        }),
+                                    )),
                                 ),
                         )
                     })
@@ -3263,19 +3264,6 @@ impl Render for MySftpApp {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_move(cx.listener(|s, ev: &gpui::MouseMoveEvent, _, cx| {
-                if s.sidebar_drag {
-                    s.sidebar_drag = ev.pressed_button == Some(MouseButton::Left);
-                    if s.sidebar_drag {
-                        s.sidebar_width = f32::from(ev.position.x).clamp(200., 320.);
-                        cx.notify()
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, _, _| s.sidebar_drag = false),
-            )
             .child(self.render_toolbar(cx))
             .child(
                 div()
@@ -3283,7 +3271,6 @@ impl Render for MySftpApp {
                     .min_h_0()
                     .flex()
                     .relative()
-                    .when(self.bookmarks_open, |d| d.child(self.render_bookmarks(cx)))
                     .child(
                         div()
                             .id("file-viewport")
@@ -3346,6 +3333,9 @@ impl Render for MySftpApp {
                             }),
                     ),
             )
+            .when(self.bookmarks_open, |el| {
+                el.child(self.render_bookmarks(window, cx))
+            })
             .when_some(context_menu, |el, menu| {
                 el.child(self.render_context_menu(&menu, window, cx))
             })

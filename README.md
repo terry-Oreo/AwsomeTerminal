@@ -12,7 +12,7 @@ Use `scripts/build-macos.sh` to create a locally signed debug bundle at `target/
 
 ## Terminal controls
 
-Open **MySftp → 设置…** (⌘,) in the macOS menu bar. **外观与分屏** manages independent profiles (defaults: **本地**, **远端**, **演示**; add, rename, or delete custom profiles), background transparency/blur strength, color schemes, background images, ANSI background opacity, font family & non-ASCII font picker (with live search and monospace filter), font size, configurable scrollback (`1,000`–`200,000` lines), cursor style/blink, host/path auto-matching rules, quick top-bar controls, and session restoration. **快捷键** lets you customize eight commands using ⌘ or ⌘⇧ plus a letter.
+Open **MySftp → 设置…** (⌘,) in the macOS menu bar. **外观与分屏** houses transparency/blur strength, color schemes, background images, ANSI background opacity, font family & non-ASCII font picker (with live search and monospace filter), font size, configurable scrollback (`1,000`–`200,000` lines), cursor style/blink, side-by-side / vertical split controls, independent profiles (defaults: **本地**, **远端**, **演示**; add, rename, or delete custom profiles), host/path auto-matching rules, an optional toggle to show quick split/transparency controls in a wide terminal titlebar (off by default), and session restoration. **快捷键** lets you customize eight commands using ⌘ or ⌘⇧ plus a letter.
 
 The **背景透明度** slider ranges from 0% (opaque) to 100% (clear). The default is 22%. Text, the cursor, and explicit ANSI background colors retain their opacity by default. **背景磨砂** enables macOS background blur with adjustable strength. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
 
