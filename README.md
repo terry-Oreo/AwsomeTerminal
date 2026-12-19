@@ -64,9 +64,17 @@ cargo run --locked -p app-gpui
 
 ## 通过 MCP 共享终端
 
-1. 打开 **OreoTerm → 设置…（⌘,）→ MCP**，点击「复制 Codex 配置」或「复制 JSON」，将内容合并到 AI 客户端的 MCP 配置中。移动应用后请重新复制。客户端通过标准输入输出启动 `OreoTerm --mcp`，无需开放网络端口。
-2. 在同一设置页找到目标分屏，编号为「标签.分屏」。选择「只读」可查看屏幕和回滚内容。选择「读写」可直接发送按键并执行命令。标签上的 `MCP R` 和 `MCP RW` 表示该标签内最高的共享权限。
-3. 在客户端重新加载 MCP 服务，试着说「列出 OreoTerm 共享会话，读取第 2 个标签第 1 个分屏的最后 20 行，先不要输入」。已登录的 SSH 会话沿用当前连接，保留工作目录、环境变量和前台程序。
+打开 **OreoTerm → 设置…（⌘,）→ MCP**。支持 MCP 的本机 Agent 可以按客户端能力任选一种接入方式。两种方式都能操作已打开的本地和 SSH 终端，沿用现有登录、环境变量、目录和前台程序。
+
+| 客户端支持的方式 | 配置步骤 |
+| --- | --- |
+| stdio，支持导入配置 | 点击「通用 JSON」（顶层键为 `mcpServers`）、「VS Code」（`servers`）或「Codex TOML」（`mcp_servers`），将片段合并到客户端配置。移动应用后请重新复制。 |
+| stdio，手动填写 | 名称填 `oreoterm`，命令填「复制路径」得到的可执行文件绝对路径，参数单独填 `--mcp`。无需开启 HTTP 服务。 |
+| Streamable HTTP | 点击「开启本机服务」，复制 URL 到客户端。将「复制令牌」取得的值填入 Bearer Token 字段，或设置请求头 `Authorization: Bearer <令牌>`。请勿将令牌放入 URL 或提交到仓库。 |
+
+HTTP 默认关闭，仅监听 `127.0.0.1`，每次开启都会生成临时端口和新令牌。停止服务或退出应用后令牌失效，下次使用须重新复制 URL 和令牌。在云端或另一台机器上运行的 Agent 无法直接访问这个本机地址。
+
+在设置页按「标签.分屏」编号选择共享对象。选择「只读」可查看屏幕和回滚内容，选择「读写」可直接发送按键并执行命令。标签上的 `MCP R` 和 `MCP RW` 表示该标签内最高的共享权限。重新加载客户端的 MCP 服务后，可以先试「列出 OreoTerm 共享会话，读取第 2 个标签第 1 个分屏的最后 20 行，先不要输入」。
 
 | 工具 | 用法 |
 | --- | --- |
@@ -76,7 +84,20 @@ cargo run --locked -p app-gpui
 
 **权限范围**　所有分屏默认不共享。共享期间，同一 macOS 用户下的本地程序均可通过私有 Unix 套接字访问已授权分屏，包括共享前的回滚记录。请在授权前检查敏感内容。主机名和标题可能来自终端输出，执行命令前请核对实际提示符。授权跟随分屏，嵌套 SSH、tmux 等程序可能改变输入目标。
 
-选择「不共享」、关闭分屏、Shell 退出或退出应用都会撤销权限。检测到本地和 SSH 状态切换时也会撤销。恢复会话后需要重新共享，并重新获取 ID。最后一个分屏停止共享时，套接字关闭。若工具提示无法连接，请确认有分屏正在共享，且客户端有权访问本机 Unix 套接字。一次只能由一个 OreoTerm 实例提供共享服务。
+选择「不共享」、关闭分屏、Shell 退出或退出应用都会撤销权限。检测到本地和 SSH 状态切换时也会撤销。恢复会话后需要重新共享，并重新获取 ID。最后一个分屏停止共享时，stdio 使用的 Unix 套接字关闭。已开启的 HTTP 服务仍可供客户端发现工具，此时会话列表为空。点击「停止服务」只会关闭 HTTP，若要停止所有访问，请将分屏切回「不共享」。一次只能由一个 OreoTerm 实例共享分屏。
+
+<details>
+<summary>开发者验证 MCP 客户端兼容性</summary>
+
+支持旧版 `initialize` 握手和新版 `server/discover`。下面的测试使用官方 TypeScript SDK，验证 stdio 和 Streamable HTTP，并通过临时只读分屏检查权限。需要 Node.js 和 npm，SDK 仅安装在 `target` 下。
+
+```sh
+npm install --prefix target/mcp-interop --ignore-scripts @modelcontextprotocol/sdk@1.32.3
+cargo build --locked -p app-gpui
+cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignored --nocapture
+```
+
+</details>
 
 ## 文件传输标签
 

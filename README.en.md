@@ -64,9 +64,17 @@ See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plu
 
 ## Share terminals over MCP
 
-1. Open **OreoTerm → Settings… (⌘,) → MCP**. Choose **Copy Codex config** or **Copy JSON** and merge the snippet into your AI client's MCP configuration. Copy it again if you move the app. The client starts `OreoTerm --mcp` over stdio. No network port is needed.
-2. Find the target by its tab and pane numbers, such as `2.1`. Choose **Read only** to share screen text and scrollback, or **Read & write** to allow keystrokes and commands. The tab badge shows the highest permission in that tab, `MCP R` or `MCP RW`.
-3. Reload the MCP server in the client. Try “List shared OreoTerm sessions and read the last 20 lines of tab 2, pane 1. Don't type anything yet.” Existing SSH connections retain their working directory, environment and foreground program.
+Open **OreoTerm → Settings… (⌘,) → MCP**. Pick a transport supported by your local MCP client. Both work with existing local and SSH panes and retain their login, environment, working directory and foreground program.
+
+| Client setup | Configuration |
+| --- | --- |
+| stdio with a config file | Click **Generic JSON** (root key `mcpServers`), **VS Code** (`servers`) or **Codex TOML** (`mcp_servers`). Merge the snippet into the client configuration. Copy it again if you move the app. |
+| stdio with manual fields | Set the name to `oreoterm`. Use **Copy path** for the executable and enter `--mcp` as a separate argument. Leave HTTP off. |
+| Streamable HTTP | Click **Start local server** and copy the URL into the client. Use **Copy token** for the Bearer Token field or set the header `Authorization: Bearer <token>`. Keep the token out of URLs and source control. |
+
+HTTP is off by default and listens only on `127.0.0.1`. Each start allocates a temporary port and a new token. Stopping the server or quitting OreoTerm invalidates the token. Copy the new URL and token after restarting. Agents running in the cloud or on another computer cannot reach this loopback address directly.
+
+Find a pane by its tab and pane numbers, such as `2.1`. Choose **Read only** to share screen text and scrollback, or **Read & write** to allow keystrokes and commands. The tab badge shows the highest permission in that tab, `MCP R` or `MCP RW`. Reload the client's MCP server and try “List shared OreoTerm sessions and read the last 20 lines of tab 2, pane 1. Don't type anything yet.”
 
 | Tool | Usage |
 | --- | --- |
@@ -76,7 +84,20 @@ See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plu
 
 **Access scope**　Sharing is off by default. Other local processes running as the same macOS user can access shared panes through a private Unix socket. Check earlier scrollback for sensitive content before sharing. Host names and titles can come from terminal output. Verify the prompt before typing. Access follows the pane, so nested SSH sessions or tmux can change the input target.
 
-Choose **Off** to revoke access. Closing a pane, ending its shell, quitting the app or detecting a switch between local and SSH also revokes access. Share restored panes again and request fresh IDs. The socket closes when the last share ends. If a tool cannot connect, check that a pane is shared and the client can access local Unix sockets. Only one OreoTerm instance can share panes at a time.
+Choose **Off** to revoke access. Closing a pane, ending its shell, quitting the app or detecting a switch between local and SSH also revokes access. Share restored panes again and request fresh IDs. When the last share ends, the Unix socket used by stdio closes. If HTTP is enabled, clients can still discover tools and will see an empty session list. **Stop server** stops HTTP only. Choose **Off** on each shared pane to revoke all access. Only one OreoTerm instance can share panes at a time.
+
+<details>
+<summary>Verify MCP interoperability as a developer</summary>
+
+OreoTerm supports both the legacy `initialize` handshake and modern `server/discover`. This test uses the official TypeScript SDK to check stdio and Streamable HTTP, including access control on a temporary read-only pane. It requires Node.js and npm. The SDK stays under `target`.
+
+```sh
+npm install --prefix target/mcp-interop --ignore-scripts @modelcontextprotocol/sdk@1.32.3
+cargo build --locked -p app-gpui
+cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignored --nocapture
+```
+
+</details>
 
 ## File transfer tabs
 
