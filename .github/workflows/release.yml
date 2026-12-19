@@ -3,9 +3,7 @@ name: Release macOS
 on:
   push:
     tags:
-      - '[0-9].[0-9]*'
-      - '[0-9][0-9].[0-9]*'
-      - 'v[0-9]*'
+      - '*'
   workflow_dispatch:
     inputs:
       tag:
@@ -28,12 +26,15 @@ jobs:
         run: |
           set -euo pipefail
           git --version
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
           git clone --depth 1 --branch "$TAG" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
       - name: Ensure stable Rust toolchain
         run: |
           set -euo pipefail
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
           rustup update stable --no-self-update
           rustup default stable
           rustc --version
