@@ -23,6 +23,7 @@ Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS setting
 - **Appearance** manages profiles, host and path matching, transparency, blur, color schemes, background images and ANSI background opacity.
 - **Text & Cursor** includes font search, a monospace filter, non-ASCII font selection, font size, scrollback (1,000–200,000 lines), cursor style and blinking.
 - **Panes & Sessions** controls the main terminal's split layout and session restoration.
+- **MCP** lets you [share open local and SSH panes with AI](#share-terminals-over-mcp).
 - **Shortcuts** lets you customize eight commands using ⌘ or ⌘⇧ plus a letter.
 
 The **Background transparency** slider ranges from 0% (opaque) to 100% (clear). The default is 22%. Text, the cursor, and explicit ANSI background colors retain their opacity by default. **Native blur strength** enables macOS background blur with adjustable strength. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
@@ -60,6 +61,22 @@ Drag to select, double-click to select a word, or triple-click to select a line.
 Local `zsh`, `bash`, and `fish` shells automatically emit OSC markers for current directory, command history, exit status, long-running command notifications (≥ 5s), and SSH host detection. When **恢复Terminal会话与窗口布局** is enabled in Settings, quitting persists window bounds, split trees, and profiles in `workspace.json` and keeps detached PTY helper processes alive (in-memory replay buffer, up to 24 hours). Closing an individual pane still terminates its process.
 
 See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plugin architecture proposal](docs/plugin-system.en.md). Third-party plugins are still in the design phase.
+
+## Share terminals over MCP
+
+1. Open **OreoTerm → Settings… (⌘,) → MCP**. Choose **Copy Codex config** or **Copy JSON** and merge the snippet into your AI client's MCP configuration. Copy it again if you move the app. The client starts `OreoTerm --mcp` over stdio. No network port is needed.
+2. Find the target by its tab and pane numbers, such as `2.1`. Choose **Read only** to share screen text and scrollback, or **Read & write** to allow keystrokes and commands. The tab badge shows the highest permission in that tab, `MCP R` or `MCP RW`.
+3. Reload the MCP server in the client. Try “List shared OreoTerm sessions and read the last 20 lines of tab 2, pane 1. Don't type anything yet.” Existing SSH connections retain their working directory, environment and foreground program.
+
+| Tool | Usage |
+| --- | --- |
+| `list_sessions` | List live shared panes with their `session_id`, tab and pane numbers, host hint and write permission. |
+| `read_terminal` | Provide `session_id` and optional `lines` (1–500, default 80). Returns up to 64 KiB of recent plain text without scrolling the pane. |
+| `send_input` | Provide `session_id` and `text` (up to 16 KiB). Set `submit: true` to append Enter. Newlines and control characters act as keystrokes even with the default `false`. Success means input was queued. Read the screen again to check the result. |
+
+**Access scope**　Sharing is off by default. Other local processes running as the same macOS user can access shared panes through a private Unix socket. Check earlier scrollback for sensitive content before sharing. Host names and titles can come from terminal output. Verify the prompt before typing. Access follows the pane, so nested SSH sessions or tmux can change the input target.
+
+Choose **Off** to revoke access. Closing a pane, ending its shell, quitting the app or detecting a switch between local and SSH also revokes access. Share restored panes again and request fresh IDs. The socket closes when the last share ends. If a tool cannot connect, check that a pane is shared and the client can access local Unix sockets. Only one OreoTerm instance can share panes at a time.
 
 ## File transfer tabs
 
