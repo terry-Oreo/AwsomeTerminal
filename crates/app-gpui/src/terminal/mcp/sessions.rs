@@ -203,6 +203,60 @@ mod tests {
         }
     }
 
+    // Optional because the SDK is installed separately under target/mcp-interop.
+    #[test]
+    #[ignore = "requires a built app-gpui binary, Node.js and @modelcontextprotocol/sdk"]
+    fn typescript_sdk_interop() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = host::private_dir()
+            .unwrap()
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let (server, _rx) = Server::bind(&dir).unwrap();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let text = b"SDK fixture";
+        peer.write_all(&(text.len() as u32).to_be_bytes()).unwrap();
+        peer.write_all(text).unwrap();
+        let (session, mut events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
+        assert!(matches!(events.blocking_recv(), Some(Event::Wakeup)));
+        let mut fixture = pane(0, session);
+        fixture.mcp = Some(Grant {
+            id: Uuid::new_v4(),
+            access: Access::ReadOnly,
+            server: Rc::new(server),
+        });
+        let tabs = [Tab {
+            panes: vec![fixture],
+            active: 0,
+            layout: Layout::Pane(0),
+            profile: 0,
+        }];
+        let (endpoint, mut requests) = super::super::Endpoint::start().unwrap();
+        let mut child = std::process::Command::new("node")
+            .current_dir(&root)
+            .env("NODE_PATH", root.join("target/mcp-interop/node_modules"))
+            .env("OREOTERM_TEST_URL", endpoint.url())
+            .env("OREOTERM_TEST_TOKEN", endpoint.token())
+            .arg("scripts/test-mcp-sdk.cjs")
+            .arg(root.join("target/debug/app-gpui"))
+            .spawn()
+            .unwrap();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if let Ok(req) = requests.try_recv() {
+                let _ = req.reply.send(execute(&tabs, req.tool));
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        drop(tabs);
+        fs::remove_file(dir.join("mcp.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(status.success());
+    }
+
     #[test]
     fn live_pty_and_ssh_grants_over_private_socket() {
         let dir = host::private_dir()
