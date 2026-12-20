@@ -168,6 +168,19 @@ impl S3Client {
         }
     }
 
+    pub(crate) fn download_link(&self, bucket: &str, key: &str, seconds: u32) -> CoreResult<String> {
+        let st = self.state.read().expect("state lock");
+        if st.sig_version != EffectiveSigVersion::V4 || !self.cfg.credentials.is_present() {
+            return Err(CoreError::Unsupported("S3 SigV4 credentials required".into()));
+        }
+        if !(1..=604800).contains(&seconds) {
+            return Err(CoreError::Config("expiry must be 1–604800 seconds".into()));
+        }
+        let (url, host, uri, _) = self.build_request_url_and_host(&st, Some(bucket), Some(key), &[])?;
+        let query = crate::signer::presign_get(&host, &uri, &st.region, &self.cfg.credentials, Utc::now(), seconds);
+        Ok(format!("{url}?{query}"))
+    }
+
     fn build_request_url_and_host(
         &self,
         st: &NegotiatedState,

@@ -881,6 +881,28 @@ impl MySftpApp {
         }).detach();
     }
 
+    fn share_link(&mut self, path: RemotePath, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let Some(session) = self.bridge.current_session() else { return };
+        let answer = window.prompt(gpui::PromptLevel::Warning,
+            &tf!("复制限时下载链接", "Copy temporary download link"),
+            Some(&tf!("任何持有链接的人都可下载 {path}。临时凭证可能提前到期。",
+                "Anyone with the link can download {path}. Temporary credentials may expire sooner.")),
+            &[tr("取消"), &tf!("15 分钟","15 minutes"), &tf!("1 小时","1 hour"), &tf!("24 小时","24 hours")], cx);
+        cx.spawn(async move |this, cx| {
+            let seconds = match answer.await {
+                Ok(1) => 900, Ok(2) => 3600, Ok(3) => 86400, _ => return,
+            };
+            let _ = this.update(cx, |s, cx| match session.download_link(&path, seconds) {
+                Ok(link) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(link));
+                    s.set_status(tf!("已复制限时下载链接","Temporary download link copied"), false, cx);
+                }
+                Err(e) => s.set_status(e.to_string(), true, cx),
+            });
+        }).detach();
+    }
+
     fn preview_file(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
         self.context_menu = None;
         let bridge = Arc::clone(&self.bridge);
@@ -2437,6 +2459,11 @@ impl MySftpApp {
 
         if let ContextTarget::Entry(entry) = &menu.target {
             if entry.is_file() && self.browser.selected.len() == 1 {
+                if self.bridge.active_profile().is_some_and(|p| p.is_s3()) {
+                    let path = entry.path.clone();
+                    panel = panel.child(menu_item("share-s3", tf!("复制限时下载链接…","Copy Temporary Download Link…"), None,
+                        cx.listener(move |s, _, w, cx| s.share_link(path.clone(), w, cx))));
+                }
                 panel = panel.child(menu_item("quick-look", tf!("快速查看    空格","Quick Look    Space"), None,
                     cx.listener(|s, _, _, cx| s.quick_look(cx))));
             }

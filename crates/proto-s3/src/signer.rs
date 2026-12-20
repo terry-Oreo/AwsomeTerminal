@@ -164,16 +164,44 @@ pub fn sign_v4(
     let hashed_req = sha256_hex(canonical_request.as_bytes());
     let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashed_req}");
 
-    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, b"s3");
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let signature = v4_signature(secret_key, &date_stamp, region, &string_to_sign);
 
     let auth = format!(
         "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );
     upsert_header(headers, "authorization", auth);
+}
+
+fn v4_signature(secret_key: &str, date_stamp: &str, region: &str, string_to_sign: &str) -> String {
+    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()))
+}
+
+pub(crate) fn presign_get(host: &str, uri: &str, region: &str, creds: &S3Credentials,
+                          now: DateTime<Utc>, seconds: u32) -> String {
+    let date = now.format("%Y%m%d").to_string();
+    let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let scope = format!("{date}/{region}/s3/aws4_request");
+    let key = creds.access_key_id.as_deref().unwrap_or_default();
+    let mut params = vec![
+        ("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()),
+        ("X-Amz-Credential".into(), format!("{key}/{scope}")),
+        ("X-Amz-Date".into(), timestamp.clone()),
+        ("X-Amz-Expires".into(), seconds.to_string()),
+        ("X-Amz-SignedHeaders".into(), "host".into()),
+    ];
+    if let Some(token) = creds.session_token.as_ref().filter(|t| !t.is_empty()) {
+        params.push(("X-Amz-Security-Token".into(), token.clone()));
+    }
+    let query = build_canonical_query(&params);
+    let request = format!("GET\n{uri}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+    let digest = sha256_hex(request.as_bytes());
+    let message = format!("AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{digest}");
+    let signature = v4_signature(creds.secret_access_key.as_deref().unwrap_or_default(), &date, region, &message);
+    format!("{query}&X-Amz-Signature={signature}")
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -469,6 +497,20 @@ mod tests {
             secret_access_key: Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
             session_token: None,
         }
+    }
+
+    #[test]
+    fn aws_presigned_download_vector_and_temporary_token() {
+        // AWS S3 query-string authentication example, 2013-05-24.
+        let now = Utc.with_ymd_and_hms(2013, 5, 24, 0, 0, 0).unwrap();
+        let mut creds = test_creds();
+        let sign = |creds: &S3Credentials| presign_get("examplebucket.s3.amazonaws.com", "/test.txt", "us-east-1", creds, now, 86400);
+        let query = sign(&creds);
+        assert!(query.ends_with("X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"));
+        creds.session_token = Some("a+/=".into());
+        let temporary = sign(&creds);
+        assert!(temporary.contains("X-Amz-Security-Token=a%2B%2F%3D"));
+        assert_ne!(temporary.split("Signature=").last(), query.split("Signature=").last());
     }
 
     #[test]

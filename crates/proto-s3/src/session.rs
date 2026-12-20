@@ -383,6 +383,13 @@ impl ProtocolSession for S3SessionHandle {
             | Capabilities::FIND
     }
 
+    fn download_link(&self, path: &RemotePath, seconds: u32) -> CoreResult<String> {
+        match self.resolve_target(path)? {
+            S3Target::Object { bucket, key } => self.client.download_link(&bucket, &key, seconds),
+            _ => Err(CoreError::InvalidPath(path.to_string())),
+        }
+    }
+
     fn is_alive(&self) -> bool {
         true
     }

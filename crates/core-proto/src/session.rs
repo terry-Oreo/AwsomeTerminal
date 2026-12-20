@@ -58,6 +58,11 @@ pub trait ProtocolSession: Send + Sync {
 
     fn is_alive(&self) -> bool;
 
+    /// Temporary download access. The returned URL is sensitive and must not be logged.
+    fn download_link(&self, _path: &RemotePath, _seconds: u32) -> CoreResult<String> {
+        Err(core_model::CoreError::Unsupported("signed download links".into()))
+    }
+
     async fn home_dir(&self) -> CoreResult<RemotePath>;
 
     async fn canonicalize(&self, path: &RemotePath) -> CoreResult<RemotePath>;
