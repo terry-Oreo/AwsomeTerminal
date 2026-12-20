@@ -63,14 +63,6 @@ fn chord(ks: &Keystroke) -> Option<char> {
 }
 
 impl Shortcuts {
-    pub(super) fn label(&self, i: usize) -> String {
-        let k = self.0[i];
-        format!(
-            "⌘{}{}",
-            if k.is_uppercase() { "⇧" } else { "" },
-            k.to_ascii_uppercase()
-        )
-    }
     pub(super) fn valid(&self) -> bool {
         self.0.iter().enumerate().all(|(i, k)| {
             k.is_ascii_alphabetic() && !"acvkhmqrGIOCHVPL".contains(*k) && !self.0[..i].contains(k)

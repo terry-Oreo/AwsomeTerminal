@@ -1480,14 +1480,13 @@ impl Workspace {
             for (i, b) in rects {
                 let view = cx.entity();
                 let focused = i == tab.active;
-                let chart_h = px(36.).min((b.size.height - px(44.)).max(px(0.)));
                 let pane = div()
                     .id(("pane", i))
                     .absolute()
                     .left(b.left() - left)
                     .top(b.top() - px(38.))
                     .w(b.size.width)
-                    .h(b.size.height - chart_h)
+                    .h(b.size.height)
                     .overflow_hidden()
                     .p(px(10.))
                     .cursor_text()
@@ -1578,14 +1577,7 @@ impl Workspace {
                         )
                         .size_full(),
                     );
-                panes = panes.child(pane).child(
-                    self.charts(&tab.panes[i], b.size.width)
-                        .absolute()
-                        .left(b.left() - left)
-                        .top(b.bottom() - px(38.) - chart_h)
-                        .w(b.size.width)
-                        .h(chart_h),
-                );
+                panes = panes.child(pane);
             }
             for (n, divider) in bars.into_iter().enumerate() {
                 let b = divider.bar;
@@ -1612,7 +1604,7 @@ impl Workspace {
             }
         }
         root = root.child(panes);
-        let mut status = div()
+        let mut status = div().overflow_hidden()
             .h(px(28.))
             .flex_none()
             .px(px(12.))
@@ -1642,7 +1634,7 @@ impl Workspace {
                     div()
                         .flex_1()
                         .truncate()
-                        .child(tf!("查找   {}{}▏     ↵ 上一处   ⇧↵ 下一处   Esc 退出", "Find   {}{}▏     ↵ Previous   ⇧↵ Next   Esc Close",
+                        .child(tf!("查找   {}{}▏", "Find   {}{}▏",
                             search.query, self.marked
                         )),
                 )
@@ -1724,74 +1716,37 @@ impl Workspace {
                 });
         } else if let Some(hint) = self.error.clone() {
             status = status.child(div().flex_1().truncate().child(hint));
-        } else if in_copy_mode {
+        } else if let Some(p) = self.current() {
+            let remote = p.active_remote();
+            let host = remote.map_or_else(|| tr("本地").to_owned(), |r| r.host.clone());
+            let path = p.active_remote_cwd()
+                .map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
             status = status
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(rgba(0xf59e0b2e))
-                        .border_1()
-                        .border_color(rgba(0xf59e0b80))
-                        .text_color(theme::accent_amber())
-                        .text_size(px(10.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child(tr("复制模式")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .child(tr("hjkl 移动 · w/b/e 词 · v/V/Ctrl+V 选择 · / 搜索 · y 复制 · Esc 退出")),
-                );
-        } else {
-            let wide = width > px(1030.);
-            for (index, name) in [
-                (0, tr("新建")),
-                (1, tr("关闭")),
-                (2, tr("分屏")),
-                (5, tr("查找")),
-                (4, tr("透明")),
-                (6, tr("文件传输")),
-            ] {
-                if !wide && matches!(index, 1 | 4 | 6) {
-                    continue;
-                }
-                let key = self.prefs.shortcuts.label(index);
-                status = status.child(theme::kbd_chip(key)).child(name);
-            }
-            let p = self.current();
-            let desc = if p.is_some_and(|p| p.exited) {
-                tr("Shell 已退出").into()
-            } else if self.maximized {
-                tr("当前分屏已放大 · ⌘↵ 还原").into()
-            } else {
-                p.and_then(|p| p.active_remote_cwd())
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            };
-            status = status.child(div().flex_1().min_w_0().text_right().truncate().child(desc));
-            if let Some(p) = p {
-                if p.shell.busy {
-                    status = status.child(tr("运行中"));
-                } else if let Some(code) = p.shell.status.filter(|c| *c != 0) {
-                    status = status.child(
-                        div()
-                            .text_color(theme::accent_red())
-                            .child(tf!("退出码 {code}", "Exit {code}")),
-                    );
-                }
+                .child(theme::dot(!p.exited).flex_none())
+                .child(div().flex_none().max_w(px(140.)).truncate().text_color(theme::text_primary()).child(host))
+                .when(in_copy_mode || self.maximized, |d| d.child(
+                    div().flex_none().text_color(theme::accent_amber())
+                        .child(if in_copy_mode { tr("复制模式") } else { tr("分屏已放大") })
+                ))
+                .when(!path.is_empty(), |d| d.child(Icon::Folder.view(13.)))
+                .child(div().flex_1().min_w_0().truncate().text_ellipsis_start().child(path));
+            if p.exited {
+                status = status.child(tr("Shell 已退出"));
+            } else if p.shell.busy {
+                status = status.child(tr("运行中"));
+            } else if let Some(code) = p.shell.status.filter(|c| *c != 0) {
+                status = status.child(div().flex_none().text_color(theme::accent_red())
+                    .child(tf!("退出码 {code}", "Exit {code}")));
             }
         }
-        root.child(
-            status
-                .child(div().flex_none().font_family(theme::mono_font()).child(format!(
-                    "{} {} pt   ·   UTF-8",
-                    self.prefs.font, self.prefs.font_size
-                )))
-                .child(theme::dot(self.current().is_some_and(|p| !p.exited))),
-        )
+        if let Some(p) = self.current().filter(|p| !p.exited) {
+            status = status.child(self.charts(p, width));
+        }
+        if width >= px(1040.) {
+            status = status.child(div().flex_none().pl(px(10.)).border_l_1().border_color(theme::border())
+                .text_color(theme::text_muted()).child(format!("{} pt  ·  UTF-8", self.prefs.font_size)));
+        }
+        root.child(status)
     }
 }
 

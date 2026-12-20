@@ -1,7 +1,7 @@
 //! Sample visible machines off the UI thread. Never use shell output as an SSH destination.
 use super::*;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     process::Stdio,
     sync::OnceLock,
     time::{Duration, Instant},
@@ -235,23 +235,17 @@ impl Workspace {
     }
 
     fn poll_machines(&mut self, cx: &mut Context<Self>) {
-        let mut visible = HashSet::new();
-        if !self.show_files
-            && let Some(tab) = self.tabs.get(self.active)
-        {
-            for (i, pane) in tab.panes.iter().enumerate() {
-                if !pane.exited && (!self.maximized || i == tab.active) {
-                    visible.insert(pane.target());
-                }
-            }
-        }
+        let visible = self
+            .current()
+            .filter(|p| !self.show_files && !p.exited)
+            .map(Pane::target);
         self.monitor
             .machines
-            .retain(|target, _| visible.contains(target));
-        for target in visible {
+            .retain(|target, _| Some(target) == visible.as_ref());
+        if let Some(target) = visible {
             let series = self.monitor.machines.entry(target.clone()).or_default();
             if std::mem::replace(&mut series.pending, true) {
-                continue;
+                return;
             }
             let Ok(runtime) = self.monitor.runtime.get_or_init(|| {
                 tokio::runtime::Builder::new_multi_thread()
@@ -261,7 +255,7 @@ impl Workspace {
             }) else {
                 series.update(None);
                 cx.notify();
-                continue;
+                return;
             };
             let task = runtime.spawn(sample(target.clone()));
             cx.spawn(async move |this, cx| {
@@ -278,73 +272,68 @@ impl Workspace {
     }
 
     pub(super) fn charts(&self, pane: &Pane, width: Pixels) -> gpui::Div {
-        let target = pane.target();
-        let series = self.monitor.machines.get(&target);
-        let name = match &target {
-            Target::Local => tr("本地").to_owned(),
-            Target::Ssh(_, host) => format!("SSH · {host}"),
-        };
-        let wide = width >= px(540.);
+        let series = self.monitor.machines.get(&pane.target());
         let mut bar = div()
+            .flex_none()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .px(px(8.))
-            .overflow_hidden()
-            .bg(theme::bg_surface())
-            .border_t_1()
+            .gap(px(if width >= px(980.) { 15. } else { 9. }))
+            .pl(px(10.))
+            .border_l_1()
             .border_color(theme::border())
-            .text_size(px(10.))
+            .text_size(px(11.))
             .text_color(theme::text_secondary());
-        if pane.exited {
-            return bar.child(tr("Shell 已退出"));
-        }
         let Some((series, values)) = series.and_then(|s| Some((s, s.values.back()?))) else {
-            let msg = if series.is_some_and(|s| s.failed) {
+            return bar.child(if series.is_some_and(|s| s.failed) {
                 tr("资源不可用")
             } else {
                 tr("正在采样…")
-            };
-            return bar.child(format!("{name}   ·   {msg}"));
+            });
         };
-        if wide {
-            bar = bar.child(div().w(px(98.)).truncate().child(name));
-        }
-        let cell = ((width - px(if wide { 150. } else { 42. })) / 5.).max(px(10.));
+        let chart_width = if width >= px(1150.) { 46. } else { 28. };
         for (i, (title, color)) in [
-            ("CPU", 0x22d3ee),
-            ("RAM", 0x88d798),
-            ("Swap", 0xf6b966),
-            ("↓", 0x72acff),
-            ("↑", 0xc59afa),
+            ("CPU", theme::accent_cyan()),
+            ("RAM", theme::accent_green()),
+            ("Swap", theme::accent_amber()),
+            ("↓", theme::accent_blue()),
+            ("↑", theme::badge_link()),
         ]
         .into_iter()
         .enumerate()
         {
+            if i == 2 && width < px(780.) {
+                continue;
+            }
             let value = if i < 3 {
                 format!("{:.0}%", values[i])
             } else {
                 theme::format_speed(values[i]).replace(' ', "")
             };
-            let mut label = format!("{title} {value}");
-            if cell < px(65.) && i >= 3 {
-                label = format!("{title}{}", value.replace("iB/s", "").replace("B/s", "B"));
-            }
             bar = bar.child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(div().truncate().text_color(rgb(color)).child(label))
-                    .child(crate::sparkline::metric_sparkline(
-                        series.values.iter().map(|v| v[i]).collect(),
-                        rgb(color),
-                        rgba((color << 8) | 0x55),
-                        rgba(color << 8),
-                        if i < 3 { 100. } else { 1. },
-                        cell,
-                        px(15.),
-                    )),
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(div().text_color(color).child(title))
+                    .child(
+                        div()
+                            .font_family(theme::mono_font())
+                            .text_color(theme::text_primary())
+                            .text_right()
+                            .min_w(px(if i < 3 { 27. } else { 56. }))
+                            .child(value),
+                    )
+                    .when(width >= px(920.) || (i < 2 && width >= px(780.)), |d| {
+                        d.child(crate::sparkline::metric_sparkline(
+                            series.values.iter().map(|v| v[i]).collect(),
+                            color,
+                            theme::tint(color, 0.33),
+                            theme::tint(color, 0.),
+                            if i < 3 { 100. } else { 1. },
+                            px(chart_width),
+                            px(16.),
+                        ))
+                    }),
             );
         }
         bar
