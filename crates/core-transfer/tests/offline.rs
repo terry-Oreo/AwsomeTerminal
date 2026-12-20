@@ -139,3 +139,64 @@ async fn editor_keeps_listening_after_failed_save() {
         }
     }
 }
+
+#[tokio::test]
+async fn waiting_files_survive_reopen_and_keep_one_record_after_rename_or_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("queue.db");
+    let store = Arc::new(core_store::AppStore::open(&db).unwrap());
+    let bookmark = uuid::Uuid::new_v4();
+    let mgr = TransferManager::new(
+        1,
+        Some(store.clone()),
+        Arc::new(NonInteractiveHandler::strict()),
+    )
+    .with_bookmark(Some(bookmark));
+    let remote = RemotePath::new("/report");
+    let path = dir.path().join("report");
+    std::fs::write(&path, b"original").unwrap();
+    let first = mgr.queue_download(&path, &remote, CancellationToken::new());
+    let second = mgr.queue_upload(&path, &remote, CancellationToken::new());
+    let reopened = core_store::AppStore::open(&db).unwrap();
+    let waiting = reopened.list_transfers(true).unwrap();
+    assert_eq!(waiting.len(), 2);
+    assert!(
+        waiting
+            .iter()
+            .all(|r| r.bookmark_id == Some(bookmark) && r.state == TransferState::Queued)
+    );
+    assert_eq!(mgr.activity(0).len(), 2);
+    let id = waiting
+        .iter()
+        .find(|r| r.direction == TransferDirection::Upload)
+        .unwrap()
+        .id;
+    assert!(mgr.cancel(id));
+    let opts = TransferOptions {
+        conflict_policy: ConflictPolicy::Rename,
+        ..Default::default()
+    };
+    let completed = first.run(&Fake, &opts, None).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    assert_eq!(std::fs::read(&completed.local_path).unwrap(), b"abcdef");
+    assert!(matches!(
+        second.run(&Fake, &opts, None).await,
+        Err(CoreError::Cancelled)
+    ));
+    let rows = reopened.list_transfers(false).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r.id == completed.id
+        && r.local_path == completed.local_path
+        && r.state == TransferState::Completed));
+    assert!(
+        rows.iter()
+            .any(|r| r.id == id && r.state == TransferState::Cancelled)
+    );
+    assert!(reopened.list_transfers(true).unwrap().is_empty());
+    assert!(mgr.activity(0).is_empty());
+
+    drop(mgr.queue_download(&path, &remote, CancellationToken::new()));
+    let interrupted = reopened.list_transfers(true).unwrap();
+    assert_eq!(interrupted.len(), 1);
+    assert_eq!(interrupted[0].state, TransferState::Failed);
+}

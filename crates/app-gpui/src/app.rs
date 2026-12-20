@@ -522,8 +522,9 @@ impl MySftpApp {
                 .spawn(crate::conflicts::batch(true, async move {
                     let mut uploaded = 0usize;
                     let mut last_err: Option<core_model::CoreError> = None;
-                    for local in paths {
-                        match bridge.upload_local_path(local, &target_dir).await {
+                    let jobs: Vec<_> = paths.into_iter().map(|local| bridge.upload_local_path(local, &target_dir)).collect();
+                    for job in jobs {
+                        match job.await {
                             Ok(()) => uploaded += 1,
                             Err(e @ core_model::CoreError::Cancelled) => return (uploaded, Some(e)),
                             Err(e) => last_err = Some(e),
@@ -534,11 +535,11 @@ impl MySftpApp {
                 .await;
             let _ = this.update(cx, |app, cx| match res {
                 Ok((uploaded, None)) => {
-                    app.set_status(tf!("已上传 {uploaded} 个项目", "Uploaded {uploaded} items"), false, cx);
+                    app.set_status(tf!("上传已处理 {uploaded} 项", "Processed {uploaded} upload items"), false, cx);
                     app.refresh_current(cx);
                 }
                 Ok((uploaded, Some(e))) => {
-                    app.set_status(tf!("上传完成 {uploaded} 项，失败: {e}", "Uploaded {uploaded} items. Error: {e}"), true, cx);
+                    app.set_status(tf!("上传已处理 {uploaded} 项，失败: {e}", "Processed {uploaded} upload items. Error: {e}"), true, cx);
                     if uploaded > 0 {
                         app.refresh_current(cx);
                     }
@@ -827,14 +828,17 @@ impl MySftpApp {
                 let mut last = None;
                 let save_as = count == 1 && !entries[0].is_dir_or_link_to_dir() && destination.is_some();
                 let base = destination.unwrap_or_else(BackendBridge::download_folder);
-                for entry in entries {
+                let jobs: Vec<_> = entries.iter().map(|entry| {
                     let dest = if save_as { base.clone() } else { base.join(&entry.name) };
-                    last = Some(bridge.download_to(&entry, dest).await?);
+                    bridge.download_to(entry, dest)
+                }).collect();
+                for job in jobs {
+                    last = Some(job.await?);
                 }
                 Ok::<_, core_model::CoreError>(last)
             })).await;
             let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(Some(dest))) if count == 1 => app.set_status(tf!("下载完成: {}", "Downloaded: {}", dest.display()), false, cx),
+                Ok(Ok(Some(dest))) if count == 1 => app.set_status(tf!("下载处理完毕: {}", "Download processed: {}", dest.display()), false, cx),
                 Ok(Ok(_)) => app.set_status(tf!("已处理 {count} 项", "Processed {count} items"), false, cx),
                 Ok(Err(e)) => app.set_status(tf!("下载停止: {e}", "Download stopped: {e}"), true, cx),
                 Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),

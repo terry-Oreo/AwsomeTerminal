@@ -646,55 +646,49 @@ impl BackendBridge {
         Ok(())
     }
 
-    pub async fn download_to(&self, entry: &FileEntry, dest: PathBuf) -> CoreResult<PathBuf> {
-        let sess = self
-            .current_session()
-            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
-        if std::path::Path::new(&entry.name).file_name().and_then(|n| n.to_str()) != Some(&entry.name) {
-            return Err(CoreError::InvalidPath(entry.name.clone()));
-        }
-        self.check_mounted_paths(&dest, &entry.path)?;
-        let _reservation = self.downloads.reserve(&dest)?;
-        let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
+    // Prepare each file synchronously so the complete selection is journaled
+    // before polling the first transfer. Directory walks queue one listing at a time.
+    pub fn download_to<'a>(&'a self, entry: &'a FileEntry, dest: PathBuf) -> impl Future<Output = CoreResult<PathBuf>> + 'a {
+        let valid = std::path::Path::new(&entry.name).file_name().and_then(|n| n.to_str()) == Some(&entry.name);
         let cancel = CancellationToken::new();
-        if entry.is_dir_or_link_to_dir() {
-            self.manager
-                .download_dir(sess.as_ref(), &entry.path, &dest, &opts, None, cancel)
-                .await?;
-        } else {
-            return Ok(self.manager
-                .download_file(sess.as_ref(), &entry.path, &dest, &opts, None, cancel)
-                .await?.local_path);
+        let job = (valid && !entry.is_dir_or_link_to_dir())
+            .then(|| self.manager.queue_download(&dest, &entry.path, cancel.clone()));
+        async move {
+            if !valid {
+                return Err(CoreError::InvalidPath(entry.name.clone()));
+            }
+            let sess = self.current_session().ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+            self.check_mounted_paths(&dest, &entry.path)?;
+            let _reservation = self.downloads.reserve(&dest)?;
+            let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
+            if let Some(job) = job {
+                return Ok(job.run(sess.as_ref(), &opts, None).await?.local_path);
+            }
+            self.manager.download_dir(sess.as_ref(), &entry.path, &dest, &opts, None, cancel).await?;
+            Ok(dest)
         }
-        Ok(dest)
     }
 
-    pub async fn upload_local_path(
-        &self,
+    pub fn upload_local_path<'a>(
+        &'a self,
         local: PathBuf,
         remote_dir: &RemotePath,
-    ) -> CoreResult<()> {
-        let sess = self
-            .current_session()
-            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
-        let name = local
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "upload".into());
+    ) -> impl Future<Output = CoreResult<()>> + 'a {
+        let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "upload".into());
         let remote = remote_dir.join(name);
-        self.check_mounted_paths(&local, &remote)?;
-        let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
         let cancel = CancellationToken::new();
-        if local.is_dir() {
-            self.manager
-                .upload_dir(sess.as_ref(), &local, &remote, &opts, None, cancel)
-                .await?;
-        } else {
-            self.manager
-                .upload_file(sess.as_ref(), &local, &remote, &opts, None, cancel)
-                .await?;
+        let job = (!local.is_dir()).then(|| self.manager.queue_upload(&local, &remote, cancel.clone()));
+        async move {
+            let sess = self.current_session().ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+            self.check_mounted_paths(&local, &remote)?;
+            let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
+            if let Some(job) = job {
+                job.run(sess.as_ref(), &opts, None).await?;
+            } else {
+                self.manager.upload_dir(sess.as_ref(), &local, &remote, &opts, None, cancel).await?;
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     /// Mounts a remote folder lazily (files download only when opened) and opens it in `editor`.

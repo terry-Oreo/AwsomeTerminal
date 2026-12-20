@@ -222,6 +222,8 @@ impl AppStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 state = excluded.state,
+                local_path = excluded.local_path,
+                remote_path = excluded.remote_path,
                 total_bytes = excluded.total_bytes,
                 transferred_bytes = excluded.transferred_bytes,
                 error = excluded.error,
