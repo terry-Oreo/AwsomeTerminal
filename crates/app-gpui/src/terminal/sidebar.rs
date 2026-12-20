@@ -5,29 +5,62 @@ use core_model::SftpProfile;
 
 pub(super) const WIDTH: f32 = 252.;
 
-pub(super) struct Hosts {
-    saved: Vec<SftpProfile>,
-    aliases: Vec<SftpProfile>,
+enum Row {
+    Section(gpui::SharedString),
+    Host {
+        profile: SftpProfile,
+        title: gpui::SharedString,
+        address: gpui::SharedString,
+    },
 }
+
+pub(super) struct Hosts(Vec<Row>);
 
 impl Hosts {
     fn read(bridge: &BackendBridge) -> Self {
-        let saved = bridge
-            .list_bookmarks()
-            .into_iter()
-            .filter(|p| !p.is_s3())
-            .collect();
-        let aliases = bridge
-            .discover_ssh_config_hosts()
-            .into_iter()
-            .map(|host| {
-                let mut p = SftpProfile::new(host.alias);
-                p.username = host.user;
-                p.port = host.port;
-                p
-            })
-            .collect();
-        Self { saved, aliases }
+        let saved = bridge.list_bookmarks().into_iter().filter(|p| !p.is_s3());
+        let aliases = bridge.discover_ssh_config_hosts().into_iter().map(|host| {
+            let mut p = SftpProfile::new(host.alias);
+            p.username = host.user;
+            p.port = host.port;
+            p
+        });
+        let mut hosts = Self(Vec::new());
+        hosts.extend("SFTP", saved);
+        hosts.extend("~/.ssh/config", aliases);
+        hosts
+    }
+
+    fn extend(&mut self, section: &str, profiles: impl Iterator<Item = SftpProfile>) {
+        let start = self.0.len();
+        self.0.push(Row::Section("".into()));
+        self.0.extend(profiles.map(|p| {
+            let mut address = p.host.clone();
+            if let Some(user) = &p.username {
+                address = format!("{user}@{address}");
+            }
+            if let Some(port) = p.port {
+                address = format!("{address}:{port}");
+            }
+            let title = if p.nickname.is_empty() {
+                &p.host
+            } else {
+                &p.nickname
+            };
+            Row::Host {
+                title: title.clone().into(),
+                address: address.into(),
+                profile: p,
+            }
+        }));
+        self.0[start] = Row::Section(format!("{section}  ·  {}", self.0.len() - start - 1).into());
+    }
+
+    fn profile(&self, index: usize) -> Option<&SftpProfile> {
+        match self.0.get(index)? {
+            Row::Host { profile, .. } => Some(profile),
+            Row::Section(_) => None,
+        }
     }
 }
 
@@ -91,80 +124,96 @@ impl Workspace {
         self.focus_page(w, cx);
     }
 
+    fn launch_host(&mut self, index: usize, files: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self
+            .ssh_sidebar
+            .as_ref()
+            .and_then(|hosts| hosts.profile(index))
+        else {
+            return;
+        };
+        if files {
+            self.open_files(Some(profile.clone()), w, cx);
+        } else {
+            let cwd = profile
+                .default_path
+                .as_deref()
+                .filter(|d| d.starts_with('/'))
+                .unwrap_or("/");
+            self.action(
+                Action::Ssh(
+                    terminal_args(profile),
+                    Remote::from_profile(profile),
+                    cwd.into(),
+                ),
+                w,
+                cx,
+            );
+        }
+    }
+
+    fn host_row(index: usize, row: &Row, cx: &mut Context<Self>) -> gpui::Div {
+        let line = div()
+            .h(px(48.))
+            .w_full()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .px(px(6.));
+        match row {
+            Row::Section(label) => line
+                .text_size(px(11.))
+                .text_color(theme::accent_cyan())
+                .child(label.clone()),
+            Row::Host { title, address, .. } => line
+                .rounded(px(6.))
+                .hover(|s| s.bg(theme::bg_hover()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                        .child(tiny_btn(
+                            ("term", index),
+                            "SSH",
+                            cx.listener(move |s, _, w, cx| s.launch_host(index, false, w, cx)),
+                        ))
+                        .child(tiny_btn(
+                            ("files", index),
+                            "SFTP",
+                            cx.listener(move |s, _, w, cx| s.launch_host(index, true, w, cx)),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .truncate()
+                        .text_color(theme::text_secondary())
+                        .child(address.clone()),
+                ),
+        }
+    }
+
     pub(super) fn host_list(
         &self,
         hosts: &Hosts,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let mut items = div().id("ssh-hosts").flex_1().min_h_0().overflow_y_scroll();
-        for (name, profiles) in [("SFTP", &hosts.saved), ("~/.ssh/config", &hosts.aliases)] {
-            items = items.child(
-                div()
-                    .p(px(6.))
-                    .text_size(px(11.))
-                    .text_color(theme::accent_cyan())
-                    .child(format!("{name}  ·  {}", profiles.len())),
-            );
-            for (index, p) in profiles.iter().enumerate() {
-                let id = format!("{name}-{index}");
-                let ssh = p.clone();
-                let files = p.clone();
-                let mut addr = p.host.clone();
-                if let Some(user) = &p.username {
-                    addr = format!("{user}@{addr}");
-                }
-                if let Some(port) = p.port {
-                    addr = format!("{addr}:{port}");
-                }
-                items = items.child(
-                    div()
-                        .p(px(6.))
-                        .rounded(px(6.))
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(4.))
-                                .items_center()
-                                .child(div().flex_1().truncate().child(p.nickname.clone()))
-                                .child(tiny_btn(
-                                    gpui::SharedString::from(format!("term-{id}")),
-                                    "SSH",
-                                    cx.listener(move |s, _, w, cx| {
-                                        let cwd = ssh
-                                            .default_path
-                                            .as_deref()
-                                            .filter(|d| d.starts_with('/'))
-                                            .unwrap_or("/");
-                                        s.action(
-                                            Action::Ssh(
-                                                terminal_args(&ssh),
-                                                Remote::from_profile(&ssh),
-                                                cwd.into(),
-                                            ),
-                                            w,
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(tiny_btn(
-                                    gpui::SharedString::from(format!("files-{id}")),
-                                    "SFTP",
-                                    cx.listener(move |s, _, w, cx| {
-                                        s.open_files(Some(files.clone()), w, cx)
-                                    }),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .truncate()
-                                .text_color(theme::text_secondary())
-                                .child(addr),
-                        ),
-                );
-            }
-        }
+        let items = gpui::uniform_list(
+            "ssh-hosts",
+            hosts.0.len(),
+            cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
+                let Some(hosts) = &s.ssh_sidebar else {
+                    return vec![];
+                };
+                range
+                    .filter_map(|i| Some(Self::host_row(i, hosts.0.get(i)?, cx)))
+                    .collect()
+            }),
+        )
+        .flex_1()
+        .min_h_0();
         div()
             .w(px(WIDTH))
             .flex_none()
@@ -205,6 +254,21 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn virtual_rows_keep_section_offsets_and_connection_details() {
+        let mut hosts = Hosts(Vec::new());
+        hosts.extend(
+            "SFTP",
+            (0..1000).map(|i| SftpProfile::new(format!("host-{i}"))),
+        );
+        hosts.extend("config", std::iter::once(SftpProfile::new("alias")));
+        assert!(hosts.profile(0).is_none());
+        assert_eq!(hosts.profile(1000).unwrap().host, "host-999");
+        assert!(hosts.profile(1001).is_none());
+        assert_eq!(hosts.profile(1002).unwrap().host, "alias");
+        assert!(hosts.profile(1003).is_none());
+    }
+
     #[test]
     fn ssh_keeps_alias_identity_and_quotes_directory() {
         let mut p = SftpProfile::new("lab");
