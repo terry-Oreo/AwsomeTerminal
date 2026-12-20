@@ -532,3 +532,49 @@ async fn pipelined_transfer_4mb_with_short_reads_and_cancel() {
         .unwrap_err();
     assert!(matches!(cancel_err, CoreError::Cancelled));
 }
+
+/// The loopback fixture supplies its own aliases, keys and known_hosts.
+#[tokio::test]
+#[ignore = "run via scripts/test-ssh-loopback.py"]
+async fn openssh_loopback_round_trip() {
+    let config = std::path::PathBuf::from(std::env::var_os("OREOTERM_TEST_SSH_CONFIG").unwrap());
+    let mut p = SftpProfile::new("target");
+    p.ssh_config_path = Some(config.clone());
+    p.use_ssh_agent = false;
+    let session = connect_sftp(
+        &p,
+        &AuthCredentials::default(),
+        Arc::new(NonInteractiveHandler::default()),
+    )
+    .await
+    .unwrap();
+    let root = core_model::RemotePath::new(config.parent().unwrap().to_str().unwrap());
+    let marker = root.join("fixture.txt");
+    assert!(session.exists(&marker).await.unwrap());
+    let mut from_files = session.open_terminal_args(&root);
+    assert!(from_files.pop().unwrap().starts_with("cd "));
+    for args in [proto_sftp::ssh_config::terminal_args(&p, None), from_files] {
+        let result = std::process::Command::new("/usr/bin/ssh")
+            .args(args)
+            .arg("printf jump-ok")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, b"jump-ok");
+    }
+    // Even with the destination reachable, an invalid first hop must stop OpenSSH.
+    p.proxy_jump = Some("edge:0".into());
+    let result = std::process::Command::new("/usr/bin/ssh")
+        .args(proto_sftp::ssh_config::terminal_args(&p, None))
+        .arg("printf unexpected")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+}
