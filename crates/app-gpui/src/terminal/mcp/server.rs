@@ -29,6 +29,7 @@ pub(super) async fn invoke(tx: &mpsc::Sender<Request>, tool: Tool) -> Reply {
 }
 
 pub(super) struct Server {
+    pub(super) activity: super::Activity,
     path: PathBuf,
     _runtime: Runtime,
     _lock: File,
@@ -67,6 +68,7 @@ impl Server {
         });
         Ok((
             Self {
+                activity: Default::default(),
                 path,
                 _runtime: runtime,
                 _lock: lock,

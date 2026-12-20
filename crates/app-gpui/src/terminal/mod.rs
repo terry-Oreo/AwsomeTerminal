@@ -1327,6 +1327,7 @@ impl Workspace {
                     ))
                 },
             )
+            .when(!self.show_files, |d| d.child(self.mcp_badge(cx)))
             .when(self.bridge.get().is_some(), |d| {
                 d.child(self.button(
                     "progress",

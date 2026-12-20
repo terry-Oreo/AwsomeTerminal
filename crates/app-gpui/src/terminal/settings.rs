@@ -256,6 +256,17 @@ impl Workspace {
         hide_settings(w, cx)
     }
 
+    pub(super) fn open_mcp_settings(&mut self, cx: &mut Context<Self>) {
+        self.commit_settings_field(cx);
+        self.finish_slider(cx);
+        self.show_settings(cx);
+        if let Some(settings) = &mut self.settings {
+            *settings = Settings { page: Page::Mcp, ..Default::default() };
+        }
+        self.settings_marked.clear();
+        cx.notify();
+    }
+
     pub(super) fn show_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.settings_window {
             if handle.update(cx, |_, w, _| w.activate_window()).is_ok() {

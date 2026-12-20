@@ -24,19 +24,27 @@ pub(in crate::terminal) struct Grant {
     // Separate from the PTY ID. Revocation invalidates previously copied IDs.
     id: Uuid,
     pub access: Access,
-    server: Rc<Server>,
+    pub(super) server: Rc<Server>,
 }
 
 impl Workspace {
-    fn handle_mcp(mut requests: tokio::sync::mpsc::Receiver<Request>, cx: &mut Context<Self>) {
+    fn handle_mcp(
+        mut requests: tokio::sync::mpsc::Receiver<Request>,
+        activity: super::Activity,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             while let Some(req) = requests.recv().await {
                 if req.reply.is_closed() {
                     continue;
                 }
                 if this
-                    .update(cx, |s, _| {
-                        let _ = req.reply.send(execute(&s.tabs, req.tool));
+                    .update(cx, |s, cx| {
+                        let result = execute(&s.tabs, req.tool);
+                        let ok = result.is_ok();
+                        if req.reply.send(result).is_ok() && ok {
+                            activity.record(cx);
+                        }
                     })
                     .is_err()
                 {
@@ -53,7 +61,7 @@ impl Workspace {
     ) -> io::Result<()> {
         if self.mcp_http.take().is_none() {
             let (endpoint, requests) = super::Endpoint::start()?;
-            Self::handle_mcp(requests, cx);
+            Self::handle_mcp(requests, endpoint.activity.clone(), cx);
             self.mcp_http = Some(endpoint);
         }
         Ok(())
@@ -87,7 +95,7 @@ impl Workspace {
                 server
             } else {
                 let (server, requests) = Server::bind(&host::private_dir()?)?;
-                Self::handle_mcp(requests, cx);
+                Self::handle_mcp(requests, server.activity.clone(), cx);
                 Rc::new(server)
             };
             pane.mcp = Some(Grant {

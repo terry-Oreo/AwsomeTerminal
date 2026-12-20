@@ -28,6 +28,7 @@ struct Auth {
 }
 
 pub(in crate::terminal) struct Endpoint {
+    pub(super) activity: super::Activity,
     auth: Arc<Auth>,
     _runtime: Runtime,
 }
@@ -67,6 +68,7 @@ impl Endpoint {
         });
         Ok((
             Self {
+                activity: Default::default(),
                 auth,
                 _runtime: runtime,
             },
