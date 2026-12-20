@@ -14,7 +14,11 @@ enum Row {
     },
 }
 
-pub(super) struct Hosts(Vec<Row>);
+#[derive(Default)]
+pub(super) struct Hosts {
+    rows: Vec<Row>,
+    pressed: Option<usize>,
+}
 
 impl Hosts {
     fn read(bridge: &BackendBridge) -> Self {
@@ -29,14 +33,14 @@ impl Hosts {
             p.port = host.port;
             p
         });
-        let mut hosts = Self(Vec::new());
+        let mut hosts = Self::default();
         for (id,name) in catalog.names {
             if let Some(items) = saved.remove(&Some(id)) {
                 hosts.extend(&format!("SFTP  /  {name}"), items.into_iter());
             }
         }
-        if hosts.0.is_empty() || saved.contains_key(&None) {
-            let label = if hosts.0.is_empty() { "SFTP" } else { tr("未分组") };
+        if hosts.rows.is_empty() || saved.contains_key(&None) {
+            let label = if hosts.rows.is_empty() { "SFTP" } else { tr("未分组") };
             hosts.extend(label, saved.remove(&None).unwrap_or_default().into_iter());
         }
         hosts.extend("~/.ssh/config", aliases);
@@ -44,9 +48,9 @@ impl Hosts {
     }
 
     fn extend(&mut self, section: &str, profiles: impl Iterator<Item = SftpProfile>) {
-        let start = self.0.len();
-        self.0.push(Row::Section("".into()));
-        self.0.extend(profiles.map(|p| {
+        let start = self.rows.len();
+        self.rows.push(Row::Section("".into()));
+        self.rows.extend(profiles.map(|p| {
             let mut address = p.host.clone();
             if let Some(user) = &p.username {
                 address = format!("{user}@{address}");
@@ -65,15 +69,28 @@ impl Hosts {
                 profile: p,
             }
         }));
-        self.0[start] = Row::Section(format!("{section}  ·  {}", self.0.len() - start - 1).into());
+        self.rows[start] = Row::Section(format!("{section}  ·  {}", self.rows.len() - start - 1).into());
     }
 
     fn is_empty(&self) -> bool {
-        !self.0.iter().any(|row| matches!(row, Row::Host { .. }))
+        !self.rows.iter().any(|row| matches!(row, Row::Host { .. }))
+    }
+
+    // A fast scroll may replace the row under a stationary pointer between presses.
+    fn press(&mut self, index: usize, clicks: usize, button: Option<bool>, files: bool) -> Option<bool> {
+        let previous = self.pressed.take();
+        if button.is_none() {
+            if clicks == 1 {
+                self.pressed = Some(index);
+            } else if previous != Some(index) {
+                return None;
+            }
+        }
+        launch_target(clicks, button, files)
     }
 
     fn profile(&self, index: usize) -> Option<&SftpProfile> {
-        match self.0.get(index)? {
+        match self.rows.get(index)? {
             Row::Host { profile, .. } => Some(profile),
             Row::Section(_) => None,
         }
@@ -126,16 +143,9 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(files) = launch_target(clicks, button, self.show_files) else {
-            return;
-        };
-        let Some(profile) = self
-            .ssh_sidebar
-            .as_ref()
-            .and_then(|hosts| hosts.profile(index))
-        else {
-            return;
-        };
+        let Some(hosts) = &mut self.ssh_sidebar else { return; };
+        let Some(files) = hosts.press(index, clicks, button, self.show_files) else { return; };
+        let Some(profile) = self.ssh_sidebar.as_ref().and_then(|hosts| hosts.profile(index)) else { return; };
         if files {
             self.open_files(Some(profile.clone()), w, cx);
         } else {
@@ -220,13 +230,13 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let items = gpui::uniform_list(
             "ssh-hosts",
-            hosts.0.len(),
+            hosts.rows.len(),
             cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
                 let Some(hosts) = &s.ssh_sidebar else {
                     return vec![];
                 };
                 range
-                    .filter_map(|i| Some(Self::host_row(i, hosts.0.get(i)?, cx)))
+                    .filter_map(|i| Some(Self::host_row(i, hosts.rows.get(i)?, cx)))
                     .collect()
             }),
         )
@@ -319,8 +329,19 @@ mod tests {
     }
 
     #[test]
+    fn double_click_never_launches_a_different_row_after_scroll() {
+        let mut hosts = Hosts::default();
+        assert_eq!(hosts.press(1, 1, None, false), None);
+        assert_eq!(hosts.press(42, 2, None, false), None);
+        assert_eq!(hosts.press(42, 1, None, true), None);
+        assert_eq!(hosts.press(42, 2, None, true), Some(true));
+        assert_eq!(hosts.press(42, 1, Some(false), true), Some(false));
+        assert_eq!(hosts.press(42, 2, None, true), None);
+    }
+
+    #[test]
     fn virtual_rows_keep_section_offsets_and_connection_details() {
-        let mut hosts = Hosts(Vec::new());
+        let mut hosts = Hosts::default();
         assert!(hosts.is_empty());
         hosts.extend(
             "SFTP",

@@ -397,6 +397,7 @@ fn english_label(label: &str) -> &str {
         "暂无 SFTP 书签。点击右上角「+ 新建」添加，或从 SSH Config 收藏。" => "No SFTP bookmarks. Click + New or save an SSH Config host.",
         "暂无 S3 书签。点击右上角「+ 新建」配置 AWS S3 或兼容对象存储。" => "No S3 bookmarks. Click + New to add an S3-compatible service.",
         "未在 ~/.ssh/config 中发现可用主机别名。" => "No host aliases found in ~/.ssh/config.",
+        "双击或回车连接" => "Double-click or ↵ to connect",
         "书签与连接" => "Bookmarks & Connections",
         "右键文件夹选择「在本地编辑器打开」" => "Right-click a folder and choose Open in Local Editor.",
         "打开" => "Open",

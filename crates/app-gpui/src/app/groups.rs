@@ -36,6 +36,7 @@ pub(super) struct Groups {
 
 impl MySftpApp {
     pub(super) fn reload_bookmarks(&mut self) {
+        self.selected_bookmark = None;
         self.pending_delete = None;
         let state = &mut self.groups;
         let Ok(groups) = self.bridge.store.bookmark_groups() else {

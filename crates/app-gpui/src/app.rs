@@ -113,6 +113,12 @@ enum BookmarkCategory {
     SshConfig,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BookmarkTarget {
+    Saved(Uuid),
+    Alias(usize),
+}
+
 #[derive(Default)]
 struct BookmarkGroups {
     sftp: Vec<Arc<SftpProfile>>,
@@ -159,6 +165,7 @@ pub struct MySftpApp {
     editor_watches: Vec<EditorWatchInfo>,
     bookmarks_open: bool,
     pending_delete: Option<Uuid>,
+    selected_bookmark: Option<BookmarkTarget>,
     bookmark_category: BookmarkCategory,
     bookmark_updates: Option<gpui::Task<()>>,
     navigation: usize,
@@ -230,6 +237,7 @@ impl MySftpApp {
             editor_watches: Vec::new(),
             bookmarks_open: false,
             pending_delete: None,
+            selected_bookmark: None,
             bookmark_category: BookmarkCategory::All,
             bookmark_updates: None,
             navigation: 0,
@@ -306,6 +314,7 @@ impl MySftpApp {
         }
         self.context_menu = None;
         self.pending_delete = None;
+        self.selected_bookmark = None;
         self.bookmarks_open = !self.bookmarks_open;
         if self.bookmarks_open {
             self.reload_bookmarks();
@@ -1343,6 +1352,30 @@ impl MySftpApp {
             })
     }
 
+    fn select_bookmark(&mut self, target: BookmarkTarget, clicks: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_delete.take().is_some() {
+            self.selected_bookmark = None;
+        } else if clicks == 2 && self.selected_bookmark == Some(target) {
+            self.connect_selected(cx);
+        } else {
+            w.focus(&self.focus_handle, cx);
+            self.selected_bookmark = Some(target);
+        }
+        cx.notify();
+    }
+
+    fn connect_selected(&mut self, cx: &mut Context<Self>) {
+        let profile = match self.selected_bookmark.take() {
+            Some(BookmarkTarget::Saved(id)) => self.bookmarks.sftp.iter().chain(&self.bookmarks.s3)
+                .find(|p| p.id == id).map(|p| (**p).clone()),
+            Some(BookmarkTarget::Alias(i)) => self.ssh_hosts.get(i).map(|h| SftpProfile::new(&h.alias)),
+            None => None,
+        };
+        if let Some(profile) = profile {
+            self.connect_profile(profile, cx);
+        }
+    }
+
     fn render_bookmark_row(
         &self,
         bm: Arc<SftpProfile>,
@@ -1372,7 +1405,7 @@ impl MySftpApp {
         let group_name = self.groups.catalog.members.get(&bm.id)
             .and_then(|id| self.groups.catalog.names.iter().find(|(key,_)|key==id))
             .map(|(_,name)|name.clone());
-        let bm_click = Arc::clone(&bm);
+        let target = BookmarkTarget::Saved(bm.id);
         let bm_id = bm.id;
         div()
             .id(SharedString::from(format!("bm-{bm_id}")))
@@ -1386,17 +1419,12 @@ impl MySftpApp {
                 d.bg(theme::bg_selected()).child(selection_bar())
             })
             .cursor_pointer()
+            .border_1().border_color(gpui::transparent_black())
+            .when(self.selected_bookmark == Some(target), |d| d.border_color(theme::accent_cyan()))
             .hover(|s| s.bg(theme::bg_hover()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if this.pending_delete.take().is_some() {
-                        cx.notify();
-                        return;
-                    }
-                    this.connect_profile((*bm_click).clone(), cx);
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                this.select_bookmark(target, e.click_count, w, cx);
+            }))
             .flex()
             .items_center()
             .justify_between()
@@ -1447,7 +1475,7 @@ impl MySftpApp {
         active: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let alias = h.alias.clone();
+        let target = BookmarkTarget::Alias(i);
         let host_for_save = h.clone();
         let sub = match (&h.user, &h.hostname) {
             (Some(u), Some(hn)) => format!("{u}@{hn}"),
@@ -1464,13 +1492,12 @@ impl MySftpApp {
             .pl(px(23.))
             .rounded(px(8.))
             .cursor_pointer()
+            .border_1().border_color(gpui::transparent_black())
+            .when(self.selected_bookmark == Some(target), |d| d.border_color(theme::accent_cyan()))
             .hover(|s| s.bg(theme::bg_hover()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.connect_profile(SftpProfile::new(&alias), cx);
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                this.select_bookmark(target, e.click_count, w, cx);
+            }))
             .flex()
             .items_center()
             .justify_between()
@@ -1666,7 +1693,9 @@ impl MySftpApp {
                             .text_color(theme::text_primary())
                             .flex().items_center().gap(px(8.))
                             .child(Icon::Bookmark.view(16.).text_color(theme::accent_cyan()))
-                            .child(tr("书签与连接")),
+                            .child(tr("书签与连接"))
+                            .child(div().text_size(px(11.)).text_color(theme::text_secondary())
+                                .child(tr("双击或回车连接"))),
                     )
                     .child(
                         div()
@@ -1709,6 +1738,7 @@ impl MySftpApp {
                         category == BookmarkCategory::All,
                         cx.listener(|this, _, _, cx| {
                             this.pending_delete = None;
+                            this.selected_bookmark = None;
                             this.bookmark_category = BookmarkCategory::All;
                             cx.notify();
                         }),
@@ -1719,6 +1749,7 @@ impl MySftpApp {
                         category == BookmarkCategory::Sftp,
                         cx.listener(|this, _, _, cx| {
                             this.pending_delete = None;
+                            this.selected_bookmark = None;
                             this.bookmark_category = BookmarkCategory::Sftp;
                             cx.notify();
                         }),
@@ -1729,6 +1760,7 @@ impl MySftpApp {
                         category == BookmarkCategory::S3,
                         cx.listener(|this, _, _, cx| {
                             this.pending_delete = None;
+                            this.selected_bookmark = None;
                             this.bookmark_category = BookmarkCategory::S3;
                             cx.notify();
                         }),
@@ -1739,6 +1771,7 @@ impl MySftpApp {
                         category == BookmarkCategory::SshConfig,
                         cx.listener(|this, _, _, cx| {
                             this.pending_delete = None;
+                            this.selected_bookmark = None;
                             this.bookmark_category = BookmarkCategory::SshConfig;
                             cx.notify();
                         }),
@@ -3369,6 +3402,12 @@ impl Render for MySftpApp {
                         "tab" => form.focus_next(e.keystroke.modifiers.shift, window, cx),
                         _ => return,
                     }
+                    cx.stop_propagation();
+                    return;
+                }
+                if e.keystroke.key == "enter" && s.bookmarks_open && s.modal.is_none()
+                    && s.pending_delete.is_none() && s.selected_bookmark.is_some() && s.focus_handle.is_focused(window) {
+                    s.connect_selected(cx);
                     cx.stop_propagation();
                     return;
                 }

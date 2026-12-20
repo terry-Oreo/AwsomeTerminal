@@ -95,6 +95,7 @@ impl MySftpApp {
         ssh: Option<&SshConfigHost>,
         cx: &mut Context<Self>,
     ) {
+        self.selected_bookmark = None;
         self.pending_delete = None;
         let source = if let Some(bm) = editing {
             bm.clone()
@@ -790,7 +791,20 @@ impl MySftpApp {
                 .active(|d| d.opacity(0.8))
                 .child(icon.view(15.).text_color(color))
         };
+        let launch = Arc::clone(&bm);
         row.child(
+            action("connect-bm", Icon::Connect, tr("连接"), theme::accent_green()).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if e.click_count == 1 && app.pending_delete.take().is_none() {
+                        app.connect_profile((*launch).clone(), cx);
+                    }
+                    cx.notify();
+                }),
+            ),
+        )
+        .child(
             action("edit-bm", Icon::Edit, tr("编辑书签"), theme::accent_cyan()).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |app, _, w, cx| {
@@ -805,6 +819,7 @@ impl MySftpApp {
                 cx.listener(move |app, _, w, cx| {
                     cx.stop_propagation();
                     w.focus(&app.focus_handle, cx);
+                    app.selected_bookmark = None;
                     app.pending_delete = Some(id);
                     cx.notify();
                 }),
