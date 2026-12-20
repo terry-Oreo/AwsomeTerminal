@@ -154,6 +154,7 @@ impl MySftpApp {
             bridge
                 .active_profile()
                 .map(|p| format!("{}:{}", p.host, p.effective_port()))
+                .or_else(|| bridge.external_label())
                 .unwrap_or_default()
         };
         let detail = format!("{} → {}  {dir}", host(&source), host(&target));

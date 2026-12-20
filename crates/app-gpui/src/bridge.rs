@@ -23,6 +23,7 @@ use proto_s3::{ResolvedS3Config, S3Credentials, connect_s3};
 use proto_sftp::{AuthCredentials, connect_sftp};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -221,6 +222,35 @@ fn check_separate_paths(local: &std::path::Path, mounted: &std::path::Path) -> C
     Ok(())
 }
 
+enum ExternalTarget {
+    Remote(String),
+    Mounted { root: PathBuf, device: u64, inode: u64 },
+}
+
+impl ExternalTarget {
+    fn mounted(path: PathBuf) -> CoreResult<Self> {
+        let root = path.canonicalize()?;
+        let meta = root.metadata()?;
+        Ok(Self::Mounted { root, device: meta.dev(), inode: meta.ino() })
+    }
+
+    fn mounted_path(&self) -> CoreResult<Option<&PathBuf>> {
+        let Self::Mounted { root, device, inode } = self else { return Ok(None) };
+        let meta = root.metadata()?;
+        if (meta.dev(), meta.ino()) != (*device, *inode) {
+            return Err(CoreError::Disconnected(tf!("挂载目录已改变，请重新选择。", "Mounted folder changed. Select it again.")));
+        }
+        Ok(Some(root))
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Remote(name) => format!("rclone://{name}"),
+            Self::Mounted { root, .. } => root.display().to_string(),
+        }
+    }
+}
+
 pub struct BackendBridge {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub store: Arc<AppStore>,
@@ -231,7 +261,7 @@ pub struct BackendBridge {
     pub editors: Vec<LocalEditor>,
     downloads: Arc<Downloads>,
     connections: Arc<Mutex<HashMap<Uuid, std::sync::Weak<BackendBridge>>>>,
-    mounted_root: std::sync::OnceLock<PathBuf>,
+    external: std::sync::OnceLock<ExternalTarget>,
     pub s3: std::sync::OnceLock<Arc<proto_s3::S3SessionHandle>>,
     active_session: Mutex<Option<(Option<SftpProfile>, Arc<dyn ProtocolSession>)>>,
     mounts: Arc<Mutex<HashMap<Uuid, LazyFolderMount>>>,
@@ -276,7 +306,7 @@ impl BackendBridge {
             editors,
             downloads: Arc::default(),
             connections: Arc::default(),
-            mounted_root: Default::default(),
+            external: Default::default(),
             s3: Default::default(),
             active_session: Mutex::new(None),
             mounts: Arc::default(),
@@ -298,7 +328,7 @@ impl BackendBridge {
             editors: self.editors.clone(),
             downloads: self.downloads.clone(),
             connections: self.connections.clone(),
-            mounted_root: Default::default(),
+            external: Default::default(),
             s3: Default::default(),
             active_session: Mutex::new(None),
             mounts: self.mounts.clone(),
@@ -422,23 +452,35 @@ impl BackendBridge {
     }
 
     pub fn check_mounted_paths(&self, local: &std::path::Path, remote: &RemotePath) -> CoreResult<()> {
-        if let Some(root) = self.mounted_root.get() {
+        if let Some(target) = self.external.get() && let Some(root) = target.mounted_path()? {
             check_separate_paths(local, &root.join(remote.as_str().trim_start_matches('/')))?;
         }
         Ok(())
     }
 
+    pub fn external_label(&self) -> Option<String> {
+        self.external.get().map(ExternalTarget::label)
+    }
+
+    pub fn external_reconnect(&self) -> CoreResult<Option<(String, Option<PathBuf>)>> {
+        Ok(match self.external.get() {
+            Some(ExternalTarget::Remote(name)) => Some((name.clone(), None)),
+            Some(target) => Some((String::new(), target.mounted_path()?.cloned())),
+            None => None,
+        })
+    }
+
     pub async fn connect_external(&self, name: String, mounted: Option<PathBuf>, root: &RemotePath) -> CoreResult<Vec<FileEntry>> {
-        let session = match mounted {
-            Some(path) => {
-                let root = path.canonicalize()?;
-                let session = proto_sftp::rclone::mounted(&root).await?;
-                self.mounted_root.set(root).map_err(|_| CoreError::Other("Already mounted".into()))?;
-                session
-            }
-            None => proto_sftp::rclone::connect(&name).await?,
+        let target = match mounted {
+            Some(path) => ExternalTarget::mounted(path)?,
+            None => ExternalTarget::Remote(name),
+        };
+        let session = match &target {
+            ExternalTarget::Mounted { root, .. } => proto_sftp::rclone::mounted(root).await?,
+            ExternalTarget::Remote(name) => proto_sftp::rclone::connect(name).await?,
         };
         let entries = session.list(root).await?;
+        self.external.set(target).map_err(|_| CoreError::Other("Already connected".into()))?;
         *self.active_session.lock().unwrap() = Some((None, Arc::new(session)));
         Ok(entries)
     }
@@ -921,6 +963,21 @@ fn resolve_s3_keychain_creds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_does_not_silently_switch_to_a_replacement_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mount = tmp.path().join("volume");
+        std::fs::create_dir(&mount).unwrap();
+        let target = ExternalTarget::mounted(mount.clone()).unwrap();
+        assert_eq!(target.mounted_path().unwrap(), Some(&mount.canonicalize().unwrap()));
+        std::fs::rename(&mount, tmp.path().join("old")).unwrap();
+        std::fs::create_dir(&mount).unwrap();
+        assert!(target.mounted_path().is_err());
+        let remote = ExternalTarget::Remote("My Cloud".into());
+        assert_eq!(remote.label(), "rclone://My Cloud");
+        assert!(remote.mounted_path().unwrap().is_none());
+    }
 
     #[test]
     fn mounted_transfers_reject_overlapping_trees_and_aliases() {

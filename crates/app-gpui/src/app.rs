@@ -426,7 +426,11 @@ impl MySftpApp {
                 self.connect_profile(profile, cx);
                 return;
             }
-            self.set_status(tr("请输入目标主机或 sftp:// / s3:// URI"), true, cx);
+            match self.bridge.external_reconnect() {
+                Ok(Some((name, mounted))) => self.open_external(name, mounted, self.browser.current_dir.clone(), cx),
+                Err(e) => self.set_status(e.to_string(), true, cx),
+                Ok(None) => self.set_status(tf!("请输入主机或 sftp://、s3://、rclone:// 地址", "Enter a host or an sftp://, s3:// or rclone:// address"), true, cx),
+            }
             return;
         }
         if let Some(address) = trimmed.strip_prefix("rclone://") {
