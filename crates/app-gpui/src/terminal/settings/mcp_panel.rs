@@ -7,7 +7,9 @@ pub(super) enum Setup {
     Idle,
     Pending(uuid::Uuid),
     Confirm(Plan),
-    Message(&'static str),
+    Installed(Client),
+    Removed,
+    Error(&'static str),
 }
 
 impl Workspace {
@@ -28,13 +30,13 @@ impl Workspace {
                 return client
                     .detect()
                     .map(Setup::Confirm)
-                    .unwrap_or_else(Setup::Message);
+                    .unwrap_or_else(Setup::Error);
             };
-            Setup::Message(match plan.apply(!plan.installed) {
-                Ok(()) if plan.installed => tr("已移除，请重载客户端。"),
-                Ok(()) => tr("已配置。请重载客户端，在向导中验证连接。"),
-                Err(e) => e,
-            })
+            match plan.apply(!plan.installed) {
+                Ok(()) if plan.installed => Setup::Removed,
+                Ok(()) => Setup::Installed(client),
+                Err(e) => Setup::Error(e),
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -75,7 +77,8 @@ impl Workspace {
                 control(
                     client.name(),
                     label,
-                    matches!(state,Setup::Confirm(p) if p.client==client),
+                    matches!(state,Setup::Confirm(p) if p.client==client)
+                        || matches!(state,Setup::Installed(c) if *c==client),
                 )
                 .on_click(cx.listener(move |s, _, _, cx| s.setup_client(client, None, cx))),
             );
@@ -89,19 +92,77 @@ impl Workspace {
                 } else {
                     tr("确认写入")
                 };
-                body.child(div().text_color(theme::text_primary()).child(format!(
-                    "{} {} · {} · oreoterm · stdio",
-                    p.client.name(),
-                    p.version,
-                    tr("当前用户")
-                )))
-                .child(
-                    div().id("mcp-destination").overflow_x_scroll().child(
-                        div()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font())
-                            .child(format!("{}\n{} --mcp", p.target.display(), p.exe.display())),
-                    ),
+                let path = |id: &'static str, label: &'static str, value: String| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().w(px(78.)).flex_none().child(label))
+                        .child(
+                            div()
+                                .id(id)
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .tooltip(crate::terminal::hint(value.clone()))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .font_family(theme::mono_font())
+                                        .text_color(theme::text_primary())
+                                        .child(value),
+                                ),
+                        )
+                };
+                let badge = if p.installed {
+                    tr("已配置")
+                } else {
+                    tr("等待确认")
+                };
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(theme::bg_base())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(Icon::User.view(15.).text_color(theme::accent_cyan()))
+                                .child(div().flex_1().text_color(theme::text_primary()).child(
+                                    format!(
+                                        "{} {} · {} · oreoterm · stdio",
+                                        p.client.name(),
+                                        p.version,
+                                        tr("当前用户")
+                                    ),
+                                ))
+                                .child(
+                                    div()
+                                        .text_color(if p.installed {
+                                            theme::accent_green()
+                                        } else {
+                                            theme::accent_amber()
+                                        })
+                                        .child(badge),
+                                ),
+                        )
+                        .child(path(
+                            "mcp-destination",
+                            tr("配置文件"),
+                            p.target.display().to_string(),
+                        ))
+                        .child(path(
+                            "mcp-command",
+                            tr("启动命令"),
+                            format!("{} --mcp", p.exe.display()),
+                        )),
                 )
                 .child(
                     div()
@@ -109,33 +170,61 @@ impl Workspace {
                         .items_center()
                         .gap(px(6.))
                         .child(
-                            control("setup-confirm", label, !p.installed).on_click(cx.listener(
-                                move |s, _, _, cx| {
+                            control("setup-confirm", label, !p.installed)
+                                .when(p.installed, |d| d.text_color(theme::accent_red()))
+                                .on_click(cx.listener(move |s, _, _, cx| {
                                     if matches!(
                                         s.settings.as_ref().map(|st| &st.setup),
                                         Some(Setup::Confirm(_))
                                     ) {
                                         s.setup_client(plan.client, Some(plan.clone()), cx);
                                     }
-                                },
-                            )),
+                                })),
                         )
                         .child(
-                            control("setup-cancel", tr("取消"), false).on_click(cx.listener(
-                                |s, _, _, cx| {
-                                    if let Some(st) = &mut s.settings {
-                                        st.setup = Setup::Idle;
-                                    }
-                                    cx.notify();
+                            control(
+                                "setup-cancel",
+                                if p.installed {
+                                    tr("保留配置")
+                                } else {
+                                    tr("取消")
                                 },
-                            )),
+                                false,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if let Some(st) = &mut s.settings
+                                    && let Setup::Confirm(plan) = &st.setup
+                                {
+                                    st.setup = if plan.installed {
+                                        Setup::Installed(plan.client)
+                                    } else {
+                                        Setup::Idle
+                                    };
+                                }
+                                cx.notify();
+                            })),
                         )
                         .child(tr("不会自动共享分屏。")),
                 )
             }
-            Setup::Message(text) => {
-                body.child(div().text_color(theme::text_primary()).child(*text))
-            }
+            Setup::Installed(_) => body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .rounded(px(7.))
+                    .p(px(9.))
+                    .bg(theme::tint(theme::accent_green(), 0.09))
+                    .child(Icon::Check.view(16.).text_color(theme::accent_green()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(theme::text_primary())
+                            .child(tr("已配置。请重载客户端，在向导中验证连接。")),
+                    ),
+            ),
+            Setup::Removed => body.child(tr("已移除，请重载客户端。")),
+            Setup::Error(text) => body.child(div().text_color(theme::accent_amber()).child(*text)),
             _ => body,
         }
     }
@@ -299,7 +388,16 @@ impl Workspace {
         match step {
             Guide::Client => {
                 body = body.child(self.client_card(settings, cx));
+                if matches!(
+                    settings.setup,
+                    Setup::Pending(_) | Setup::Confirm(_) | Setup::Removed
+                ) {
+                    return body;
+                }
                 let hint = match settings.mcp_client {
+                    _ if matches!(settings.setup, Setup::Installed(_)) => {
+                        tr("无需手动合并。下一步只授权测试分屏。")
+                    }
                     Config::Toml => tr("在 Codex 的 config.toml 中合并 oreoterm 配置段。"),
                     Config::VsCode => {
                         tr("将 oreoterm 添加到 VS Code 的 mcp.json 的 servers 对象。")
@@ -383,7 +481,7 @@ impl Workspace {
                 };
                 body=body.child(card().child(heading(if success {Icon::Check} else {Icon::Network},tr("验证连接")))
                     .child(div().text_color(if success {theme::accent_green()} else {theme::accent_cyan()}).child(message))
-                    .child(tr("在已配置的客户端中发送下方提示，收到新请求后此页自动更新。"))
+                    .when(!success, |d| d.child(tr("在已配置的客户端中发送下方提示，收到新请求后此页自动更新。"))
                     .child(div().rounded(px(7.)).p(px(10.)).bg(theme::bg_base()).child(prompt))
                     .child(div().flex().child(control("copy-test",if copied {tr("已复制")} else {tr("复制验证提示")},true)
                         .on_mouse_down(MouseButton::Left,cx.listener(move |s,_,_,cx|{
@@ -391,7 +489,7 @@ impl Workspace {
                             if let Some(st)=&mut s.settings {st.guide=Some(Guide::Verify{since,copied:true});}
                             cx.notify();
                         }))))
-                    .when(!success,|d|d.child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(
+                    .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(
                         if http {tr("若一直等待，请核对本次启动的 URL 和令牌。")} else {tr("若一直等待，请检查命令路径与 --mcp 参数并重新加载服务。")}
                     ))));
                 nav = nav
@@ -462,7 +560,17 @@ impl Workspace {
                 }),
             )
         };
-        let mut options = div().flex().items_center().gap(px(5.)).flex_wrap();
+        let mut options = div().flex().items_center().gap(px(5.)).flex_wrap().when(
+            selected != Config::Url,
+            |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::text_secondary())
+                        .child(tr("手动配置")),
+                )
+            },
+        );
         for (kind, label) in [
             (Config::Json, tr("通用 JSON")),
             (Config::VsCode, "VS Code"),
@@ -474,9 +582,7 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(move |s, _, _, cx| {
                     if let Some(st) = &mut s.settings {
-                        if matches!(st.setup, Setup::Confirm(_)) {
-                            st.setup = Setup::Idle;
-                        }
+                        st.setup = Setup::Idle;
                         st.mcp_client = kind;
                         st.mcp_copied = None;
                     }
@@ -492,6 +598,21 @@ impl Workspace {
                 .text_color(theme::text_secondary())
                 .child(if http { "Streamable HTTP" } else { "stdio" }),
         );
+        if !http && !matches!(settings.setup, Setup::Idle | Setup::Error(_)) {
+            if !matches!(settings.setup, Setup::Pending(_)) {
+                top = top.child(control("setup-manual", tr("手动配置"), false).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        if let Some(st) = &mut s.settings {
+                            st.setup = Setup::Idle;
+                        }
+                        cx.notify();
+                    }),
+                ));
+            }
+            return card()
+                .child(top)
+                .child(Self::setup_row(&settings.setup, cx));
+        }
         if !http {
             top = top.child(copy(
                 selected,

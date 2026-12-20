@@ -133,6 +133,13 @@ fn english_label(label: &str) -> &str {
         "已配置。请重载客户端，在向导中验证连接。" => {
             "Configured. Reload the client and verify the connection in the guide."
         }
+        "已配置" => "Configured",
+        "等待确认" => "Awaiting confirmation",
+        "配置文件" => "Config file",
+        "启动命令" => "Command",
+        "保留配置" => "Keep setup",
+        "无需手动合并。下一步只授权测试分屏。" => "No manual merge needed. Share only a test pane in the next step.",
+        "手动配置" => "Manual setup",
         "一键配置" => "Quick setup",
         "正在处理客户端配置…" => "Checking client configuration…",
         "确认移除" => "Confirm removal",
