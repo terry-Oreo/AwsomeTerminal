@@ -7,6 +7,7 @@ pub(crate) mod restore;
 mod shell;
 mod sidebar;
 mod tools;
+mod tabs;
 use crate::i18n::tr;
 use crate::theme;
 use appearance::Look;
@@ -34,7 +35,7 @@ use alacritty_terminal::{
 };
 use gpui::{
     Bounds, Context, ElementInputHandler, Entity, FocusHandle, Focusable, MouseButton, Pixels,
-    StyledImage, Window, canvas, div, prelude::*, px, rgb, rgba,
+    StyledImage, Window, canvas, div, prelude::*, px, rgba,
 };
 use crate::icons::Icon;
 use serde::{Deserialize, Serialize};
@@ -1142,29 +1143,44 @@ impl Workspace {
         action: Action,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<L> {
+        let label = label.into();
+        let icon_only = matches!(id, "new" | "ssh-sidebar" | "files" | "prof-add");
+        let icon = match id {
+            "ssh-sidebar" => Some(Icon::Server),
+            "files" if self.show_files => Some(Icon::Terminal),
+            "files" | "remote-files" => Some(Icon::Folder),
+            "progress" => Some(Icon::Transfer),
+            "integrate" => Some(Icon::Link),
+            "new" | "prof-add" => Some(Icon::Plus),
+            "done" => Some(Icon::Check),
+            _ => None,
+        };
         div()
             .id(id)
             .flex_none()
+            .gap(px(5.))
             .px(px(8.))
             .h(px(26.))
-            .when(matches!(id, "new" | "close"), |d| {
-                d.px(px(0.)).w(px(24.)).justify_center()
+            .when(icon_only, |d| {
+                d.px(px(0.)).w(px(28.)).justify_center().tooltip(tabs::hint(label.clone()))
             })
             .when(id == "files" || active, |d| {
-                d.border_1().border_color(gpui::rgba(0x22d3ee66))
+                d.border_1().border_color(theme::border_glow())
             })
             .flex()
             .items_center()
             .rounded(px(6.))
             .cursor_pointer()
-            .text_color(rgb(if active || id == "files" {
-                0x22d3ee
+            .text_color(if active || id == "files" {
+                theme::accent_cyan()
             } else {
-                0xc4ccdc
-            }))
-            .when(active, |d| d.bg(rgba(0x22d3ee18)))
-            .hover(|d| d.bg(rgba(0x213048ff)))
-            .child(label.into())
+                theme::text_secondary()
+            })
+            .when(active, |d| d.bg(theme::bg_selected()))
+            .hover(|d| d.bg(theme::bg_hover()))
+            .when_some(icon, |d, icon| d.child(icon.view(if icon_only { 17. } else { 15. })
+                .when(active || id == "files", |i| i.text_color(theme::accent_cyan()))))
+            .when(!icon_only, |d| d.child(label))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, _, w, cx| {
@@ -1270,7 +1286,7 @@ impl Workspace {
             .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
             .child(self.button("ssh-sidebar", "SSH", self.ssh_sidebar.is_some(), Action::Sidebar, cx))
             .child(tabs)
-            .child(self.button("new", "＋", false, Action::Tab, cx))
+            .child(self.button("new", tr("新建标签"), false, Action::Tab, cx))
             .child(self.button("close", "×", false, Action::Close, cx))
             .child(div().flex_1().min_w(px(8.)))
             .when(
