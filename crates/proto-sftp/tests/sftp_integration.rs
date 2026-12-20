@@ -457,6 +457,10 @@ async fn full_sftp_operations_and_remote_exec_features() {
 
 #[tokio::test]
 async fn pipelined_transfer_4mb_with_short_reads_and_cancel() {
+    transfer_round_trip().await;
+}
+
+async fn transfer_round_trip() {
     let mut cfg = MockServerConfig::default();
     cfg.simulate_short_reads = true;
     let srv = RunningMockServer::start(cfg).await;
@@ -577,4 +581,37 @@ async fn openssh_loopback_round_trip() {
         .unwrap();
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
+}
+
+/// Run alone so the RSS samples include just this process (client + mock server).
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "run alone with --ignored --nocapture to measure RSS"]
+async fn measure_sftp_memory() {
+    fn rss_kib() -> usize {
+        let sample = std::process::Command::new("/bin/ps")
+            .args(["-p", &std::process::id().to_string(), "-o", "rss="])
+            .output()
+            .unwrap();
+        std::str::from_utf8(&sample.stdout).unwrap().trim().parse().unwrap()
+    }
+    for round in 1..=3 {
+        let idle = rss_kib();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let sampler = std::thread::spawn(move || {
+            let mut peak = idle;
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                rx.recv_timeout(std::time::Duration::from_millis(10))
+            {
+                peak = peak.max(rss_kib());
+            }
+            peak
+        });
+        transfer_round_trip().await;
+        tx.send(()).unwrap();
+        let peak = sampler.join().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let closed = rss_kib();
+        println!("round {round} RSS KiB idle {idle} peak {peak} after drop {closed}");
+    }
 }
