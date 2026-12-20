@@ -6,7 +6,7 @@ The icon set follows the macOS Big Sur and Sequoia design language. The assets a
 
 ## Files
 
-- `AppIcon-1024x1024.png` is the transparent 1024 × 1024 master. The 824 × 824 continuous-curve squircle has a 100 px safe area and soft Dock shadow.
+- `AppIcon-1024x1024.png` is the transparent 1024 × 1024 master. The dark rounded tile extends to its edge, with transparent space around the tile and ears.
 - `AppIcon.icns` contains native macOS representations at 16, 32, 64, 128, 256, 512 and 1024 pixels square.
 
 ## Bundle integration
