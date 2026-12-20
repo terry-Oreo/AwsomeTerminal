@@ -354,6 +354,11 @@ mod tests {
                     text_secondary(),
                     text_muted(),
                     accent_cyan(),
+                    accent_red(),
+                    accent_amber(),
+                    accent_green(),
+                    accent_blue(),
+                    badge_link(),
                 ] {
                     assert!(
                         contrast(text, surface) >= 4.5,

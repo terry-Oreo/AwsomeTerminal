@@ -221,6 +221,13 @@ pub(super) struct Monitor {
     runtime: OnceLock<std::io::Result<tokio::runtime::Runtime>>,
 }
 
+// Keep the host and working directory readable when the sidebar or search is open.
+fn metric_count(width: Pixels, priority_message: bool) -> usize {
+    if priority_message || width < px(820.) { 2 }
+    else if width < px(980.) { 4 }
+    else { 5 }
+}
+
 impl Workspace {
     pub(super) fn start_monitor(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -290,6 +297,7 @@ impl Workspace {
                 tr("正在采样…")
             });
         };
+        let count = metric_count(width, self.search.is_some() || self.error.is_some());
         let chart_width = if width >= px(1150.) { 46. } else { 28. };
         for (i, (title, color)) in [
             ("CPU", theme::accent_cyan()),
@@ -301,7 +309,7 @@ impl Workspace {
         .into_iter()
         .enumerate()
         {
-            if i == 2 && width < px(780.) {
+            if (count < 5 && i == 2) || (count == 2 && i > 2) {
                 continue;
             }
             let value = if i < 3 {
@@ -309,8 +317,11 @@ impl Workspace {
             } else {
                 theme::format_speed(values[i]).replace(' ', "")
             };
+            let hint = [tr("处理器使用率"),tr("内存使用率"),tr("交换空间使用率"),tr("网络接收速率"),tr("网络发送速率")][i];
             bar = bar.child(
                 div()
+                    .id(("status-metric", i))
+                    .tooltip(tabs::hint(format!("{hint}  ·  {value}")))
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -323,7 +334,7 @@ impl Workspace {
                             .min_w(px(if i < 3 { 27. } else { 56. }))
                             .child(value),
                     )
-                    .when(width >= px(920.) || (i < 2 && width >= px(780.)), |d| {
+                    .when(count == 5 && (i < 2 || width >= px(1140.)), |d| {
                         d.child(crate::sparkline::metric_sparkline(
                             series.values.iter().map(|v| v[i]).collect(),
                             color,
@@ -336,6 +347,15 @@ impl Workspace {
                     }),
             );
         }
+        if count < 5 {
+            let mut details = format!("Swap  {:.0}%",values[2]);
+            if count == 2 {
+                details.push_str(&format!("   ↓ {}   ↑ {}",theme::format_speed(values[3]),theme::format_speed(values[4])));
+            }
+            bar = bar.child(div().id("status-more").flex().items_center().gap(px(3.))
+                .tooltip(tabs::hint(details)).child(if count == 2 { Icon::Network } else { Icon::Drive }.view(14.).text_color(theme::accent_cyan()))
+                .child(format!("+{}",5-count)));
+        }
         bar
     }
 }
@@ -343,6 +363,14 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn footer_reflows_for_sidebar_and_search() {
+        assert_eq!(metric_count(px(960. - sidebar::WIDTH), false), 2);
+        assert_eq!(metric_count(px(960.), false), 4);
+        assert_eq!(metric_count(px(1280.), false), 5);
+        assert_eq!(metric_count(px(1280.), true), 2);
+    }
+
     #[test]
     fn counters_become_percentages_and_rates() {
         let last = Sample::parse("oreo 20 100 50 100 0 0 200 400").unwrap();

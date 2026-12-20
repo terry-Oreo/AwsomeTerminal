@@ -3448,22 +3448,26 @@ impl Render for MySftpApp {
                             } else {
                                 theme::text_secondary()
                             })
+                            .id("transfer-status-message")
+                            .tooltip(crate::terminal::hint(tr(&self.status_message).to_owned()))
                             .flex_1()
+                            .min_w_0()
                             .truncate()
                             .child(tr(&self.status_message).to_owned()),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_color(theme::text_secondary())
-                            .child(theme::dot(self.connected_label.is_some()))
-                            .child(match &self.connected_label {
-                                Some(l) => tf!("已连接: {l}", "Connected: {l}"),
-                                None => tr("未连接").into(),
-                            }),
-                    ),
+                    .child({
+                        let label = match &self.connected_label {
+                            _ if self.connecting => tr("连接中…").to_owned(),
+                            Some(l) => tf!("已连接 · {l}", "Connected · {l}"),
+                            None => tr("未连接").to_owned(),
+                        };
+                        div().id("transfer-connection").flex_none().flex().items_center()
+                            .pl(px(10.)).ml(px(10.)).border_l_1().border_color(theme::border_strong())
+                            .gap(px(6.)).tooltip(crate::terminal::hint(label.clone()))
+                            .child(theme::dot(self.connected_label.is_some()).flex_none()
+                                .when(self.connecting, |d|d.bg(theme::accent_amber())))
+                            .child(div().max_w(px(210.)).truncate().text_color(theme::text_primary()).child(label))
+                    }),
             )
             .when(self.bookmarks_open && !matches!(self.modal, Some(ModalState::SaveBookmark(_))), |el| {
                 el.child(self.render_bookmarks(window, cx))

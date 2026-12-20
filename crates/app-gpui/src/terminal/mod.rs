@@ -1653,10 +1653,11 @@ impl Workspace {
             .flex()
             .gap(px(8.))
             .items_center()
+            .whitespace_nowrap()
             .border_t_1()
             .border_color(theme::border())
             .bg(theme::bg_surface())
-            .text_size(px(11.))
+            .text_size(px(11.5))
             .text_color(theme::text_secondary());
         let in_copy_mode = self
             .current()
@@ -1757,25 +1758,41 @@ impl Workspace {
                     )
                 });
         } else if let Some(hint) = self.error.clone() {
-            status = status.child(div().flex_1().truncate().child(hint));
+            status = status.child(div().id("status-message").flex_1().min_w_0().truncate()
+                .tooltip(tabs::hint(hint.clone())).text_color(theme::text_primary()).child(hint));
         } else if let Some(p) = self.current() {
             let remote = p.active_remote();
             let host = remote.map_or_else(|| tr("本地").to_owned(), |r| r.host.clone());
             let path = p.active_remote_cwd()
                 .map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            let detail = match remote {
+                Some(r) => {
+                    let user = r.username.as_ref().map(|u|format!("{u}@")).unwrap_or_default();
+                    let port = r.port.map(|v|format!(":{v}")).unwrap_or_default();
+                    format!("SSH  ·  {user}{host}{port}")
+                }
+                None => tr("本地终端").into(),
+            };
             status = status
-                .child(theme::dot(!p.exited).flex_none())
-                .child(div().flex_none().max_w(px(140.)).truncate().text_color(theme::text_primary()).child(host))
+                .child(div().id("status-host").flex().items_center().gap(px(6.)).flex_none()
+                    .tooltip(tabs::hint(detail))
+                    .child(theme::dot(!p.exited).flex_none())
+                    .child(if remote.is_some() { Icon::Server } else { Icon::Terminal }.view(13.)
+                        .text_color(if p.exited {theme::text_muted()} else {theme::accent_cyan()}))
+                    .child(div().max_w(px(if width < px(850.) {104.} else {165.})).truncate()
+                        .font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme::text_primary()).child(host)))
                 .when(in_copy_mode || self.maximized, |d| d.child(
                     div().flex_none().text_color(theme::accent_amber())
                         .child(if in_copy_mode { tr("复制模式") } else { tr("分屏已放大") })
                 ))
-                .when(!path.is_empty(), |d| d.child(Icon::Folder.view(13.)))
-                .child(div().flex_1().min_w_0().truncate().text_ellipsis_start().child(path));
+                .child(div().id("status-path").flex_1().min_w_0().flex().items_center().gap(px(6.))
+                    .when(!path.is_empty(), |d| d.pl(px(8.)).border_l_1().border_color(theme::border_strong())
+                        .tooltip(tabs::hint(path.clone())).child(Icon::Folder.view(13.).text_color(theme::text_secondary())))
+                    .child(div().min_w_0().truncate().text_ellipsis_start().child(path)));
             if p.exited {
-                status = status.child(tr("Shell 已退出"));
+                status = status.child(div().flex_none().text_color(theme::accent_amber()).child(tr("Shell 已退出")));
             } else if p.shell.busy {
-                status = status.child(tr("运行中"));
+                status = status.child(div().flex_none().text_color(theme::accent_green()).child(tr("运行中")));
             } else if let Some(code) = p.shell.status.filter(|c| *c != 0) {
                 status = status.child(div().flex_none().text_color(theme::accent_red())
                     .child(tf!("退出码 {code}", "Exit {code}")));
@@ -1784,8 +1801,8 @@ impl Workspace {
         if let Some(p) = self.current().filter(|p| !p.exited) {
             status = status.child(self.charts(p, width));
         }
-        if width >= px(1040.) {
-            status = status.child(div().flex_none().pl(px(10.)).border_l_1().border_color(theme::border())
+        if width >= px(1220.) && self.search.is_none() && self.error.is_none() {
+            status = status.child(div().id("status-font").tooltip(tabs::hint(tr("字号与编码"))).flex_none().pl(px(10.)).border_l_1().border_color(theme::border())
                 .text_color(theme::text_muted()).child(format!("{} pt  ·  UTF-8", self.prefs.font_size)));
         }
         root.child(status)
