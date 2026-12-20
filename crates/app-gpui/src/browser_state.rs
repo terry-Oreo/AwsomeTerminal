@@ -22,8 +22,9 @@ pub struct BrowserState {
     pub current_dir: RemotePath,
     pub entries: Arc<Vec<FileEntry>>,
     pub visible_indices: Vec<usize>,
-    pub selected: HashSet<RemotePath>,
-    anchor: Option<RemotePath>,
+    // Index into the immutable directory snapshot. S3 keys and prefixes may share a path.
+    pub selected: HashSet<usize>,
+    anchor: Option<usize>,
     pub filter: String,
     pub sort_col: SortColumn,
     pub sort_order: SortOrder,
@@ -64,16 +65,18 @@ impl BrowserState {
     }
 
     pub fn select_all(&mut self) {
-        self.selected = self
-            .visible_indices
-            .iter()
-            .map(|&i| self.entries[i].path.clone())
-            .collect();
-        self.anchor = self.visible_entry(0).map(|e| e.path.clone());
+        self.selected = self.visible_indices.iter().copied().collect();
+        self.anchor = self.visible_indices.first().copied();
+    }
+
+    pub fn is_selected(&self, row: usize) -> bool {
+        self.visible_indices
+            .get(row)
+            .is_some_and(|i| self.selected.contains(i))
     }
 
     pub fn select(&mut self, row: usize, toggle: bool, range: bool) {
-        let Some(path) = self.visible_entry(row).map(|e| e.path.clone()) else {
+        let Some(&index) = self.visible_indices.get(row) else {
             return;
         };
         if !toggle {
@@ -81,28 +84,24 @@ impl BrowserState {
         }
         if range
             && let Some(anchor) = &self.anchor
-            && let Some(start) = self
-                .visible_indices
-                .iter()
-                .position(|&i| self.entries[i].path == *anchor)
+            && let Some(start) = self.visible_indices.iter().position(|&i| i == *anchor)
         {
             for &i in &self.visible_indices[start.min(row)..=start.max(row)] {
-                self.selected.insert(self.entries[i].path.clone());
+                self.selected.insert(i);
             }
             return;
         }
-        self.anchor = Some(path.clone());
-        if !toggle || !self.selected.remove(&path) {
-            self.selected.insert(path);
+        self.anchor = Some(index);
+        if !toggle || !self.selected.remove(&index) {
+            self.selected.insert(index);
         }
     }
 
     pub fn selected_entries(&self) -> Vec<FileEntry> {
         self.visible_indices
             .iter()
-            .map(|&i| &self.entries[i])
-            .filter(|e| self.selected.contains(&e.path))
-            .cloned()
+            .filter(|&i| self.selected.contains(i))
+            .map(|&i| self.entries[i].clone())
             .collect()
     }
 
@@ -246,4 +245,26 @@ fn plain_filter_is_literal_and_regex_is_opt_in() {
     assert!(!pattern("a.b").unwrap().is_match("a-b.pdf"));
     assert!(pattern(r"re:^降雨.*\.csv$").unwrap().is_match("降雨01.csv"));
     assert!(pattern("re:[").is_err());
+}
+
+#[test]
+fn object_and_prefix_with_identical_path_are_independently_selectable() {
+    use core_model::FileKind;
+    let mut browser = BrowserState::new();
+    let entries = [FileKind::File, FileKind::Directory].map(|kind| FileEntry {
+        path: RemotePath::new("/report"),
+        name: "report".into(),
+        kind,
+        resolved_kind: None,
+        metadata: Default::default(),
+    });
+    browser.set_directory(RemotePath::root(), entries.into());
+    browser.select(1, false, false);
+    assert!(!browser.is_selected(0));
+    assert_eq!(browser.selected_entries().len(), 1);
+    assert_eq!(browser.selected_entries()[0].kind, FileKind::File);
+    browser.select(0, true, false);
+    assert_eq!(browser.selected.len(), 2);
+    browser.select(1, true, false);
+    assert_eq!(browser.selected_entries()[0].kind, FileKind::Directory);
 }

@@ -2252,7 +2252,7 @@ impl MySftpApp {
                                         .filter_map(|row_idx| {
                                             let entry =
                                                 this.browser.visible_entry(row_idx)?.clone();
-                                            let is_selected = this.browser.selected.contains(&entry.path);
+                                            let is_selected = this.browser.is_selected(row_idx);
                                             Some(this.render_file_row(
                                                 row_idx,
                                                 entry,
@@ -2365,7 +2365,7 @@ impl MySftpApp {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.context_menu = None;
-                    let keep_group = this.browser.selected.contains(&entry_left.path)
+                    let keep_group = this.browser.is_selected(row_idx)
                         && this.browser.selected.len() > 1 && !ev.modifiers.platform && !ev.modifiers.shift;
                     if !keep_group {
                         this.browser.select(row_idx, ev.modifiers.platform, ev.modifiers.shift);
@@ -2387,7 +2387,7 @@ impl MySftpApp {
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    if !this.browser.selected.contains(&entry_right.path) {
+                    if !this.browser.is_selected(row_idx) {
                         this.browser.select(row_idx, false, false);
                     }
                     this.context_menu = Some(ContextMenuState {
@@ -4210,6 +4210,7 @@ fn menu_item(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_none()
         .px(px(10.))
         .py(px(5.))
         .text_size(px(12.))
