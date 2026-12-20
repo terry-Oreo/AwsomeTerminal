@@ -6,7 +6,7 @@ OreoTerm 是一款用 Rust 编写的 macOS 终端，内置 SFTP 和 S3 文件浏
 
 **切换语言**　默认使用简体中文。打开 **OreoTerm → 设置…（⌘,）→ 配置与外观 → 语言**，选择 **English**。切回中文请打开 **Settings → Appearance → Language → 简体中文**。语言对所有窗口生效，重启后保留。终端输出、服务器响应、文件名和用户自定义名称保留原文。
 
-[iTerm2 功能对照](docs/iterm2-gap-analysis.md) · [插件方案](docs/plugin-system.md) · [设计文档](ui-design/README.md) · [项目规则](AGENTS.md) · [MIT 许可证](LICENSE) · [中文参考译文](LICENSE.zh-CN.md)
+[iTerm2 功能对照](docs/iterm2-gap-analysis.md) · [Cyberduck 功能对照](docs/cyberduck-gap-analysis.md) · [插件方案](docs/plugin-system.md) · [设计文档](ui-design/README.md) · [项目规则](AGENTS.md) · [MIT 许可证](LICENSE) · [中文参考译文](LICENSE.zh-CN.md)
 
 ## 在 macOS 上运行
 

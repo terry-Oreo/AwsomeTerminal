@@ -6,7 +6,7 @@ OreoTerm is a Rust terminal for macOS with an integrated SFTP and S3 browser. Th
 
 The app starts in Simplified Chinese. Open **OreoTerm → 设置… (⌘,) → 配置与外观 → 语言** and choose **English**. Switch back in **Settings → Appearance → Language**. The language applies to all windows and persists across restarts. Terminal output, server responses, file names and custom labels keep their original text.
 
-[Feature comparison](docs/iterm2-gap-analysis.en.md) · [Plugin proposal](docs/plugin-system.en.md) · [Design reference](ui-design/README.en.md) · [Project rules](AGENTS.en.md) · [MIT license](LICENSE)
+[iTerm2 comparison](docs/iterm2-gap-analysis.en.md) · [Cyberduck comparison](docs/cyberduck-gap-analysis.en.md) · [Plugin proposal](docs/plugin-system.en.md) · [Design reference](ui-design/README.en.md) · [Project rules](AGENTS.en.md) · [MIT license](LICENSE)
 
 ## Run on macOS
 
