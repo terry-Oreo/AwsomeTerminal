@@ -573,7 +573,7 @@ impl Workspace {
             strip = strip.child(
                 tab.child(
                     div()
-                        .id(("close-tab", i))
+                        .id(("close-tab", i)).group("close-tab")
                         .size(px(19.))
                         .flex()
                         .items_center()
@@ -581,7 +581,7 @@ impl Workspace {
                         .rounded(px(5.))
                         .hover(|d| d.bg(theme::tint(theme::accent_red(), 0.22)))
                         .tooltip(hint(tr("关闭标签")))
-                        .child(Icon::Close.view(13.))
+                        .child(Icon::Close.view(13.).group_hover("close-tab", |i| i.text_color(theme::accent_red())))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, _, w, cx| {

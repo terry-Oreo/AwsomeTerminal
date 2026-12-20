@@ -1234,7 +1234,7 @@ impl Workspace {
             _ => None,
         };
         div()
-            .id(id)
+            .id(id).group("workspace-tool")
             .flex_none()
             .gap(px(5.))
             .px(px(8.))
@@ -1255,8 +1255,10 @@ impl Workspace {
                 theme::text_secondary()
             })
             .when(active, |d| d.bg(theme::bg_selected()))
-            .hover(|d| d.bg(theme::bg_hover()))
+            .hover(|d| d.bg(theme::bg_hover()).text_color(theme::accent_cyan()))
+            .active(|d| d.opacity(0.78))
             .when_some(icon, |d, icon| d.child(icon.view(if icon_only { 17. } else { 15. })
+                .group_hover("workspace-tool", |i| i.text_color(theme::accent_cyan()))
                 .when(active || id == "files", |i| i.text_color(theme::accent_cyan()))))
             .when(!icon_only, |d| d.child(label))
             .on_mouse_down(
@@ -1793,9 +1795,9 @@ impl Workspace {
             status = status.child(div().id("status-font").tooltip(tabs::hint(tr("字号与编码"))).flex_none().pl(px(10.)).border_l_1().border_color(theme::border())
                 .text_color(theme::text_muted()).child(format!("{} pt  ·  UTF-8", self.prefs.font_size)));
         }
-        root.child(status.child(div().id("customize-footer").flex_none().flex().items_center().justify_center()
+        root.child(status.child(div().id("customize-footer").group("footer-tool").flex_none().flex().items_center().justify_center()
             .size(px(21.)).rounded(px(5.)).cursor_pointer().hover(|d|d.bg(theme::bg_selected()))
-            .tooltip(tabs::hint(tr("自定义状态栏…"))).child(Icon::Sliders.view(14.))
+            .tooltip(tabs::hint(tr("自定义状态栏…"))).child(Icon::Sliders.view(14.).group_hover("footer-tool", |i|i.text_color(theme::accent_cyan())))
             .on_click(cx.listener(|s, _, _, cx| s.open_status_settings(cx)))))
     }
 }

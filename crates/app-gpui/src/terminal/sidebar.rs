@@ -244,7 +244,7 @@ impl Workspace {
         .min_h_0();
         let toolbar_icon = |id: &'static str, icon: Icon, tip: &'static str| {
             div()
-                .id(id)
+                .id(id).group("sidebar-tool")
                 .size(px(26.))
                 .flex_none()
                 .rounded(px(6.))
@@ -256,7 +256,7 @@ impl Workspace {
                 .text_color(theme::text_secondary())
                 .hover(|d| d.bg(theme::bg_hover()).text_color(theme::accent_cyan()))
                 .active(|d| d.bg(theme::bg_selected()))
-                .child(icon.view(15.))
+                .child(icon.view(15.).group_hover("sidebar-tool", |i| i.text_color(theme::accent_cyan())))
         };
         let empty = hosts.is_empty();
         let (icon, target) = if self.show_files {

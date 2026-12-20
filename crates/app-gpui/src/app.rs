@@ -3582,11 +3582,10 @@ fn action_btn(
         .when(id == "btn-connect", |d| d.child(Icon::Connect.view(15.).text_color(theme::bg_base())))
         .when(id == "edit-failed-s3", |d| d.child(Icon::Edit.view(15.).text_color(theme::bg_base())))
         .when(id == "bookmark-save", |d| d.child(Icon::Check.view(15.).text_color(theme::bg_base())))
-        .hover(|s| s.opacity(0.88))
-        .active(|s| s.opacity(0.75))
         .when(disabled, |d| d.opacity(0.42))
-        .when(!disabled, |d| d.cursor_pointer())
-        .on_mouse_down(MouseButton::Left, on_click)
+        .when(!disabled, |d| d.cursor_pointer()
+            .hover(|s| s.opacity(0.88)).active(|s| s.opacity(0.75))
+            .on_mouse_down(MouseButton::Left, on_click))
         .child(text)
 }
 
@@ -3612,7 +3611,7 @@ fn small_btn(
     let label = label.into();
     let compact = icon.is_some() && !matches!(id, "empty-open-bookmarks" | "new-s3");
     div()
-        .id(id)
+        .id(id).group("file-tool")
         .flex_none()
         .whitespace_nowrap()
         .h(px(32.))
@@ -3627,11 +3626,15 @@ fn small_btn(
         .text_size(px(12.))
         .text_color(theme::text_primary())
         .cursor_pointer()
-        .hover(|s| s.bg(theme::bg_hover()))
+        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_glow()))
         .active(|s| s.opacity(0.85))
         .on_mouse_down(MouseButton::Left, on_click)
         .gap(px(5.))
-        .when_some(icon, |d, icon| d.child(icon.view(16.).when(id == "btn-edit-cur-folder", |i| i.text_color(theme::accent_green()))))
+        .when_some(icon, |d, icon| d.child(icon.view(16.)
+            .group_hover("file-tool", |i| i.text_color(if id == "btn-disconnect" {
+                theme::accent_red()
+            } else { theme::accent_cyan() }))
+            .when(id == "btn-edit-cur-folder", |i| i.text_color(theme::accent_green()))))
         .when(compact, |d| {
             d.w(px(32.)).px(px(0.)).tooltip(crate::terminal::hint(label.clone()))
         })
@@ -3656,7 +3659,7 @@ pub(crate) fn tiny_btn(
         .text_size(px(10.5))
         .text_color(theme::text_secondary())
         .cursor_pointer()
-        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+        .hover(|s| s.bg(theme::bg_selected()).border_color(theme::border_glow()).text_color(theme::accent_cyan()))
         .active(|s| s.opacity(0.8))
         .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
             cx.stop_propagation();
