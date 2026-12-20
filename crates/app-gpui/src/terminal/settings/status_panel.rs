@@ -31,9 +31,9 @@ fn choice(
         .active(|d| d.opacity(0.8))
         .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
-            let enabled = s.prefs.status.metrics().next().is_some();
+            let previous = s.prefs.status.probe();
             change(&mut s.prefs.status);
-            if enabled != s.prefs.status.metrics().next().is_some() {
+            if previous != s.prefs.status.probe() {
                 s.poll_machines(cx);
             }
             s.save(cx, None);

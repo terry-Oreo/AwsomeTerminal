@@ -53,7 +53,26 @@ pub(super) struct Status {
     pub compact: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Probe {
+    All,
+    Disk,
+    Counters,
+}
+
 impl Status {
+    pub fn probe(&self) -> Option<Probe> {
+        match (
+            self.shows(Item::Disk),
+            self.metrics().any(|m| m != Item::Disk),
+        ) {
+            (true, true) => Some(Probe::All),
+            (true, false) => Some(Probe::Disk),
+            (false, true) => Some(Probe::Counters),
+            (false, false) => None,
+        }
+    }
+
     pub fn shows(&self, item: Item) -> bool {
         !self.hidden.contains(&item)
     }
@@ -96,6 +115,10 @@ mod tests {
         let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
         let bar = &mut prefs.status;
         assert_eq!(bar.metrics().count(), 6);
+        assert!(bar.probe() == Some(Probe::All));
+        bar.toggle(Item::Disk);
+        assert!(bar.probe() == Some(Probe::Counters));
+        bar.toggle(Item::Disk);
         bar.compact = true;
         bar.disk = Capacity::Both;
         bar.style = Style::Meter;
@@ -103,12 +126,13 @@ mod tests {
         for i in Item::METRICS {
             bar.toggle(i);
         }
-        assert_eq!(bar.metrics().count(), 0);
+        assert!(bar.probe().is_none());
         bar.toggle(Item::Disk);
         let saved: Preferences =
             serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
         assert!(!saved.status.shows(Item::Path));
         assert!(saved.status.metrics().eq([Item::Disk]));
+        assert!(saved.status.probe() == Some(Probe::Disk));
         assert!(saved.status.disk == Capacity::Both && saved.status.style == Style::Meter);
         assert_eq!(saved.status.height(), 24.);
     }

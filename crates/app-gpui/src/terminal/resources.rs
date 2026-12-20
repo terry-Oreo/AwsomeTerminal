@@ -1,5 +1,6 @@
 //! Sample visible machines off the UI thread. Never use shell output as an SSH destination.
 use super::*;
+use status::Probe;
 use std::{
     collections::{HashMap, VecDeque},
     process::Stdio,
@@ -165,18 +166,25 @@ fn local_ticks() -> Option<(u64, u64)> {
     ))
 }
 
-async fn collect(target: &Target) -> Option<Sample> {
+enum Reading {
+    Full(Sample),
+    Disk(Disk),
+}
+
+async fn collect(target: &Target, probe: Probe) -> Option<Reading> {
+    let mode = match probe {
+        Probe::All => "all",
+        Probe::Disk => "disk",
+        Probe::Counters => "counters",
+    };
     let mut cmd = match target {
         Target::Local => {
-            let (busy, total) = local_ticks()?;
             let mut cmd = Command::new("/bin/sh");
-            cmd.args([
-                "-c",
-                PROBE,
-                "oreoterm",
-                &busy.to_string(),
-                &total.to_string(),
-            ]);
+            cmd.args(["-c", PROBE, "oreoterm", mode]);
+            if probe != Probe::Disk {
+                let (busy, total) = local_ticks()?;
+                cmd.args([busy.to_string(), total.to_string()]);
+            }
             cmd
         }
         Target::Ssh(id, _) => {
@@ -197,7 +205,8 @@ async fn collect(target: &Target) -> Option<Sample> {
             ])
             .arg(socket)
             .args(["--", "oreoterm-monitor", "sh", "-c"])
-            .arg(core_model::shell_quote_str(PROBE));
+            .arg(core_model::shell_quote_str(PROBE))
+            .args(["oreoterm", mode]);
             cmd
         }
     };
@@ -219,11 +228,18 @@ async fn collect(target: &Target) -> Option<Sample> {
     if data.len() == 4096 || !child.wait().await.ok()?.success() {
         return None;
     }
-    Sample::parse(std::str::from_utf8(&data).ok()?)
+    let output = std::str::from_utf8(&data).ok()?;
+    if probe == Probe::Disk {
+        let raw = output.lines().last()?.strip_prefix("oreo-disk ")?;
+        let (total, free) = raw.split_once(' ')?;
+        Disk::parse(total, free).map(Reading::Disk)
+    } else {
+        Sample::parse(output).map(Reading::Full)
+    }
 }
 
-async fn sample(target: Target) -> Option<Sample> {
-    tokio::time::timeout(Duration::from_secs(6), collect(&target))
+async fn sample(target: Target, probe: Probe) -> Option<Reading> {
+    tokio::time::timeout(Duration::from_secs(6), collect(&target, probe))
         .await
         .ok()
         .flatten()
@@ -232,15 +248,22 @@ async fn sample(target: Target) -> Option<Sample> {
 #[derive(Default)]
 struct Series {
     last: Option<Sample>,
+    disk: Option<Disk>,
     values: VecDeque<[f64; 5]>,
     pending: bool,
     failed: bool,
 }
 
 impl Series {
-    fn update(&mut self, reading: Option<Sample>) {
+    fn update(&mut self, reading: Option<Reading>) {
         self.pending = false;
         self.failed = reading.is_none();
+        let (reading, disk) = match reading {
+            Some(Reading::Full(sample)) => (Some(sample), sample.disk),
+            Some(Reading::Disk(disk)) => (None, Some(disk)),
+            None => (None, None),
+        };
+        self.disk = disk;
         if let (Some(last), Some(now)) = (self.last, reading) {
             if self.values.len() == POINTS {
                 self.values.pop_front();
@@ -255,7 +278,7 @@ impl Series {
 
 #[derive(Default)]
 pub(super) struct Monitor {
-    machines: HashMap<Target, Series>,
+    machines: HashMap<(Target, Probe), Series>,
     runtime: OnceLock<std::io::Result<tokio::runtime::Runtime>>,
 }
 
@@ -312,10 +335,9 @@ impl Workspace {
     pub(super) fn poll_machines(&mut self, cx: &mut Context<Self>) {
         let visible = self
             .current()
-            .filter(|p| {
-                !self.show_files && !p.exited && self.prefs.status.metrics().next().is_some()
-            })
-            .map(Pane::target);
+            .filter(|p| !self.show_files && !p.exited)
+            .zip(self.prefs.status.probe())
+            .map(|(p, probe)| (p.target(), probe));
         self.monitor
             .machines
             .retain(|target, _| Some(target) == visible.as_ref());
@@ -334,7 +356,7 @@ impl Workspace {
                 cx.notify();
                 return;
             };
-            let task = runtime.spawn(sample(target.clone()));
+            let task = runtime.spawn(sample(target.0.clone(), target.1));
             cx.spawn(async move |this, cx| {
                 let data = task.await.ok().flatten();
                 let _ = this.update(cx, |s, cx| {
@@ -351,9 +373,11 @@ impl Workspace {
     pub(super) fn charts(&self, pane: &Pane, width: Pixels) -> gpui::Div {
         use status::{Capacity, Item, Style};
         let options = &self.prefs.status;
-        let series = self.monitor.machines.get(&pane.target());
+        let series = options
+            .probe()
+            .and_then(|probe| self.monitor.machines.get(&(pane.target(), probe)));
         let last = series.and_then(|s| s.last);
-        let disk = last.and_then(|s| s.disk);
+        let disk = series.and_then(|s| s.disk);
         let values = series.and_then(|s| s.values.back());
         let mut bar = div()
             .flex_none()
@@ -520,7 +544,7 @@ mod tests {
         assert!(Sample::parse("oreo NaN 99 0 100 0 0 1 1").is_none());
         let mut s = Series::default();
         for _ in 0..100 {
-            s.update(Some(last));
+            s.update(Some(Reading::Full(last)));
         }
         assert_eq!(s.values.len(), POINTS);
         s.update(None);
@@ -570,11 +594,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_remote_socket_does_not_sample_local_disk() {
+        let target = Target::Ssh(Uuid::new_v4(), "fixture".into());
+        for probe in [Probe::All, Probe::Disk, Probe::Counters] {
+            assert!(sample(target.clone(), probe).await.is_none());
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires access to macOS system counters"]
     async fn live_machine() {
-        let first = sample(Target::Local).await.unwrap();
+        let Some(Reading::Disk(root)) = sample(Target::Local, Probe::Disk).await else {
+            panic!()
+        };
+        let Some(Reading::Full(first)) = sample(Target::Local, Probe::Counters).await else {
+            panic!()
+        };
+        assert!(first.disk.is_none());
         tokio::time::sleep(PERIOD).await;
-        let second = sample(Target::Local).await.unwrap();
+        let Some(Reading::Full(second)) = sample(Target::Local, Probe::All).await else {
+            panic!()
+        };
         assert!(
             second.total > first.total,
             "{} -> {}",
@@ -583,6 +623,7 @@ mod tests {
         );
         assert!(second.ram > 0.);
         let disk = second.disk.unwrap();
+        assert_eq!(root.total, disk.total);
         assert!(disk.used() > 0);
         eprintln!("root disk: {disk:?}");
     }

@@ -4,7 +4,16 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 # Root filesystem capacity minus available space includes shared APFS volumes.
 # A missing df must not invalidate the other counters.
-disk=$(df -Pk / 2>/dev/null | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {printf "%.0f %.0f",$2*1024,$4*1024}')
+mode=${1:-all}
+if [ "$#" -gt 0 ]; then shift; fi
+disk=
+if [ "$mode" != counters ]; then
+    disk=$(df -Pk / 2>/dev/null | awk 'NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {printf "%.0f %.0f",$2*1024,$4*1024}')
+    if [ "$mode" = disk ]; then
+        echo "oreo-disk $disk"
+        exit 0
+    fi
+fi
 if [ -r /proc/stat ] && [ -r /proc/meminfo ]; then
     awk -v disk="$disk" '
         $1 == "cpu" {busy=$2+$3+$4+$7+$8+$9; total=busy+$5+$6}
