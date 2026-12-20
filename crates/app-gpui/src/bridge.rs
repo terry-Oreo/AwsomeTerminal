@@ -344,8 +344,8 @@ impl BackendBridge {
         self.store.list_bookmarks().unwrap_or_default()
     }
 
-    pub fn save_bookmark(&self, profile: &SftpProfile) -> CoreResult<()> {
-        self.store.upsert_bookmark(profile)
+    pub fn save_bookmark(&self, profile: &SftpProfile, group: Option<i64>) -> CoreResult<()> {
+        self.store.save_grouped_bookmark(profile, group)
     }
 
     pub fn delete_bookmark(&self, id: Uuid) -> CoreResult<bool> {

@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) struct Form {
     original: Option<SftpProfile>,
+    group: Option<i64>,
+    groups: Vec<(i64, String)>,
     protocol: ProtocolKind,
     nickname: Entity<TextInput>,
     host: Entity<TextInput>,
@@ -53,6 +55,11 @@ impl MySftpApp {
         cx.focus_view(&nickname, window);
         let form = Form {
             original: editing.cloned(),
+            group: match editing {
+                Some(p) => self.groups.catalog.members.get(&p.id).copied(),
+                None => self.groups.filter.id(),
+            },
+            groups: self.groups.catalog.names.clone(),
             protocol,
             nickname,
             host: cx.new(|cx| TextInput::new("host.example.com", cx).with_value(source.host)),
@@ -103,6 +110,7 @@ impl MySftpApp {
         let Some(ModalState::SaveBookmark(form)) = &mut self.modal else {
             return;
         };
+        let group = form.group;
         let result = form.profile(cx).and_then(|p| {
             if p.is_s3() {
                 let secret = form.secret.read(cx).value().trim();
@@ -113,7 +121,7 @@ impl MySftpApp {
                 }
             }
             self.bridge
-                .save_bookmark(&p)
+                .save_bookmark(&p, group)
                 .map_err(|e| tf!("保存书签失败: {e}", "Could not save bookmark: {e}"))?;
             Ok(p)
         });
@@ -124,7 +132,10 @@ impl MySftpApp {
             }
             Ok(p) => {
                 self.dismiss_bookmark(w, cx);
-                self.bookmarks = self.bridge.list_bookmarks().into();
+                if self.groups.filter != groups::Filter::All {
+                    self.groups.filter = group.map_or(groups::Filter::Ungrouped, groups::Filter::Group);
+                }
+                self.reload_bookmarks();
                 cx.emit(BookmarksChanged);
                 if self.bookmark_category != BookmarkCategory::All {
                     self.bookmark_category = if p.is_s3() {
@@ -261,6 +272,23 @@ impl Form {
             .px(px(20.))
             .py(px(14.))
             .child(field(Icon::Bookmark, tr("书签名称"), &self.nickname))
+            .when(!self.groups.is_empty(), |d| {
+                let items = std::iter::once((None, tr("未分组").to_string()))
+                    .chain(self.groups.iter().map(|(id, name)| (Some(*id), name.clone())));
+                d.child(div().flex().items_center().gap(px(8.))
+                    .child(Icon::Folder.view(14.).text_color(theme::accent_cyan()))
+                    .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(tr("分组")))
+                    .child(div().id("bm-group-picker").flex().flex_1().min_w_0().gap(px(4.)).overflow_x_scroll()
+                        .children(items.enumerate().map(|(i,(id,label))| {
+                            div().flex_none().whitespace_nowrap().child(toggle_pill(("assign-group",i),label,self.group==id,
+                                cx.listener(move |s,_,_,cx| {
+                                    if let Some(ModalState::SaveBookmark(form))=&mut s.modal {
+                                        form.group=id;
+                                        cx.notify();
+                                    }
+                                })))
+                        }))))
+            })
             .child(
                 pair()
                     .child(

@@ -18,7 +18,11 @@ pub(super) struct Hosts(Vec<Row>);
 
 impl Hosts {
     fn read(bridge: &BackendBridge) -> Self {
-        let saved = bridge.list_bookmarks().into_iter().filter(|p| !p.is_s3());
+        let catalog = bridge.store.bookmark_groups().unwrap_or_default();
+        let mut saved = std::collections::HashMap::<_, Vec<_>>::new();
+        for profile in bridge.list_bookmarks().into_iter().filter(|p| !p.is_s3()) {
+            saved.entry(catalog.members.get(&profile.id).copied()).or_default().push(profile);
+        }
         let aliases = bridge.discover_ssh_config_hosts().into_iter().map(|host| {
             let mut p = SftpProfile::new(host.alias);
             p.username = host.user;
@@ -26,7 +30,15 @@ impl Hosts {
             p
         });
         let mut hosts = Self(Vec::new());
-        hosts.extend("SFTP", saved);
+        for (id,name) in catalog.names {
+            if let Some(items) = saved.remove(&Some(id)) {
+                hosts.extend(&format!("SFTP  /  {name}"), items.into_iter());
+            }
+        }
+        if hosts.0.is_empty() || saved.contains_key(&None) {
+            let label = if hosts.0.is_empty() { "SFTP" } else { tr("未分组") };
+            hosts.extend(label, saved.remove(&None).unwrap_or_default().into_iter());
+        }
         hosts.extend("~/.ssh/config", aliases);
         hosts
     }
@@ -152,6 +164,7 @@ impl Workspace {
             .px(px(6.));
         match row {
             Row::Section(label) => line
+                .truncate()
                 .text_size(px(11.))
                 .text_color(theme::accent_cyan())
                 .child(label.clone()),

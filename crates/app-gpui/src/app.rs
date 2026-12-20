@@ -39,6 +39,7 @@ struct ContextMenuState {
 }
 
 mod bookmark;
+mod groups;
 mod synchronize;
 mod relay;
 mod limits;
@@ -151,6 +152,7 @@ pub struct MySftpApp {
     quick_connect_input: Entity<TextInput>,
     filter_input: Entity<TextInput>,
     bookmarks: BookmarkGroups,
+    groups: groups::Groups,
     ssh_hosts: Vec<SshConfigHost>,
     mounts: Vec<MountedFolderInfo>,
     editor_watches: Vec<EditorWatchInfo>,
@@ -219,6 +221,7 @@ impl MySftpApp {
             quick_connect_input,
             filter_input,
             bookmarks: BookmarkGroups::default(),
+            groups: groups::Groups::default(),
             ssh_hosts: Vec::new(),
             mounts: Vec::new(),
             editor_watches: Vec::new(),
@@ -293,7 +296,7 @@ impl MySftpApp {
         self.context_menu = None;
         self.bookmarks_open = !self.bookmarks_open;
         if self.bookmarks_open {
-            self.bookmarks = self.bridge.list_bookmarks().into();
+            self.reload_bookmarks();
             self.ssh_hosts = self.bridge.discover_ssh_config_hosts();
             self.mounts = self.bridge.mounted_folders_snapshot();
             self.editor_watches = self.bridge.editor_watches_snapshot();
@@ -314,6 +317,7 @@ impl MySftpApp {
             }));
         } else {
             self.bookmark_updates = None;
+            self.groups = groups::Groups::default();
         }
         cx.notify();
     }
@@ -877,7 +881,7 @@ impl MySftpApp {
             };
             let _ = this.update(cx, |app, cx| match app.bridge.import_duck_file(&path) {
                 Ok(p) => {
-                    app.bookmarks = app.bridge.list_bookmarks().into();
+                    app.reload_bookmarks();
                     cx.emit(BookmarksChanged);
                     app.set_status(tf!("已导入 .duck 书签: {}", "Imported .duck bookmark: {}", p.nickname), false, cx);
                 }
@@ -1341,6 +1345,9 @@ impl MySftpApp {
                 bm.effective_port()
             )
         };
+        let group_name = self.groups.catalog.members.get(&bm.id)
+            .and_then(|id| self.groups.catalog.names.iter().find(|(key,_)|key==id))
+            .map(|(_,name)|name.clone());
         let bm_click = Arc::clone(&bm);
         let bm_edit = bm;
         let bm_id = bm_edit.id;
@@ -1388,7 +1395,10 @@ impl MySftpApp {
                                     .text_color(color)
                                     .child(tag),
                             )
-                            .child(div().min_w_0().truncate().child(base_title)),
+                            .child(div().min_w_0().truncate().child(base_title))
+                            .when_some(group_name, |d,name| d.child(div().max_w(px(112.)).truncate()
+                                .rounded(px(4.)).px(px(5.)).bg(theme::bg_selected())
+                                .text_color(theme::accent_cyan()).text_size(px(10.5)).child(name))),
                     )
                     .child(
                         div()
@@ -1419,7 +1429,7 @@ impl MySftpApp {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             let _ = this.bridge.delete_bookmark(bm_id);
-                            this.bookmarks = this.bridge.list_bookmarks().into();
+                            this.reload_bookmarks();
                             cx.emit(BookmarksChanged);
                             cx.notify();
                         }),
@@ -1514,7 +1524,10 @@ impl MySftpApp {
         let current_id = current.as_ref().map(|p| p.id);
         let current_host = current.as_ref().map(|p| p.host.clone());
         let category = self.bookmark_category;
-        let total_count = sftp_count + s3_count + self.ssh_hosts.len();
+        let ssh_count = if self.groups.filter == groups::Filter::All || category == BookmarkCategory::SshConfig {
+            self.ssh_hosts.len()
+        } else { 0 };
+        let total_count = sftp_count + s3_count + ssh_count;
         let add_default_proto = match category {
             BookmarkCategory::S3 => ProtocolKind::S3,
             BookmarkCategory::Sftp | BookmarkCategory::SshConfig => ProtocolKind::Sftp,
@@ -1527,7 +1540,7 @@ impl MySftpApp {
         let mut groups = vec![
             (BookmarkCategory::Sftp, sftp_count),
             (BookmarkCategory::S3, s3_count),
-            (BookmarkCategory::SshConfig, self.ssh_hosts.len()),
+            (BookmarkCategory::SshConfig, ssh_count),
         ];
         groups.retain(|&(group, n)| group == category || (category == BookmarkCategory::All && n > 0));
         let row_count = groups.iter().map(|(_, n)| n + 1).sum();
@@ -1724,6 +1737,7 @@ impl MySftpApp {
                         }),
                     )),
             )
+            .when(category != BookmarkCategory::SshConfig, |d| d.child(self.group_bar(cx)))
             .child(list)
             // Active Lazy Folder Mounts section
             .child(
