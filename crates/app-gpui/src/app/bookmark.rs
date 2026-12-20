@@ -95,6 +95,7 @@ impl MySftpApp {
         ssh: Option<&SshConfigHost>,
         cx: &mut Context<Self>,
     ) {
+        self.pending_delete = None;
         let source = if let Some(bm) = editing {
             bm.clone()
         } else if let Some(ssh) = ssh {
@@ -698,6 +699,120 @@ fn options(title: &'static str) -> gpui::Div {
         .child(div().w(px(98.)).child(title))
 }
 
+pub(super) fn sftp_address(profile: &SftpProfile) -> String {
+    let host = if profile.host.contains(':') && !profile.host.starts_with('[') {
+        format!("[{}]", profile.host)
+    } else {
+        profile.host.clone()
+    };
+    let user = profile
+        .username
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("{u}@"))
+        .unwrap_or_default();
+    format!("{user}{host}:{}", profile.effective_port())
+}
+
+impl MySftpApp {
+    pub(super) fn bookmark_actions(
+        &self,
+        bm: Arc<SftpProfile>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let id = bm.id;
+        let row = div().flex_none().flex().items_center().gap(px(6.));
+        if self.pending_delete == Some(id) {
+            // Keep Cancel under the pointer that opened confirmation.
+            return row
+                .child(
+                    div()
+                        .id(SharedString::from(format!("confirm-bm-{id}")))
+                        .rounded(px(6.))
+                        .text_size(px(12.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .text_color(theme::accent_red())
+                        .bg(theme::tint(theme::accent_red(), 0.10))
+                        .hover(|d| d.bg(theme::tint(theme::accent_red(), 0.18)))
+                        .cursor_pointer()
+                        .child(tr("确认删除"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, e: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if e.click_count != 1 || app.pending_delete != Some(id) {
+                                    return;
+                                }
+                                app.pending_delete = None;
+                                match app.bridge.delete_bookmark(id) {
+                                    Ok(changed) => {
+                                        app.reload_bookmarks();
+                                        cx.emit(BookmarksChanged);
+                                        if changed {
+                                            app.set_status(tr("已删除书签"), false, cx);
+                                        }
+                                    }
+                                    Err(err) => app.set_status(
+                                        tf!(
+                                            "删除书签失败 · {err}",
+                                            "Could not delete bookmark · {err}"
+                                        ),
+                                        true,
+                                        cx,
+                                    ),
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(tiny_btn(
+                    SharedString::from(format!("cancel-bm-{id}")),
+                    tr("取消"),
+                    cx.listener(|app, _, _, cx| {
+                        app.pending_delete = None;
+                        cx.notify();
+                    }),
+                ));
+        }
+        let action = |key: &str, icon: Icon, tip: &'static str, color| {
+            div()
+                .id(SharedString::from(format!("{key}-{id}")))
+                .flex_none()
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .tooltip(crate::terminal::hint(tip.to_string()))
+                .hover(move |s| s.bg(theme::tint(color, 0.12)))
+                .active(|d| d.opacity(0.8))
+                .child(icon.view(15.).text_color(color))
+        };
+        row.child(
+            action("edit-bm", Icon::Edit, tr("编辑书签"), theme::accent_cyan()).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, _, w, cx| {
+                    cx.stop_propagation();
+                    app.open_bookmark_modal(w, bm.protocol, Some(&bm), None, cx);
+                }),
+            ),
+        )
+        .child(
+            action("del-bm", Icon::Trash, tr("删除书签"), theme::accent_red()).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, _, w, cx| {
+                    cx.stop_propagation();
+                    w.focus(&app.focus_handle, cx);
+                    app.pending_delete = Some(id);
+                    cx.notify();
+                }),
+            ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,6 +843,15 @@ mod tests {
         }
         assert!(preset_endpoint("custom.invalid", None, true, " ").is_err());
         assert!(preset_endpoint("custom.invalid:9443", Some(9000), true, "lab").is_err());
+    }
+
+    #[test]
+    fn optional_user_and_ipv6_addresses_are_unambiguous() {
+        let mut p = SftpProfile::new("localhost");
+        assert_eq!(sftp_address(&p), "localhost:22");
+        p.host = "::1".into();
+        p.username = Some("demo".into());
+        assert_eq!(sftp_address(&p), "demo@[::1]:22");
     }
 
     #[test]

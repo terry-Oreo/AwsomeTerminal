@@ -285,29 +285,6 @@ pub fn dot(active: bool) -> gpui::Div {
         .bg(if active { accent_green() } else { text_muted() })
 }
 
-pub fn ghost_danger_btn(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<gpui::SharedString>,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl gpui::IntoElement {
-    use gpui::{MouseButton, div, prelude::*, px};
-    div()
-        .id(id)
-        .flex_none()
-        .size(px(22.))
-        .rounded(px(4.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(12.))
-        .text_color(text_muted())
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xef444426)).text_color(accent_red()))
-        .active(|s| s.bg(rgba(0xef44443d)).text_color(accent_red()))
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(label.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

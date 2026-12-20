@@ -158,6 +158,7 @@ pub struct MySftpApp {
     mounts: Vec<MountedFolderInfo>,
     editor_watches: Vec<EditorWatchInfo>,
     bookmarks_open: bool,
+    pending_delete: Option<Uuid>,
     bookmark_category: BookmarkCategory,
     bookmark_updates: Option<gpui::Task<()>>,
     navigation: usize,
@@ -228,6 +229,7 @@ impl MySftpApp {
             mounts: Vec::new(),
             editor_watches: Vec::new(),
             bookmarks_open: false,
+            pending_delete: None,
             bookmark_category: BookmarkCategory::All,
             bookmark_updates: None,
             navigation: 0,
@@ -303,6 +305,7 @@ impl MySftpApp {
             return;
         }
         self.context_menu = None;
+        self.pending_delete = None;
         self.bookmarks_open = !self.bookmarks_open;
         if self.bookmarks_open {
             self.reload_bookmarks();
@@ -1309,6 +1312,7 @@ impl MySftpApp {
             .mb(px(2.))
             .px(px(6.))
             .h(px(26.))
+            .w_full()
             .flex_none()
             .flex()
             .items_center()
@@ -1363,21 +1367,16 @@ impl MySftpApp {
                 None => format!("{}:{} · {}", bm.host, bm.effective_port(), s3.region),
             }
         } else {
-            format!(
-                "{}@{}:{}",
-                bm.username.as_deref().unwrap_or(""),
-                bm.host,
-                bm.effective_port()
-            )
+            bookmark::sftp_address(&bm)
         };
         let group_name = self.groups.catalog.members.get(&bm.id)
             .and_then(|id| self.groups.catalog.names.iter().find(|(key,_)|key==id))
             .map(|(_,name)|name.clone());
         let bm_click = Arc::clone(&bm);
-        let bm_edit = bm;
-        let bm_id = bm_edit.id;
+        let bm_id = bm.id;
         div()
             .id(SharedString::from(format!("bm-{bm_id}")))
+            .w_full()
             .px(px(10.))
             .py(px(8.))
             .rounded(px(8.))
@@ -1391,6 +1390,10 @@ impl MySftpApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
+                    if this.pending_delete.take().is_some() {
+                        cx.notify();
+                        return;
+                    }
                     this.connect_profile((*bm_click).clone(), cx);
                 }),
             )
@@ -1434,32 +1437,7 @@ impl MySftpApp {
                             .child(sub),
                     ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(tiny_btn(
-                        SharedString::from(format!("edit-bm-{bm_id}")),
-                        tr("编辑"),
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.open_bookmark_modal(window, bm_edit.protocol, Some(&bm_edit), None, cx);
-                        }),
-                    ))
-                    .child(theme::ghost_danger_btn(
-                        SharedString::from(format!("del-bm-{bm_id}")),
-                        "×",
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            let _ = this.bridge.delete_bookmark(bm_id);
-                            this.reload_bookmarks();
-                            cx.emit(BookmarksChanged);
-                            cx.notify();
-                        }),
-                    )),
-            )
+            .child(self.bookmark_actions(bm, cx))
     }
 
     fn render_ssh_host_row(
@@ -1651,7 +1629,7 @@ impl MySftpApp {
                             }
                             (BookmarkCategory::All, _) => return None,
                         };
-                        Some(div().h(px(56.)).px(px(10.)).flex().flex_col().justify_center().child(element))
+                        Some(div().w_full().h(px(56.)).px(px(10.)).flex().flex_col().justify_center().child(element))
                     }).collect()
                 }),
             ).flex_1().min_h_0().into_any_element()
@@ -1730,6 +1708,7 @@ impl MySftpApp {
                         tf!("全部 ({total_count})", "All ({total_count})"),
                         category == BookmarkCategory::All,
                         cx.listener(|this, _, _, cx| {
+                            this.pending_delete = None;
                             this.bookmark_category = BookmarkCategory::All;
                             cx.notify();
                         }),
@@ -1739,6 +1718,7 @@ impl MySftpApp {
                         format!("SFTP ({})", sftp_count),
                         category == BookmarkCategory::Sftp,
                         cx.listener(|this, _, _, cx| {
+                            this.pending_delete = None;
                             this.bookmark_category = BookmarkCategory::Sftp;
                             cx.notify();
                         }),
@@ -1748,6 +1728,7 @@ impl MySftpApp {
                         format!("S3 ({})", s3_count),
                         category == BookmarkCategory::S3,
                         cx.listener(|this, _, _, cx| {
+                            this.pending_delete = None;
                             this.bookmark_category = BookmarkCategory::S3;
                             cx.notify();
                         }),
@@ -1757,6 +1738,7 @@ impl MySftpApp {
                         format!("SSH Config ({})", self.ssh_hosts.len()),
                         category == BookmarkCategory::SshConfig,
                         cx.listener(|this, _, _, cx| {
+                            this.pending_delete = None;
                             this.bookmark_category = BookmarkCategory::SshConfig;
                             cx.notify();
                         }),
@@ -3387,6 +3369,11 @@ impl Render for MySftpApp {
                         "tab" => form.focus_next(e.keystroke.modifiers.shift, window, cx),
                         _ => return,
                     }
+                    cx.stop_propagation();
+                    return;
+                }
+                if e.keystroke.key == "escape" && s.pending_delete.take().is_some() {
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }

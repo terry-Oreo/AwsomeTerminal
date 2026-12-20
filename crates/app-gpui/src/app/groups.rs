@@ -36,6 +36,7 @@ pub(super) struct Groups {
 
 impl MySftpApp {
     pub(super) fn reload_bookmarks(&mut self) {
+        self.pending_delete = None;
         let state = &mut self.groups;
         let Ok(groups) = self.bridge.store.bookmark_groups() else {
             state.error = Some("无法读取分组");

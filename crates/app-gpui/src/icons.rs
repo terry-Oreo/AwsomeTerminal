@@ -34,6 +34,7 @@ pub enum Icon {
     Port,
     PopOut,
     Edit,
+    Trash,
 }
 
 impl Icon {
@@ -89,6 +90,7 @@ impl Icon {
             Self::PopOut => {
                 path!("M14 3H21V10M21 3L11 13M10 5H4Q3 5 3 6V20Q3 21 4 21H18Q19 21 19 20V14")
             }
+            Self::Trash => path!("M3 6H21M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17"),
             Self::Edit => path!("M4 16L16 4L20 8L8 20L3 21ZM13 7L17 11"),
             Self::Port => path!("M10 4L7 20M17 4L14 20M5 9H21M3 15H19"),
         };
