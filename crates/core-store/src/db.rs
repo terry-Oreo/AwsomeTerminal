@@ -27,6 +27,12 @@ pub struct HistoryEntry {
     pub visited_at: DateTime<Utc>,
 }
 
+#[derive(Default)]
+pub struct BookmarkGroups {
+    pub names: Vec<(i64, String)>,
+    pub members: std::collections::HashMap<Uuid, i64>,
+}
+
 /// SQLite-backed persistence for bookmarks, transfer journal, and connection history.
 pub struct AppStore {
     conn: Mutex<Connection>,
@@ -67,6 +73,15 @@ impl AppStore {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS bookmark_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE
+            );
+            CREATE TABLE IF NOT EXISTS bookmark_members (
+                bookmark_id TEXT PRIMARY KEY REFERENCES bookmarks(id) ON DELETE CASCADE,
+                group_id INTEGER NOT NULL REFERENCES bookmark_groups(id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_bookmarks_nickname ON bookmarks(nickname);
             CREATE INDEX IF NOT EXISTS idx_bookmarks_host ON bookmarks(host);
 
@@ -105,10 +120,68 @@ impl AppStore {
     }
 
     pub fn upsert_bookmark(&self, profile: &SftpProfile) -> CoreResult<()> {
+        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        Self::write_bookmark(&conn, profile)
+    }
+
+    pub fn save_grouped_bookmark(&self, profile: &SftpProfile, group: Option<i64>) -> CoreResult<()> {
+        let mut conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        Self::write_bookmark(&tx, profile)?;
+        let id = profile.id.to_string();
+        tx.execute("DELETE FROM bookmark_members WHERE bookmark_id=?1", [&id]).map_err(sql_err)?;
+        if let Some(group) = group {
+            tx.execute("INSERT INTO bookmark_members (bookmark_id,group_id) VALUES (?1,?2)",
+                       params![id, group]).map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)
+    }
+
+    pub fn bookmark_groups(&self) -> CoreResult<BookmarkGroups> {
+        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let mut groups = BookmarkGroups::default();
+        let mut stmt = conn.prepare("SELECT g.id,g.name,m.bookmark_id FROM bookmark_groups g
+            LEFT JOIN bookmark_members m ON m.group_id=g.id ORDER BY g.name COLLATE NOCASE").map_err(sql_err)?;
+        let mut rows = stmt.query([]).map_err(sql_err)?;
+        while let Some(row) = rows.next().map_err(sql_err)? {
+            let id = row.get(0).map_err(sql_err)?;
+            if groups.names.last().is_none_or(|(last, _)| *last != id) {
+                groups.names.push((id, row.get(1).map_err(sql_err)?));
+            }
+            if let Some(key) = row.get::<_, Option<String>>(2).map_err(sql_err)? {
+                groups.members.insert(Uuid::parse_str(&key).map_err(|e| CoreError::Store(e.to_string()))?, id);
+            }
+        }
+        Ok(groups)
+    }
+
+    pub fn save_group(&self, id: Option<i64>, name: &str) -> CoreResult<i64> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 32 || name.chars().any(char::is_control) {
+            return Err(CoreError::Config("Invalid group name".into()));
+        }
+        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        if let Some(id) = id {
+            if conn.execute("UPDATE bookmark_groups SET name=?1 WHERE id=?2", params![name,id]).map_err(sql_err)? == 0 {
+                return Err(CoreError::Store("Group no longer exists".into()));
+            }
+            Ok(id)
+        } else {
+            conn.execute("INSERT INTO bookmark_groups(name) VALUES (?1)", [name]).map_err(sql_err)?;
+            Ok(conn.last_insert_rowid())
+        }
+    }
+
+    pub fn delete_group(&self, id: i64) -> CoreResult<()> {
+        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        conn.execute("DELETE FROM bookmark_groups WHERE id=?1", [id]).map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn write_bookmark(conn: &Connection, profile: &SftpProfile) -> CoreResult<()> {
         let payload = serde_json::to_string(profile)
             .map_err(|e| CoreError::Store(format!("serialize bookmark: {e}")))?;
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
         conn.execute(
             "INSERT INTO bookmarks (id, nickname, host, port, username, payload_json, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -420,6 +493,34 @@ fn sql_err(err: rusqlite::Error) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_lifecycle_preserves_bookmarks_and_existing_tags() {
+        let store = AppStore::open_in_memory().unwrap();
+        let mut p = SftpProfile::new("lab");
+        p.tags.push("existing".into());
+        store.upsert_bookmark(&p).unwrap();
+        assert!(store.bookmark_groups().unwrap().members.is_empty());
+        let id = store.save_group(None, "  Lab ").unwrap();
+        assert!(store.save_group(None, "lab").is_err());
+        assert!(store.save_group(None, " ").is_err());
+        let bucket = SftpProfile::new_s3("test.invalid");
+        store.save_grouped_bookmark(&p, Some(id)).unwrap();
+        store.save_grouped_bookmark(&bucket, Some(id)).unwrap();
+        store.save_group(Some(id), "测试").unwrap();
+        let groups = store.bookmark_groups().unwrap();
+        assert_eq!(groups.names, vec![(id, "测试".to_owned())]);
+        assert_eq!(groups.members.len(), 2);
+        store.save_grouped_bookmark(&bucket, None).unwrap();
+        assert_eq!(store.bookmark_groups().unwrap().members.len(), 1);
+        store.delete_group(id).unwrap();
+        let mut stale = p.clone();
+        stale.host = "changed".into();
+        assert!(store.save_grouped_bookmark(&stale, Some(id)).is_err());
+        assert!(store.bookmark_groups().unwrap().members.is_empty());
+        assert_eq!(store.get_bookmark(p.id).unwrap(), Some(p));
+        assert_eq!(store.get_bookmark(bucket.id).unwrap(), Some(bucket));
+    }
 
     #[test]
     fn bookmark_crud_and_search() {
