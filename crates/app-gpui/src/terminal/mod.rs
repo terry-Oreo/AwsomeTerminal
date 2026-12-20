@@ -417,6 +417,7 @@ impl Workspace {
                                             if p.remote.is_none() && p.inferred_remote.is_none() {
                                                 p.shell.set_remote_records(true);
                                                 let parsed = shell::ParsedSsh {
+                                                    proxy_jump: None,
                                                     user: (!user.is_empty()).then_some(user),
                                                     host: host.clone(),
                                                     port: None,
@@ -1799,6 +1800,7 @@ fn resolve_ssh_remote(parsed: &shell::ParsedSsh, bridge: Option<&BackendBridge>)
                 && p.host.eq_ignore_ascii_case(&parsed.host)
                 && p.port == parsed.port
                 && p.username == parsed.user
+                && (parsed.proxy_jump.is_none() || parsed.proxy_jump == p.proxy_jump)
         }) {
             return Remote::from_profile(bm);
         }
@@ -1812,6 +1814,7 @@ fn resolve_ssh_remote(parsed: &shell::ParsedSsh, bridge: Option<&BackendBridge>)
                 username: parsed.user.clone().or_else(|| h.user.clone()),
                 port: parsed.port.or(h.port),
                 nickname: h.alias.clone(),
+                proxy_jump: parsed.proxy_jump.clone(),
             };
         }
     }
@@ -1821,6 +1824,7 @@ fn resolve_ssh_remote(parsed: &shell::ParsedSsh, bridge: Option<&BackendBridge>)
         username: parsed.user.clone(),
         port: parsed.port,
         nickname: parsed.host.clone(),
+        proxy_jump: parsed.proxy_jump.clone(),
     }
 }
 
@@ -1836,6 +1840,18 @@ fn send_macos_notification(title: &str, body: &str) {
 mod tests {
     use super::*;
     use gpui::WindowBackgroundAppearance;
+    #[test]
+    fn manual_ssh_jump_survives_switching_to_files() {
+        let jump = "user@edge:2222,mid:2201";
+        for option in ["-J ", "-J", "-o ProxyJump=", "-oproxyjump="] {
+            let parsed = shell::parse_ssh_command(&format!("ssh {option}{jump} -p 2022 lab")).unwrap();
+            let remote = resolve_ssh_remote(&parsed, None);
+            assert_eq!(remote.host, "lab");
+            assert_eq!(remote.port, Some(2022));
+            assert_eq!(remote.proxy_jump.as_deref(), Some(jump));
+        }
+    }
+
     #[test]
     fn transparent_window_and_opaque_toggle() {
         let mut p = Preferences::default();

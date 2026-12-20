@@ -122,6 +122,7 @@ pub struct ParsedSsh {
     pub user: Option<String>,
     pub host: String,
     pub port: Option<u16>,
+    pub proxy_jump: Option<String>,
 }
 
 fn split_shell_words(input: &str) -> Vec<String> {
@@ -177,12 +178,30 @@ pub fn parse_ssh_command(cmd: &str) -> Option<ParsedSsh> {
     let mut user: Option<String> = None;
     let mut port: Option<u16> = None;
     let mut target: Option<&str> = None;
+    let mut proxy_jump = None;
     const ARG_FLAGS: &str = "bcDEeFIiJLlmOoQRSWw";
     while i < words.len() {
         let w = words[i].as_str();
         if w == "--" {
             target = words.get(i + 1).map(String::as_str);
             break;
+        }
+        if w.starts_with("-J") || w.starts_with("-o") {
+            let value = if w.len() == 2 {
+                i += 1;
+                words.get(i)?.as_str()
+            } else {
+                &w[2..]
+            };
+            if w.starts_with("-J") {
+                proxy_jump.get_or_insert_with(|| value.to_owned());
+            } else if let Some((key, val)) = value.split_once(['=', ' ', '\t'])
+                && key.eq_ignore_ascii_case("ProxyJump")
+            {
+                proxy_jump.get_or_insert_with(|| val.trim_start_matches([' ', '\t', '=']).to_owned());
+            }
+            i += 1;
+            continue;
         }
         if w == "-p" {
             port = words.get(i + 1).and_then(|s| s.parse().ok());
@@ -237,6 +256,7 @@ pub fn parse_ssh_command(cmd: &str) -> Option<ParsedSsh> {
         user: user.or(parsed_user),
         host: host.to_owned(),
         port,
+        proxy_jump,
     })
 }
 
@@ -472,6 +492,7 @@ mod tests {
         assert_eq!(
             parse_ssh_command("ssh -p 2222 -i ~/.ssh/id_ed25519 alice@prod.example.com"),
             Some(ParsedSsh {
+                proxy_jump: None,
                 user: Some("alice".into()),
                 host: "prod.example.com".into(),
                 port: Some(2222),
@@ -480,6 +501,7 @@ mod tests {
         assert_eq!(
             parse_ssh_command("ssh -l bob -o StrictHostKeyChecking=no web01"),
             Some(ParsedSsh {
+                proxy_jump: None,
                 user: Some("bob".into()),
                 host: "web01".into(),
                 port: None,
@@ -488,6 +510,7 @@ mod tests {
         assert_eq!(
             parse_ssh_command("env FOO=1 /usr/bin/ssh -p2200 [::1]"),
             Some(ParsedSsh {
+                proxy_jump: None,
                 user: None,
                 host: "::1".into(),
                 port: Some(2200),

@@ -35,6 +35,8 @@ pub(crate) struct Remote {
     pub username: Option<String>,
     pub port: Option<u16>,
     pub nickname: String,
+    #[serde(default)]
+    pub proxy_jump: Option<String>,
 }
 
 impl Remote {
@@ -45,10 +47,11 @@ impl Remote {
             username: p.username.clone(),
             port: p.port,
             nickname: p.nickname.clone(),
+            proxy_jump: p.proxy_jump.clone(),
         }
     }
     pub fn profile(&self, bridge: &BackendBridge) -> core_model::SftpProfile {
-        bridge
+        let mut profile = bridge
             .list_bookmarks()
             .into_iter()
             .find(|p| {
@@ -64,7 +67,11 @@ impl Remote {
                 p.port = self.port;
                 p.nickname = self.nickname.clone();
                 p
-            })
+            });
+        if self.proxy_jump.is_some() {
+            profile.proxy_jump.clone_from(&self.proxy_jump);
+        }
+        profile
     }
 }
 
