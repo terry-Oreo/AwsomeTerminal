@@ -15,17 +15,24 @@ use std::{
 const ACTIVE_FOR: Duration = Duration::from_secs(30);
 
 #[derive(Default, Clone)]
-pub(super) struct Activity(Rc<Cell<Option<Instant>>>);
+pub(super) struct Activity {
+    last: Rc<Cell<Option<Instant>>>,
+    last_list: Rc<Cell<Option<Instant>>>,
+}
 
 impl Activity {
-    pub(super) fn record(&self, cx: &mut Context<Workspace>) {
-        let previous = self.0.replace(Some(Instant::now()));
+    pub(super) fn record(&self, listed: bool, cx: &mut Context<Workspace>) {
+        let now = Instant::now();
+        if listed {
+            self.last_list.set(Some(now));
+        }
+        let previous = self.last.replace(Some(now));
         cx.notify();
         if previous.is_some_and(|t| t.elapsed() < ACTIVE_FOR) {
             return;
         }
         // A burst of requests needs just one expiry timer, even without cursor blinking.
-        let last = Rc::downgrade(&self.0);
+        let last = Rc::downgrade(&self.last);
         cx.spawn(async move |this, cx| {
             loop {
                 let Some(time) = last.upgrade().and_then(|v| v.get()) else {
@@ -80,6 +87,21 @@ impl State {
 }
 
 impl Workspace {
+    pub(in crate::terminal) fn last_session_list(&self, http: bool) -> Option<Instant> {
+        if http {
+            self.mcp_http.as_ref()?.activity.last_list.get()
+        } else {
+            self.tabs
+                .iter()
+                .flat_map(|tab| &tab.panes)
+                .find_map(|pane| pane.mcp.as_ref())?
+                .server
+                .activity
+                .last_list
+                .get()
+        }
+    }
+
     pub(in crate::terminal) fn mcp_status(&self) -> (State, usize, Option<&'static str>) {
         let mut shared = self
             .tabs
@@ -90,9 +112,9 @@ impl Workspace {
         let stdio = shared
             .clone()
             .next()
-            .and_then(|g| g.server.activity.0.get());
+            .and_then(|g| g.server.activity.last.get());
         let count = shared.by_ref().count();
-        let http = self.mcp_http.as_ref().and_then(|ep| ep.activity.0.get());
+        let http = self.mcp_http.as_ref().and_then(|ep| ep.activity.last.get());
         let transport = match (stdio, http) {
             (None, None) => None,
             _ if http > stdio => Some("HTTP"),

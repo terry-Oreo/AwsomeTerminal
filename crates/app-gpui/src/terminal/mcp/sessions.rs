@@ -40,10 +40,11 @@ impl Workspace {
                 }
                 if this
                     .update(cx, |s, cx| {
+                        let listed = matches!(req.tool, Tool::ListSessions {});
                         let result = execute(&s.tabs, req.tool);
                         let ok = result.is_ok();
                         if req.reply.send(result).is_ok() && ok {
-                            activity.record(cx);
+                            activity.record(listed, cx);
                         }
                     })
                     .is_err()

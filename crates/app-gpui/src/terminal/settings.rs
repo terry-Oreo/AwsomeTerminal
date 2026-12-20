@@ -108,6 +108,7 @@ pub(super) struct Settings {
     page: Page,
     recording: Option<usize>,
     mcp_client: super::mcp::Config,
+    guide: Option<mcp_panel::Guide>,
     mcp_copied: Option<super::mcp::Config>,
     warning: Option<&'static str>,
 }
@@ -1134,7 +1135,9 @@ impl Workspace {
                 div()
                     .id((
                         "settings-body",
-                        if settings.font.is_some() {
+                        if let Some(guide) = settings.guide {
+                            6 + guide.index()
+                        } else if settings.font.is_some() {
                             5usize
                         } else {
                             settings.page as usize

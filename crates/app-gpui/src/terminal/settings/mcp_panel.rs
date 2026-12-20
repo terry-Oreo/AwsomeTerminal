@@ -1,5 +1,6 @@
 use super::*;
 use crate::terminal::mcp::{Access, Config};
+use std::time::Instant;
 
 fn card() -> gpui::Div {
     div()
@@ -47,6 +48,53 @@ fn control(id: &'static str, label: &'static str, selected: bool) -> gpui::State
         .child(label)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Guide {
+    Client,
+    Permissions,
+    Verify { since: Instant, copied: bool },
+}
+
+impl Guide {
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Client => 0,
+            Self::Permissions => 1,
+            Self::Verify { .. } => 2,
+        }
+    }
+}
+
+fn verified(since: Instant, listed: Option<Instant>, shared: usize) -> bool {
+    shared > 0 && listed.is_some_and(|time| time >= since)
+}
+
+fn guide_button(
+    id: &'static str,
+    label: &'static str,
+    next: Option<Guide>,
+    primary: bool,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement + use<> {
+    control(id, label, primary).on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |s, _, _, cx| {
+            if let Some(st) = &mut s.settings {
+                st.guide = next.map(|step| match step {
+                    Guide::Verify { .. } => Guide::Verify {
+                        since: Instant::now(),
+                        copied: false,
+                    },
+                    step => step,
+                });
+                st.mcp_copied = None;
+            }
+            s.error = None;
+            cx.notify();
+        }),
+    )
+}
+
 impl Workspace {
     pub(super) fn mcp_settings(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {
         let (state, count, last) = self.mcp_status();
@@ -64,13 +112,160 @@ impl Workspace {
         if self.mcp_http.is_some() {
             summary = summary.child(Self::http_toggle(true, cx));
         }
-        div()
+        let mut body = div().flex().flex_col().gap(px(10.));
+        let Some(step) = settings.guide else {
+            return body
+                .child(summary.child(guide_button(
+                    "guide",
+                    tr("配置向导"),
+                    Some(Guide::Client),
+                    true,
+                    cx,
+                )))
+                .child(self.client_card(settings, cx))
+                .child(self.access_card(cx));
+        };
+        summary = summary.child(guide_button("leave-guide", tr("退出向导"), None, false, cx));
+        let mut progress = div().flex().gap(px(6.));
+        for (i, label) in [tr("配置客户端"), tr("授权分屏"), tr("验证连接")]
+            .into_iter()
+            .enumerate()
+        {
+            progress = progress.child(
+                div()
+                    .flex_1()
+                    .rounded(px(6.))
+                    .py(px(7.))
+                    .text_center()
+                    .text_size(px(12.))
+                    .bg(theme::bg_base())
+                    .text_color(theme::text_secondary())
+                    .when(i == step.index(), |d| {
+                        d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
+                    })
+                    .child(format!("0{}   {label}", i + 1)),
+            );
+        }
+        body = body.child(summary).child(progress);
+        let http = settings.mcp_client == Config::Url;
+        let mut nav = div()
             .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(summary)
-            .child(self.client_card(settings, cx))
-            .child(self.access_card(cx))
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .flex_none();
+        match step {
+            Guide::Client => {
+                body = body.child(self.client_card(settings, cx));
+                let hint = match settings.mcp_client {
+                    Config::Toml => tr("在 Codex 的 config.toml 中合并 oreoterm 配置段。"),
+                    Config::VsCode => {
+                        tr("将 oreoterm 添加到 VS Code 的 mcp.json 的 servers 对象。")
+                    }
+                    Config::Json => tr("将 oreoterm 添加到客户端的 mcpServers 对象。"),
+                    Config::Path => tr("在客户端中新建 stdio 服务，再填写上方三个字段。"),
+                    _ => tr("在本机客户端中添加 URL 和 Bearer 令牌，令牌请单独填写。"),
+                };
+                nav = nav.child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .text_color(theme::text_secondary())
+                        .child(hint),
+                );
+                if !http || self.mcp_http.is_some() {
+                    nav = nav.child(guide_button(
+                        "permissions",
+                        tr("下一步"),
+                        Some(Guide::Permissions),
+                        true,
+                        cx,
+                    ));
+                }
+            }
+            Guide::Permissions => {
+                body = body.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::text_secondary())
+                        .child(tr(
+                            "建议先选一个不含敏感信息的分屏并设为「只读」。验证连接无需读写权限。",
+                        )),
+                );
+                nav = nav.child(guide_button(
+                    "back-client",
+                    tr("上一步"),
+                    Some(Guide::Client),
+                    false,
+                    cx,
+                ));
+                if count > 0 && (!http || self.mcp_http.is_some()) {
+                    nav = nav.child(guide_button(
+                        "verify",
+                        tr("下一步"),
+                        Some(Guide::Verify {
+                            since: Instant::now(),
+                            copied: false,
+                        }),
+                        true,
+                        cx,
+                    ));
+                } else if http && self.mcp_http.is_none() {
+                    nav = nav.child(tr("请返回第一步开启 HTTP 服务。"));
+                } else {
+                    nav = nav.child(tr("请先授权一个分屏。"));
+                }
+                // Keep the navigation reachable even with many sessions.
+                return body.child(nav).child(self.access_card(cx));
+            }
+            Guide::Verify { since, copied } => {
+                let success = verified(since, self.last_session_list(http), count);
+                let transport = if http { "HTTP" } else { "stdio" };
+                let prompt = tr(
+                    "请仅调用 OreoTerm 的 list_sessions 列出已共享分屏，不读取屏幕，不发送输入。",
+                );
+                let message = if success {
+                    tf!(
+                        "已收到 {transport} 的 list_sessions 请求，验证成功。",
+                        "Verified via a new {transport} list_sessions request."
+                    )
+                } else if http && self.mcp_http.is_none() {
+                    tr("请返回第一步开启 HTTP 服务。").to_owned()
+                } else if count == 0 {
+                    tr("请先授权一个分屏。").to_owned()
+                } else {
+                    tf!(
+                        "等待客户端通过 {transport} 调用 list_sessions…",
+                        "Waiting for list_sessions over {transport}…"
+                    )
+                };
+                body=body.child(card().child(heading(if success {Icon::Check} else {Icon::Network},tr("验证连接")))
+                    .child(div().text_color(if success {theme::accent_green()} else {theme::accent_cyan()}).child(message))
+                    .child(tr("在已配置的客户端中发送下方提示，收到新请求后此页自动更新。"))
+                    .child(div().rounded(px(7.)).p(px(10.)).bg(theme::bg_base()).child(prompt))
+                    .child(div().flex().child(control("copy-test",if copied {tr("已复制")} else {tr("复制验证提示")},true)
+                        .on_mouse_down(MouseButton::Left,cx.listener(move |s,_,_,cx|{
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(prompt.to_owned()));
+                            if let Some(st)=&mut s.settings {st.guide=Some(Guide::Verify{since,copied:true});}
+                            cx.notify();
+                        }))))
+                    .when(!success,|d|d.child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(
+                        if http {tr("若一直等待，请核对本次启动的 URL 和令牌。")} else {tr("若一直等待，请检查命令路径与 --mcp 参数并重新加载服务。")}
+                    ))));
+                nav = nav
+                    .child(guide_button(
+                        "back-permissions",
+                        tr("上一步"),
+                        Some(Guide::Permissions),
+                        false,
+                        cx,
+                    ))
+                    .when(success, |d| {
+                        d.child(guide_button("finish-guide", tr("完成配置"), None, true, cx))
+                    });
+            }
+        }
+        body.child(nav)
     }
 
     fn http_toggle(enabled: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -298,5 +493,22 @@ impl Workspace {
             }
         }
         body.when(count == 0, |d| d.child(tr("没有运行中的终端会话")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guide_requires_a_new_list_call_and_live_grant() {
+        let start = Instant::now();
+        assert!(!verified(start, None, 1));
+        assert!(!verified(
+            start,
+            Some(start - std::time::Duration::from_millis(1)),
+            1
+        ));
+        assert!(!verified(start, Some(start), 0));
+        assert!(verified(start, Some(start), 1));
     }
 }

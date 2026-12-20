@@ -68,11 +68,15 @@ See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plu
 
 ## Share terminals over MCP
 
-Open **OreoTerm → Settings… (⌘,) → MCP**. Pick a transport supported by your local MCP client. Both work with existing local and SSH panes and retain their login, environment, working directory and foreground program.
+Click **MCP** in the terminal toolbar or open **OreoTerm → Settings… (⌘,) → MCP**. Select **Setup guide** to configure a client, share a pane and verify the connection. Start with read-only access to a pane free of sensitive data. Send the verification prompt in your local client. Verification requires a new successful `list_sessions` call over your chosen transport while at least one pane is shared.
+
+The toolbar reports activity for the current window. **Off** means no pane is shared and HTTP is stopped. **Ready** means the service is awaiting its first successful tool call. **Active** indicates a successful tool call within 30 seconds, then changes to **Idle**. These request-based transports cannot confirm continuous client presence.
+
+Pick a transport supported by your local MCP client. Both work with existing local and SSH panes and retain their login, environment, working directory and foreground program.
 
 | Client setup | Configuration |
 | --- | --- |
-| stdio with a config file | Click **Generic JSON** (root key `mcpServers`), **VS Code** (`servers`) or **Codex TOML** (`mcp_servers`). Merge the snippet into the client configuration. Copy it again if you move the app. |
+| stdio with a config file | Click **Generic JSON** (root key `mcpServers`), **VS Code** (`servers`) or **Codex TOML** (`mcp_servers`). Preview the snippet and select **Copy config**. Merge the snippet into the client configuration. Copy it again if you move the app. |
 | stdio with manual fields | Set the name to `oreoterm`. Use **Copy path** for the executable and enter `--mcp` as a separate argument. Leave HTTP off. |
 | Streamable HTTP | Click **Start local server** and copy the URL into the client. Use **Copy token** for the Bearer Token field or set the header `Authorization: Bearer <token>`. Keep the token out of URLs and source control. |
 
