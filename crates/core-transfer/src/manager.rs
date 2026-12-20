@@ -208,7 +208,7 @@ impl TransferManager {
         let now = Utc::now();
 
         let mut target_local = local.to_path_buf();
-        let part_path = part_file_path(&target_local);
+        let part_path = checked_part_path(&target_local)?;
 
         let mut offset = 0u64;
         if target_local.exists() {
@@ -268,7 +268,7 @@ impl TransferManager {
         }
 
         let active_part = if target_local != local {
-            part_file_path(&target_local)
+            checked_part_path(&target_local)?
         } else {
             part_path
         };
@@ -535,6 +535,9 @@ impl TransferManager {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<Vec<TransferRecord>> {
+        if local_dir.is_symlink() {
+            return Err(CoreError::InvalidPath(local_dir.display().to_string()));
+        }
         tokio::fs::create_dir_all(local_dir).await?;
         let mut records = Vec::new();
         let mut stack = vec![(remote_dir.clone(), local_dir.to_path_buf())];
@@ -791,6 +794,14 @@ pub fn part_file_path(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
+fn checked_part_path(dest: &Path) -> CoreResult<PathBuf> {
+    let part = part_file_path(dest);
+    if dest.is_symlink() || part.is_symlink() {
+        return Err(CoreError::InvalidPath(dest.display().to_string()));
+    }
+    Ok(part)
+}
+
 fn unique_local_path(path: &Path) -> PathBuf {
     let stem = path
         .file_stem()
@@ -803,7 +814,7 @@ fn unique_local_path(path: &Path) -> PathBuf {
             None => format!("{stem} ({i})"),
         };
         let candidate = path.with_file_name(candidate_name);
-        if !candidate.exists() {
+        if !candidate.exists() && checked_part_path(&candidate).is_ok_and(|p| !p.exists()) {
             return candidate;
         }
     }
@@ -877,6 +888,22 @@ pub fn compute_local_checksum(path: &Path, algo: ChecksumAlgo) -> CoreResult<Str
 mod activity_tests {
     use super::*;
     use core_proto::NonInteractiveHandler;
+
+    #[test]
+    fn download_avoids_linked_targets_and_existing_partial_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("example.txt");
+        let dangling = dir.path().join("absent");
+        std::os::unix::fs::symlink(&dangling, part_file_path(&dest)).unwrap();
+        assert!(checked_part_path(&dest).is_err());
+        let first = unique_local_path(&dest);
+        std::fs::write(part_file_path(&first), b"unfinished").unwrap();
+        let second = unique_local_path(&dest);
+        assert_ne!(first, second);
+        std::os::unix::fs::symlink(&dangling, &second).unwrap();
+        assert!(checked_part_path(&second).is_err());
+        assert_ne!(unique_local_path(&dest), second);
+    }
 
     #[test]
     fn limits_apply_across_tabs_and_busy_reductions_are_atomic() {

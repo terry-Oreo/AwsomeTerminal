@@ -198,6 +198,29 @@ impl Drop for Reservation<'_> {
     }
 }
 
+// Folder pickers return existing directories. A new transfer target may lack its last component.
+fn check_separate_paths(local: &std::path::Path, mounted: &std::path::Path) -> CoreResult<()> {
+    fn resolve(path: &std::path::Path) -> CoreResult<PathBuf> {
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                    return Err(e.into());
+                };
+                parent.canonicalize()?.join(name)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(PathBuf::from(path.to_string_lossy().to_lowercase()))
+    }
+    let a = resolve(local)?;
+    let b = resolve(mounted)?;
+    if a.starts_with(&b) || b.starts_with(&a) {
+        return Err(CoreError::Other(tf!("本地路径与挂载卷路径重叠，请选择其他位置", "Local and mounted paths overlap. Choose another location.")));
+    }
+    Ok(())
+}
+
 pub struct BackendBridge {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub store: Arc<AppStore>,
@@ -208,6 +231,7 @@ pub struct BackendBridge {
     pub editors: Vec<LocalEditor>,
     downloads: Arc<Downloads>,
     connections: Arc<Mutex<HashMap<Uuid, std::sync::Weak<BackendBridge>>>>,
+    mounted_root: std::sync::OnceLock<PathBuf>,
     pub s3: std::sync::OnceLock<Arc<proto_s3::S3SessionHandle>>,
     active_session: Mutex<Option<(Option<SftpProfile>, Arc<dyn ProtocolSession>)>>,
     mounts: Arc<Mutex<HashMap<Uuid, LazyFolderMount>>>,
@@ -252,6 +276,7 @@ impl BackendBridge {
             editors,
             downloads: Arc::default(),
             connections: Arc::default(),
+            mounted_root: Default::default(),
             s3: Default::default(),
             active_session: Mutex::new(None),
             mounts: Arc::default(),
@@ -273,6 +298,7 @@ impl BackendBridge {
             editors: self.editors.clone(),
             downloads: self.downloads.clone(),
             connections: self.connections.clone(),
+            mounted_root: Default::default(),
             s3: Default::default(),
             active_session: Mutex::new(None),
             mounts: self.mounts.clone(),
@@ -395,9 +421,21 @@ impl BackendBridge {
         cred_store.set_password(&key, secret.trim())
     }
 
+    pub fn check_mounted_paths(&self, local: &std::path::Path, remote: &RemotePath) -> CoreResult<()> {
+        if let Some(root) = self.mounted_root.get() {
+            check_separate_paths(local, &root.join(remote.as_str().trim_start_matches('/')))?;
+        }
+        Ok(())
+    }
+
     pub async fn connect_external(&self, name: String, mounted: Option<PathBuf>, root: &RemotePath) -> CoreResult<Vec<FileEntry>> {
         let session = match mounted {
-            Some(path) => proto_sftp::rclone::mounted(&path).await?,
+            Some(path) => {
+                let root = path.canonicalize()?;
+                let session = proto_sftp::rclone::mounted(&root).await?;
+                self.mounted_root.set(root).map_err(|_| CoreError::Other("Already mounted".into()))?;
+                session
+            }
             None => proto_sftp::rclone::connect(&name).await?,
         };
         let entries = session.list(root).await?;
@@ -615,6 +653,7 @@ impl BackendBridge {
         if std::path::Path::new(&entry.name).file_name().and_then(|n| n.to_str()) != Some(&entry.name) {
             return Err(CoreError::InvalidPath(entry.name.clone()));
         }
+        self.check_mounted_paths(&dest, &entry.path)?;
         let _reservation = self.downloads.reserve(&dest)?;
         let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
         let cancel = CancellationToken::new();
@@ -643,6 +682,7 @@ impl BackendBridge {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "upload".into());
         let remote = remote_dir.join(name);
+        self.check_mounted_paths(&local, &remote)?;
         let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
         let cancel = CancellationToken::new();
         if local.is_dir() {
@@ -887,6 +927,19 @@ fn resolve_s3_keychain_creds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mounted_transfers_reject_overlapping_trees_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir(&source).unwrap();
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        assert!(check_separate_paths(&source, &source).is_err());
+        assert!(check_separate_paths(&source, &alias.join("new")).is_err());
+        assert!(check_separate_paths(&source.join("new"), &alias).is_err());
+        assert!(check_separate_paths(&source, &dir.path().join("source-2")).is_ok());
+    }
 
     #[test]
     fn simultaneous_downloads_cannot_share_a_destination_or_partial_file() {

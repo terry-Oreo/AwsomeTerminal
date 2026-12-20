@@ -152,9 +152,11 @@ impl MySftpApp {
             let _ = this.update(cx, |s, cx| {
                 s.set_status(tf!("正在比较目录…", "Comparing folders…"), false, cx)
             });
+            let connection = bridge.clone();
             let result = bridge
                 .rt
                 .spawn(async move {
+                    connection.check_mounted_paths(&local, &remote)?;
                     let mut plan = plan_sync(session.as_ref(), &local, &remote, &options).await?;
                     plan.actions.retain(|a| {
                         !matches!(
@@ -216,9 +218,11 @@ impl MySftpApp {
         self.set_status(tf!("正在同步…", "Synchronizing…"), false, cx);
         cx.spawn(async move |this, cx| {
             let manager = bridge.manager.clone();
+            let connection = bridge.clone();
             let result = bridge
                 .rt
                 .spawn(async move {
+                    connection.check_mounted_paths(&r.local, &r.remote)?;
                     execute_sync(
                         session.as_ref(),
                         &manager,
