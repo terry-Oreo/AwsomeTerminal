@@ -1529,17 +1529,21 @@ impl Workspace {
                         |d| d.cursor_pointer(),
                     )
                     .drag_over::<gpui::ExternalPaths>(|s, _, _, _| {
-                        s.border_2().border_color(theme::accent_cyan())
+                        s.bg(theme::tint(theme::accent_green(), 0.12)).border_color(theme::accent_green())
                     })
                     .on_drop(cx.listener(move |s, paths: &gpui::ExternalPaths, w, cx| {
                         s.drop_files_on_pane(i, paths.paths(), w, cx);
                     }))
                     .when(tab.panes.len() > 1 && !self.maximized, |d| {
-                        d.rounded(px(7.)).border_1().border_color(if focused {
-                            theme::border_glow()
-                        } else {
-                            theme::border()
-                        })
+                        // Keep the PTY grid and mouse coordinates fixed when focus changes.
+                        // The inner keyline separates the accent from a transparent background.
+                        d.rounded(px(7.)).border_1().border_color(theme::border())
+                            .when(focused, |d| d.child(
+                                div().absolute().inset_0().rounded(px(6.))
+                                    .border_2().border_color(theme::accent_cyan())
+                                    .child(div().size_full().rounded(px(4.)).border_1().border_color(theme::bg_base()))
+                            ))
+                            .when(!focused, |d| d.bg(theme::tint(theme::bg_surface(), 0.16)))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1621,7 +1625,7 @@ impl Workspace {
                         .occlude()
                         .when(divider.stacked, |d| d.cursor_row_resize())
                         .when(!divider.stacked, |d| d.cursor_col_resize())
-                        .hover(|d| d.bg(theme::border_glow()))
+                        .hover(|d| d.bg(theme::tint(theme::text_secondary(), 0.28)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, _, _, cx| {
