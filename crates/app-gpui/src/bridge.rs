@@ -451,6 +451,27 @@ impl BackendBridge {
         sess.rename(from, to).await
     }
 
+    pub async fn move_entries(&self, entries: &[FileEntry], target: &RemotePath) -> CoreResult<()> {
+        let session = self.current_session().ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        if !session.stat(target).await?.is_dir_or_link_to_dir() {
+            return Err(CoreError::InvalidPath(target.to_string()));
+        }
+        // Check every destination before moving anything. Never silently replace a sibling.
+        for entry in entries {
+            let dest = target.join(&entry.name);
+            if target == &entry.path || target.as_str().starts_with(&format!("{}/", entry.path)) {
+                return Err(CoreError::InvalidPath(target.to_string()));
+            }
+            if session.exists(&dest).await? {
+                return Err(CoreError::AlreadyExists(dest.to_string()));
+            }
+        }
+        for entry in entries {
+            session.rename(&entry.path, &target.join(&entry.name)).await?;
+        }
+        Ok(())
+    }
+
     pub async fn delete_entry(&self, entry: &FileEntry) -> CoreResult<()> {
         let sess = self
             .current_session()

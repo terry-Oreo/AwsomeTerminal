@@ -76,8 +76,9 @@ enum ModalState {
         recursive: bool,
         input: Entity<TextInput>,
     },
+    MoveSelection { entries: Vec<FileEntry>, input: Entity<TextInput> },
     Chmod {
-        path: RemotePath,
+        paths: Vec<RemotePath>,
         input: Entity<TextInput>,
         recursive: bool,
         dirs_only: bool,
@@ -555,6 +556,8 @@ impl MySftpApp {
                 match result {
                     Ok(Ok((dir, entries))) => {
                         app.navigation += 1;
+                        app.context_menu = None;
+                        app.modal = None;
                         app.bridge = connection;
                         app.connected_label = Some(label.clone());
                         app.browser.set_directory(dir.clone(), entries);
@@ -705,66 +708,46 @@ impl MySftpApp {
     }
 
     fn download_entry(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
+        self.download_entries(vec![entry], cx);
+    }
+
+    fn download_entries(&mut self, entries: Vec<FileEntry>, cx: &mut Context<Self>) {
         self.context_menu = None;
-        let bridge = Arc::clone(&self.bridge);
-        self.set_status(tf!("正在下载 {}...", "Downloading {}…", entry.name), false, cx);
+        let bridge = self.bridge.clone();
+        let count = entries.len();
+        self.set_status(tf!("正在下载 {count} 项…", "Downloading {count} items…"), false, cx);
         cx.spawn(async move |this, cx| {
-            let rt = Arc::clone(&bridge.rt);
-            let res = rt
-                .spawn(crate::conflicts::batch(false, async move { bridge.download_to_downloads(&entry).await }))
-                .await;
+            let rt = bridge.rt.clone();
+            let res = rt.spawn(crate::conflicts::batch(false, async move {
+                let mut last = None;
+                for entry in entries {
+                    last = Some(bridge.download_to_downloads(&entry).await?);
+                }
+                Ok::<_, core_model::CoreError>(last)
+            })).await;
             let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(dest)) => app.set_status(tf!("下载完成: {}", "Downloaded: {}", dest.display()), false, cx),
-                Ok(Err(e)) => app.set_status(tf!("下载失败: {e}", "Download failed: {e}"), true, cx),
+                Ok(Ok(Some(dest))) if count == 1 => app.set_status(tf!("下载完成: {}", "Downloaded: {}", dest.display()), false, cx),
+                Ok(Ok(_)) => app.set_status(tf!("已处理 {count} 项", "Processed {count} items"), false, cx),
+                Ok(Err(e)) => app.set_status(tf!("下载停止: {e}", "Download stopped: {e}"), true, cx),
                 Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
             });
-        })
-        .detach();
+        }).detach();
     }
 
     fn pick_and_upload_local_file(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
-        let target_dir = self.browser.current_dir.clone();
-        let bridge = Arc::clone(&self.bridge);
+        let target = self.browser.current_dir.clone();
+        let bridge = self.bridge.clone();
+        let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true, directories: true, multiple: true, prompt: Some(tr("上传").into()),
+        });
         cx.spawn(async move |this, cx| {
-            let pick = bridge
-                .rt
-                .spawn_blocking(|| {
-                    let out = std::process::Command::new("/usr/bin/osascript")
-                        .arg("-e")
-                        .arg(tr("POSIX path of (choose file with prompt \"选择要上传的文件\")"))
-                        .output()
-                        .ok()?;
-                    if !out.status.success() {
-                        return None;
-                    }
-                    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    (!path.is_empty()).then(|| PathBuf::from(path))
-                })
-                .await
-                .ok()
-                .flatten();
-
-            let Some(local) = pick else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                app.set_status(tf!("正在上传 {}...", "Uploading {}…", local.display()), false, cx);
-            });
-            let rt = Arc::clone(&bridge.rt);
-            let res = rt
-                .spawn(crate::conflicts::batch(true, async move { bridge.upload_local_path(local, &target_dir).await }))
-                .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(())) => {
-                    app.set_status(tr("上传完成"), false, cx);
-                    app.refresh_current(cx);
-                }
-                Ok(Err(e)) => app.set_status(tf!("上传失败: {e}", "Upload failed: {e}"), true, cx),
-                Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
-            });
-        })
-        .detach();
+            if let Ok(Ok(Some(paths))) = selection.await {
+                let _ = this.update(cx, |app, cx| {
+                    if Arc::ptr_eq(&app.bridge, &bridge) { app.upload_to(paths, target, cx); }
+                });
+            }
+        }).detach();
     }
 
     fn pick_and_import_duck(&mut self, cx: &mut Context<Self>) {
@@ -2135,11 +2118,7 @@ impl MySftpApp {
                                         .filter_map(|row_idx| {
                                             let entry =
                                                 this.browser.visible_entry(row_idx)?.clone();
-                                            let is_selected = this
-                                                .browser
-                                                .selected_path
-                                                .as_ref()
-                                                .is_some_and(|p| p == &entry.path);
+                                            let is_selected = this.browser.selected.contains(&entry.path);
                                             Some(this.render_file_row(
                                                 row_idx,
                                                 entry,
@@ -2249,9 +2228,10 @@ impl MySftpApp {
             .when(!is_selected, |el| el.hover(|s| s.bg(theme::bg_hover())))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
                     this.context_menu = None;
-                    this.browser.selected_path = Some(entry_left.path.clone());
+                    this.browser.select(row_idx, ev.modifiers.platform, ev.modifiers.shift);
                     if ev.click_count >= 2 {
                         if entry_left.is_dir_or_link_to_dir() {
                             this.navigate_to(entry_left.path.clone(), cx);
@@ -2267,7 +2247,9 @@ impl MySftpApp {
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.browser.selected_path = Some(entry_right.path.clone());
+                    if !this.browser.selected.contains(&entry_right.path) {
+                        this.browser.select(row_idx, false, false);
+                    }
                     this.context_menu = Some(ContextMenuState {
                         position: ev.position,
                         target: ContextTarget::Entry(entry_right.clone()),
@@ -2382,6 +2364,33 @@ impl MySftpApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         match &menu.target {
+            ContextTarget::Entry(_) if self.browser.selected.len() > 1 => {
+                let count = self.browser.selected.len();
+                panel = panel.child(menu_section_title(tf!("已选 {count} 项", "{count} selected")))
+                    .child(menu_item("batch-download", tf!("下载","Download"), None, cx.listener(|s, _, _, cx| {
+                        s.download_entries(s.browser.selected_entries(), cx);
+                    })))
+                    .child(menu_item("batch-move", tf!("移动到…", "Move to…"), None, cx.listener(|s, _, _, cx| {
+                        s.context_menu = None;
+                        let input = cx.new(|cx| TextInput::new("/path", cx));
+                        s.modal = Some(ModalState::MoveSelection { entries: s.browser.selected_entries(), input });
+                        cx.notify();
+                    })))
+                    .when(caps.contains(Capabilities::POSIX_PERMS), |d| d.child(menu_item(
+                        "batch-chmod", tr("修改权限 (chmod)"), None, cx.listener(|s, _, _, cx| {
+                            s.context_menu = None;
+                            s.modal = Some(ModalState::Chmod {
+                                paths: s.browser.selected_entries().into_iter().map(|e| e.path).collect(),
+                                input: cx.new(|cx| TextInput::new("755", cx)), recursive: false,
+                                dirs_only: false, files_only: false,
+                            });
+                            cx.notify();
+                        }))))
+                    .child(menu_item("batch-delete", tr("删除"), Some(theme::accent_red()), cx.listener(|s, _, w, cx| {
+                        s.confirm_delete(s.browser.selected_entries(), w, cx);
+                    })));
+            }
+
             ContextTarget::Entry(entry) if entry.is_dir_or_link_to_dir() => {
                 let dir_path = entry.path.clone();
                 let entry_dl = entry.clone();
@@ -2450,7 +2459,7 @@ impl MySftpApp {
                                 let input =
                                     cx.new(|cx| TextInput::new("755", cx).with_value("755"));
                                 this.modal = Some(ModalState::Chmod {
-                                    path: path_chmod.clone(),
+                                    paths: vec![path_chmod.clone()],
                                     input,
                                     recursive: false,
                                     dirs_only: false,
@@ -2603,7 +2612,7 @@ impl MySftpApp {
                                 let input =
                                     cx.new(|cx| TextInput::new("644", cx).with_value("644"));
                                 this.modal = Some(ModalState::Chmod {
-                                    path: path_chmod.clone(),
+                                    paths: vec![path_chmod.clone()],
                                     input,
                                     recursive: false,
                                     dirs_only: false,
@@ -3107,8 +3116,32 @@ impl MySftpApp {
                     cx.notify();
                 }),
             ),
+            ModalState::MoveSelection { entries, input } => modal_card(
+                tf!("移动 {} 项到远端目录", "Move {} items to remote folder", entries.len()), input.clone(),
+                tr("取消"), tr("确定"),
+                cx.listener(|s, _, _, cx| { s.modal = None; cx.notify(); }),
+                cx.listener(|s, _, _, cx| {
+                    let Some(ModalState::MoveSelection { entries, input }) = s.modal.take() else { return };
+                    let target = RemotePath::new(input.read(cx).value().trim());
+                    if !target.is_absolute() {
+                        s.set_status(tf!("请输入绝对目录路径", "Enter an absolute folder path"), true, cx);
+                        return;
+                    }
+                    let bridge = s.bridge.clone();
+                    cx.spawn(async move |this, cx| {
+                        let rt = bridge.rt.clone();
+                        let result = rt.spawn(async move { bridge.move_entries(&entries, &target).await }).await;
+                        let _ = this.update(cx, |app, cx| match result {
+                            Ok(Ok(())) => app.refresh_current(cx),
+                            Ok(Err(e)) => app.set_status(e.to_string(), true, cx),
+                            Err(e) => app.set_status(e.to_string(), true, cx),
+                        });
+                    }).detach();
+                    cx.notify();
+                }),
+            ),
             ModalState::Chmod {
-                path,
+                paths,
                 input,
                 recursive,
                 dirs_only,
@@ -3118,7 +3151,7 @@ impl MySftpApp {
                 let do_only = *dirs_only;
                 let fo_only = *files_only;
                 modal_card(
-                    tf!("修改权限 ({path})", "Permissions ({path})"),
+                    tf!("修改权限（{} 项）", "Permissions ({} items)", paths.len()),
                     div()
                         .flex()
                         .flex_col()
@@ -3188,7 +3221,7 @@ impl MySftpApp {
                     }),
                     cx.listener(|this, _, _, cx| {
                         if let Some(ModalState::Chmod {
-                            path,
+                            paths,
                             input,
                             recursive,
                             dirs_only,
@@ -3197,7 +3230,7 @@ impl MySftpApp {
                         {
                             let raw_mode = input.read(cx).value().trim().to_string();
                             match u32::from_str_radix(&raw_mode, 8) {
-                                Ok(mode) => {
+                                Ok(mode @ 0..=0o7777) => {
                                     let bridge = Arc::clone(&this.bridge);
                                     let opts = ChmodOptions {
                                         mode,
@@ -3208,7 +3241,12 @@ impl MySftpApp {
                                     cx.spawn(async move |this, cx| {
                                         let rt = Arc::clone(&bridge.rt);
                                         let res = rt
-                                            .spawn(async move { bridge.chmod(&path, opts).await })
+                                            .spawn(async move {
+                                                for path in paths {
+                                                    bridge.chmod(&path, opts).await?;
+                                                }
+                                                Ok::<_, core_model::CoreError>(())
+                                            })
                                             .await;
                                         let _ = this.update(cx, |app, cx| match res {
                                             Ok(Ok(())) => app.refresh_current(cx),
@@ -3222,7 +3260,7 @@ impl MySftpApp {
                                     })
                                     .detach();
                                 }
-                                Err(_) => this.set_status(tr("无效八进制权限（如 755）"), true, cx),
+                                _ => this.set_status(tr("无效八进制权限（如 755）"), true, cx),
                             }
                         }
                         cx.notify();
@@ -3680,7 +3718,17 @@ impl Render for MySftpApp {
             .bg(theme::bg_base())
             .text_color(theme::text_primary())
             .font_family(".SystemUIFont")
-            .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, window, cx| {
+                if !s.has_overlay() && s.focus_handle.is_focused(window) {
+                    if e.keystroke.modifiers.platform && e.keystroke.key == "a" {
+                        s.browser.select_all();
+                    } else if e.keystroke.key == "escape" {
+                        s.browser.clear_selection();
+                        s.context_menu = None;
+                    } else { return; }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
                 if e.keystroke.key == "escape" && s.bookmarks_open && s.modal.is_none() {
                     s.toggle_bookmarks(cx);
                     cx.stop_propagation();
@@ -3727,6 +3775,9 @@ impl Render for MySftpApp {
                     .border_t_1()
                     .border_color(theme::border())
                     .text_size(px(11.))
+                    .when(!self.browser.selected.is_empty(), |d| d.child(
+                        div().mr(px(12.)).text_color(theme::accent_cyan())
+                            .child(tf!("已选 {} 项","{} selected", self.browser.selected.len()))))
                     .child(
                         div()
                             .text_color(if self.status_is_error {
@@ -3924,14 +3975,14 @@ fn toggle_pill(
         .child(label.into())
 }
 
-fn menu_section_title(label: &'static str) -> impl IntoElement {
+fn menu_section_title(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .px(px(10.))
         .py(px(4.))
         .text_size(px(10.5))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme::text_muted())
-        .child(label)
+        .child(label.into())
 }
 
 fn menu_divider() -> impl IntoElement {

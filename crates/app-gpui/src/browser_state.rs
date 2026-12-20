@@ -1,5 +1,6 @@
 use core_model::{FileEntry, RemotePath};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +22,8 @@ pub struct BrowserState {
     pub current_dir: RemotePath,
     pub entries: Arc<Vec<FileEntry>>,
     pub visible_indices: Vec<usize>,
-    pub selected_path: Option<RemotePath>,
+    pub selected: HashSet<RemotePath>,
+    anchor: Option<RemotePath>,
     pub filter: String,
     pub sort_col: SortColumn,
     pub sort_order: SortOrder,
@@ -34,7 +36,8 @@ impl BrowserState {
             current_dir: RemotePath::root(),
             entries: Arc::new(Vec::new()),
             visible_indices: Vec::new(),
-            selected_path: None,
+            selected: HashSet::new(),
+            anchor: None,
             filter: String::new(),
             sort_col: SortColumn::Name,
             sort_order: SortOrder::Asc,
@@ -45,13 +48,62 @@ impl BrowserState {
     pub fn set_directory(&mut self, dir: RemotePath, entries: Vec<FileEntry>) {
         self.current_dir = dir;
         self.entries = Arc::new(entries);
-        self.selected_path = None;
+        self.clear_selection();
         self.rebuild_indices();
     }
 
     pub fn set_filter(&mut self, filter: String) {
+        self.clear_selection();
         self.filter = filter;
         self.rebuild_indices();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = self
+            .visible_indices
+            .iter()
+            .map(|&i| self.entries[i].path.clone())
+            .collect();
+        self.anchor = self.visible_entry(0).map(|e| e.path.clone());
+    }
+
+    pub fn select(&mut self, row: usize, toggle: bool, range: bool) {
+        let Some(path) = self.visible_entry(row).map(|e| e.path.clone()) else {
+            return;
+        };
+        if !toggle {
+            self.selected.clear();
+        }
+        if range
+            && let Some(anchor) = &self.anchor
+            && let Some(start) = self
+                .visible_indices
+                .iter()
+                .position(|&i| self.entries[i].path == *anchor)
+        {
+            for &i in &self.visible_indices[start.min(row)..=start.max(row)] {
+                self.selected.insert(self.entries[i].path.clone());
+            }
+            return;
+        }
+        self.anchor = Some(path.clone());
+        if !toggle || !self.selected.remove(&path) {
+            self.selected.insert(path);
+        }
+    }
+
+    pub fn selected_entries(&self) -> Vec<FileEntry> {
+        self.visible_indices
+            .iter()
+            .map(|&i| &self.entries[i])
+            .filter(|e| self.selected.contains(&e.path))
+            .cloned()
+            .collect()
     }
 
     pub fn toggle_sort(&mut self, col: SortColumn) {
@@ -140,4 +192,39 @@ impl BrowserState {
         });
         self.visible_indices = indices;
     }
+}
+
+#[test]
+fn selection_follows_visible_order_and_never_survives_filter_or_navigation() {
+    let mut b = BrowserState::new();
+    let entries = ["d", "c", "b", "a"]
+        .into_iter()
+        .map(|name| FileEntry {
+            path: RemotePath::root().join(name),
+            name: name.into(),
+            kind: core_model::FileKind::File,
+            resolved_kind: None,
+            metadata: Default::default(),
+        })
+        .collect();
+    b.set_directory(RemotePath::root(), entries);
+    b.select(2, false, false);
+    b.select(0, false, true);
+    b.select(1, true, false);
+    assert_eq!(
+        b.selected_entries()
+            .into_iter()
+            .map(|e| e.name)
+            .collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+    b.toggle_sort(SortColumn::Name);
+    b.select(0, false, true);
+    assert_eq!(b.selected.len(), 3);
+    b.set_filter("a".into());
+    assert!(b.selected.is_empty());
+    b.select_all();
+    assert_eq!(b.selected.len(), 1);
+    b.set_directory(RemotePath::new("/other"), vec![]);
+    assert!(b.selected.is_empty());
 }
