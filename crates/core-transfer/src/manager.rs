@@ -31,6 +31,7 @@ struct ActiveTransfer {
 pub struct TransferManager {
     concurrency: Arc<Semaphore>,
     active: Arc<Mutex<HashMap<TransferId, Arc<ActiveTransfer>>>>,
+    bookmark: Option<Uuid>,
     source: Arc<str>,
     store: Option<Arc<AppStore>>,
     interaction: Arc<dyn InteractionHandler>,
@@ -45,6 +46,7 @@ impl TransferManager {
         Self {
             concurrency: Arc::new(Semaphore::new(max_concurrent.max(1))),
             active: Arc::default(),
+            bookmark: None,
             source: Arc::from(""),
             store,
             interaction,
@@ -56,10 +58,16 @@ impl TransferManager {
         Self {
             concurrency: self.concurrency.clone(),
             active: self.active.clone(),
+            bookmark: None,
             store: self.store.clone(),
             source: Arc::from(source),
             interaction,
         }
+    }
+
+    pub fn with_bookmark(mut self, bookmark: Option<Uuid>) -> Self {
+        self.bookmark = bookmark;
+        self
     }
 
     /// Keep running jobs visible even during a directory transfer with many small files.
@@ -99,6 +107,21 @@ impl TransferManager {
             let state = item.record.lock().expect("rec mutex poisoned").state;
             (state, item.metrics.snapshot())
         })
+    }
+
+    /// A successful retry has its own completed journal entry.
+    pub fn retire_interrupted(&self, id: TransferId) -> CoreResult<()> {
+        let mut active = self.active.lock().expect("active mutex poisoned");
+        if let Some(job) = active.get(&id)
+            && !matches!(job.record.lock().unwrap().state, TransferState::Cancelled | TransferState::Failed)
+        {
+            return Err(CoreError::Other("transfer is still active".into()));
+        }
+        if let Some(store) = &self.store {
+            store.retire_interrupted(id)?;
+        }
+        active.remove(&id);
+        Ok(())
     }
 
     pub fn pause(&self, id: TransferId, paused: bool) {
@@ -210,7 +233,7 @@ impl TransferManager {
 
         let record = TransferRecord {
             id,
-            bookmark_id: None,
+            bookmark_id: self.bookmark,
             direction: TransferDirection::Download,
             state: TransferState::Running,
             local_path: target_local.clone(),
@@ -393,7 +416,7 @@ impl TransferManager {
 
         let record = TransferRecord {
             id,
-            bookmark_id: None,
+            bookmark_id: self.bookmark,
             direction: TransferDirection::Upload,
             state: TransferState::Running,
             local_path: local.to_path_buf(),
@@ -649,7 +672,7 @@ impl TransferManager {
     ) -> TransferRecord {
         let rec = TransferRecord {
             id,
-            bookmark_id: None,
+            bookmark_id: self.bookmark,
             direction,
             state,
             local_path,
@@ -807,8 +830,10 @@ mod activity_tests {
     #[test]
     fn shared_activity_keeps_live_jobs_and_cancels_only_the_selected_transfer() {
         let handler = Arc::new(NonInteractiveHandler::default());
-        let root = TransferManager::new(4, None, handler.clone());
-        let a = root.for_connection("archive", handler.clone());
+        let store = Arc::new(AppStore::open_in_memory().unwrap());
+        let root = TransferManager::new(4, Some(store.clone()), handler.clone());
+        let id = Uuid::new_v4();
+        let a = root.for_connection("archive", handler.clone()).with_bookmark(Some(id));
         let b = root.for_connection("backup", handler);
         let register = |manager: &TransferManager| {
             let cancel = CancellationToken::new();
@@ -820,7 +845,7 @@ mod activity_tests {
                 cancel.clone(),
                 TransferRecord {
                     id,
-                    bookmark_id: None,
+                    bookmark_id: manager.bookmark,
                     direction: TransferDirection::Download,
                     state: TransferState::Running,
                     remote_path: RemotePath::new("/data"),
@@ -838,6 +863,8 @@ mod activity_tests {
         let (second, right) = register(&b);
         drop(a);
         assert_eq!(root.activity(0).len(), 2);
+        assert!(root.retire_interrupted(first).is_err());
+        assert_eq!(store.get_transfer(first).unwrap().unwrap().bookmark_id, Some(id));
         root.pause(first,true);
         assert_eq!(root.snapshot(first).unwrap().0, TransferState::Paused);
         assert!(!root.snapshot(second).unwrap().1.paused);
@@ -850,9 +877,14 @@ mod activity_tests {
         assert_eq!(rows[0].0.as_ref(), "backup");
         assert_eq!(rows[0].1.id, second);
         assert_eq!(rows[1].0.as_ref(), "archive");
+        assert_eq!(rows[1].1.bookmark_id, Some(id));
+        assert_eq!(rows[0].1.bookmark_id, None);
         assert_eq!(rows[1].2.bytes_transferred, 16);
         b.update_active_state(second, TransferState::Completed, 32, None);
         assert!(root.activity(0).is_empty());
         assert_eq!(root.activity(1).len(), 1);
+        root.retire_interrupted(first).unwrap();
+        assert!(store.get_transfer(first).unwrap().is_none());
+        assert!(root.snapshot(first).is_none());
     }
 }

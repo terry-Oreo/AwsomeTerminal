@@ -205,6 +205,7 @@ pub struct BackendBridge {
     pub interaction_rx: Mutex<Option<mpsc::UnboundedReceiver<GuiInteractionRequest>>>,
     pub editors: Vec<LocalEditor>,
     downloads: Arc<Downloads>,
+    connections: Arc<Mutex<HashMap<Uuid, std::sync::Weak<BackendBridge>>>>,
     active_session: Mutex<Option<(SftpProfile, Arc<dyn ProtocolSession>)>>,
     mounts: Arc<Mutex<HashMap<Uuid, LazyFolderMount>>>,
     editor_watches: Arc<Mutex<HashMap<Uuid, (EditorWatchInfo, CancellationToken)>>>,
@@ -240,6 +241,7 @@ impl BackendBridge {
             interaction_rx: Mutex::new(Some(rx)),
             editors,
             downloads: Arc::default(),
+            connections: Arc::default(),
             active_session: Mutex::new(None),
             mounts: Arc::default(),
             editor_watches: Arc::new(Mutex::new(HashMap::new())),
@@ -247,18 +249,19 @@ impl BackendBridge {
     }
 
     /// Never retarget a session referenced by an in-flight file operation.
-    pub fn new_connection(&self, label: &str) -> Arc<Self> {
+    pub fn new_connection(&self, label: &str, bookmark: Option<Uuid>) -> Arc<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
         let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { tx });
         Arc::new(Self {
             rt: self.rt.clone(),
             store: self.store.clone(),
             _pool: self._pool.clone(),
-            manager: Arc::new(self.manager.for_connection(label, interaction.clone())),
+            manager: Arc::new(self.manager.for_connection(label, interaction.clone()).with_bookmark(bookmark)),
             interaction,
             interaction_rx: Mutex::new(Some(rx)),
             editors: self.editors.clone(),
             downloads: self.downloads.clone(),
+            connections: self.connections.clone(),
             active_session: Mutex::new(None),
             mounts: self.mounts.clone(),
             editor_watches: self.editor_watches.clone(),
@@ -381,7 +384,7 @@ impl BackendBridge {
     }
 
     pub async fn connect_async(
-        &self,
+        self: &Arc<Self>,
         profile: SftpProfile,
         s3_creds_override: Option<S3Credentials>,
     ) -> CoreResult<(RemotePath, Vec<FileEntry>)> {
@@ -414,8 +417,37 @@ impl BackendBridge {
             profile.username.as_deref().unwrap_or(""),
             &initial_dir,
         );
+        let id = profile.id;
         *self.active_session.lock().unwrap() = Some((profile, sess));
+        let mut connections = self.connections.lock().unwrap();
+        connections.retain(|_, weak| weak.strong_count() > 0);
+        connections.insert(id, Arc::downgrade(self));
         Ok((initial_dir, entries))
+    }
+
+    pub fn retry_connection(&self, id: Uuid) -> Option<Arc<Self>> {
+        self.connections.lock().unwrap().get(&id)?.upgrade()
+    }
+
+    pub async fn retry_file(&self, record: core_model::TransferRecord) -> CoreResult<()> {
+        let (profile, session) = self.active_session.lock().unwrap().clone()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        if Some(profile.id) != record.bookmark_id || !record.local_path.is_absolute() {
+            return Err(CoreError::InvalidPath(record.local_path.display().to_string()));
+        }
+        let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Resume, ..Default::default() };
+        let cancel = CancellationToken::new();
+        match record.direction {
+            core_model::TransferDirection::Download => {
+                let _reservation = self.downloads.reserve(&record.local_path)?;
+                self.manager.download_file(session.as_ref(), &record.remote_path, &record.local_path, &opts, None, cancel).await?;
+            }
+            core_model::TransferDirection::Upload => {
+                self.manager.upload_file(session.as_ref(), &record.local_path, &record.remote_path, &opts, None, cancel).await?;
+            }
+            _ => return Err(CoreError::Unsupported("retry".into())),
+        }
+        Ok(())
     }
 
     pub async fn list_dir(&self, path: &RemotePath) -> CoreResult<Vec<FileEntry>> {

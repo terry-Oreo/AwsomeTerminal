@@ -22,6 +22,9 @@ type Row = (Arc<str>, TransferRecord, TransferSnapshot);
 
 pub struct Activity {
     rows: Vec<Row>,
+    recovered: Vec<Row>,
+    retrying: std::collections::HashSet<TransferId>,
+    retry_message: Option<String>,
     bridge: Arc<BackendBridge>,
     mounts_view: bool,
     samples: HashMap<TransferId, u64>,
@@ -50,7 +53,21 @@ impl Activity {
             }
         })
         .detach();
+        // The panel can reopen mid-transfer. Never treat a live job as interrupted.
+        let recovered = bridge.store.list_transfers(true).unwrap_or_default().into_iter()
+            .filter_map(|mut record| {
+                if bridge.manager.snapshot(record.id).is_some() { return None; }
+                let id = record.bookmark_id?;
+                let profile = bridge.store.get_bookmark(id).ok()??;
+                record.state = TransferState::Failed;
+                let metrics = core_proto::TransferMetrics::new(record.total_bytes);
+                metrics.set_bytes_transferred(record.transferred_bytes);
+                Some((Arc::from(profile.nickname), record, metrics.snapshot()))
+            }).collect();
         let mut panel = Self {
+            recovered,
+            retrying: Default::default(),
+            retry_message: None,
             rows: vec![],
             bridge,
             mounts_view: false,
@@ -66,6 +83,7 @@ impl Activity {
 
     fn sample(&mut self) {
         self.rows = self.bridge.manager.activity(40);
+        self.rows.extend(self.recovered.iter().cloned());
         let dt = self.last.elapsed().as_secs_f64();
         self.speeds.clear();
         let mut samples = HashMap::new();
@@ -84,6 +102,50 @@ impl Activity {
         *self.history.last_mut().unwrap() = self.speeds.values().fold(0., |total, s| total + s);
         self.last = Instant::now();
         self.samples = samples;
+    }
+
+    fn retry(&mut self, record: TransferRecord, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = record.bookmark_id else { return };
+        let Some(connection) = self.bridge.retry_connection(id) else {
+            self.retry_message = Some(tf!("请先重新打开原连接的书签，再重试。", "Reconnect using the original bookmark first."));
+            cx.notify();
+            return;
+        };
+        let Some(profile) = connection.active_profile() else { return };
+        let host = format!("{}:{}  {}", profile.host, profile.effective_port(),
+            if profile.is_s3() { profile.s3_options().bucket.unwrap_or_default() } else { profile.username.unwrap_or_default() });
+        let arrow = if record.direction == TransferDirection::Download { "←" } else { "→" };
+        let detail = format!("{} {arrow} {host}  {}\n{}", record.local_path.display(), record.remote_path,
+            tf!("续传会校验已有部分，无法续传时将从头覆盖。", "Resume checks existing data and may replace the destination."));
+        let answer = window.prompt(gpui::PromptLevel::Warning, &tf!("重试传输？","Retry transfer?"), Some(&detail),
+            &[gpui::PromptButton::cancel(tr("取消")), gpui::PromptButton::new(tr("继续"))], cx);
+        let job = record.id;
+        self.retrying.insert(job);
+        self.retry_message = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = if answer.await == Ok(1) {
+                let rt = connection.rt.clone();
+                Some(rt.spawn(async move {
+                    connection.retry_file(record).await?;
+                    connection.manager.retire_interrupted(job)
+                }).await)
+            } else { None };
+            let _ = this.update(cx, |s, cx| {
+                s.retrying.remove(&job);
+                s.retry_message = match result {
+                    Some(Ok(Ok(()))) => {
+                        s.recovered.retain(|(_, r, _)| r.id != job);
+                        Some(tf!("重试成功", "Retry completed"))
+                    }
+                    Some(Ok(Err(e))) => Some(e.to_string()),
+                    Some(Err(e)) => Some(e.to_string()),
+                    None => None,
+                };
+                s.sample();
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn transfer_row(
@@ -140,6 +202,12 @@ impl Activity {
                             .child(format!("{direction}   {source}   {}", rec.remote_path)),
                     )
                     .child(div().text_color(color).child(status))
+                    .when(matches!(rec.state, TransferState::Failed | TransferState::Cancelled)
+                        && rec.bookmark_id.is_some() && !self.retrying.contains(&id), |d| {
+                        let record = rec.clone();
+                        d.child(tiny_btn(SharedString::from(format!("retry-{id}")), tf!("重试","Retry"),
+                            cx.listener(move |s, _, w, cx| s.retry(record.clone(), w, cx))))
+                    })
                     .when(rec.direction == TransferDirection::Download && rec.state == TransferState::Completed, |d| {
                         let path = rec.local_path.clone();
                         d.child(tiny_btn(SharedString::from(format!("reveal-{id}")), "Finder",
@@ -381,6 +449,8 @@ impl Render for Activity {
                         cx.listener(|_, _, _, cx| cx.emit(HideActivity)),
                     )),
             )
+            .when_some(self.retry_message.clone(), |d, message| d.child(
+                div().px(px(10.)).text_size(px(11.)).text_color(theme::accent_amber()).child(message)))
             .when(!self.collapsed, |d| {
                 d.child(
                     div()

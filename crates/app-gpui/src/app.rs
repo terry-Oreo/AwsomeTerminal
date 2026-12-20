@@ -545,7 +545,7 @@ impl MySftpApp {
                 profile.default_path.as_deref().unwrap_or("")
             )
         };
-        let connection = self.bridge.new_connection(&label);
+        let connection = self.bridge.new_connection(&label, Some(profile.id));
         Self::spawn_interaction_listener(self.window, label.clone(), connection.take_interaction_rx().unwrap(), cx);
         cx.spawn(async move |this, cx| {
             let bridge = Arc::clone(&connection);
@@ -1094,7 +1094,7 @@ impl MySftpApp {
                                     return;
                                 }
                                 this.navigation += 1;
-                                this.bridge = this.bridge.new_connection("");
+                                this.bridge = this.bridge.new_connection("", None);
                                 this.connected_label = None;
                                 this.quick_connect_input
                                     .update(cx, |input, cx| input.connected(None, cx));

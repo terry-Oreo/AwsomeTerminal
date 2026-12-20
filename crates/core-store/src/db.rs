@@ -244,6 +244,15 @@ impl AppStore {
         Ok(())
     }
 
+    pub fn retire_interrupted(&self, id: TransferId) -> CoreResult<()> {
+        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        conn.execute(
+            r#"DELETE FROM transfer_journal WHERE id = ?1 AND state != '"completed"'"#,
+            params![id.to_string()],
+        ).map_err(sql_err)?;
+        Ok(())
+    }
+
     pub fn list_transfers(&self, only_resumable: bool) -> CoreResult<Vec<TransferRecord>> {
         let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
         let sql = if only_resumable {
