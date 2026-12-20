@@ -152,23 +152,35 @@ async fn roundtrip_through_private_stdio() {
 #[tokio::test]
 #[ignore = "requires rclone and loopback sockets"]
 async fn webdav_via_stdio_roundtrip() {
-    loopback_roundtrip("webdav", false).await;
+    loopback_roundtrip(None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires rclone and loopback sockets"]
 async fn ftp_via_stdio_roundtrip() {
-    loopback_roundtrip("ftp", false).await;
+    loopback_roundtrip(Some(core_model::ProtocolKind::Ftp)).await;
 }
 
 #[tokio::test]
 #[ignore = "requires rclone, OpenSSL, pyftpdlib with pyOpenSSL and loopback sockets"]
 async fn explicit_ftps_via_stdio_roundtrip() {
-    loopback_roundtrip("ftp", true).await;
+    loopback_roundtrip(Some(core_model::ProtocolKind::Ftps)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires rclone, OpenSSL, pyftpdlib with pyOpenSSL and loopback sockets"]
+async fn implicit_ftps_via_stdio_roundtrip() {
+    loopback_roundtrip(Some(core_model::ProtocolKind::FtpsImplicit)).await;
 }
 
 #[cfg(test)]
-async fn loopback_roundtrip(protocol: &str, tls: bool) {
+async fn loopback_roundtrip(ftp_mode: Option<core_model::ProtocolKind>) {
+    use core_model::ProtocolKind;
+    let protocol = if ftp_mode.is_some() { "ftp" } else { "webdav" };
+    let tls = matches!(
+        ftp_mode,
+        Some(ProtocolKind::Ftps | ProtocolKind::FtpsImplicit)
+    );
     use core_model::RemotePath;
     use core_proto::{ProtocolSession, TransferMetrics};
     use std::{sync::Arc, time::Duration};
@@ -195,14 +207,30 @@ async fn loopback_roundtrip(protocol: &str, tls: bool) {
     let mut profile = core_model::SftpProfile::new("127.0.0.1");
     profile.port = Some(addr.port());
     profile.username = Some("test".into());
-    profile.protocol = if tls { core_model::ProtocolKind::Ftps } else { core_model::ProtocolKind::Ftp };
+    profile.protocol = ftp_mode.unwrap_or_default();
     let mut client = if protocol == "ftp" {
-        serve.args(["--user", "test", "--pass", fixture, "--public-ip", "127.0.0.1"]);
+        serve.args([
+            "--user",
+            "test",
+            "--pass",
+            fixture,
+            "--public-ip",
+            "127.0.0.1",
+        ]);
         let client = ftp::client(&bin, &profile, fixture).await.unwrap();
-        assert!(!client.as_std().get_args().any(|s| s.to_string_lossy().contains(fixture)));
+        assert!(
+            !client
+                .as_std()
+                .get_args()
+                .any(|s| s.to_string_lossy().contains(fixture))
+        );
         client
     } else {
-        std::fs::write(&cfg, format!("[trial]\ntype = webdav\nurl = http://{addr}/\nvendor = other\n")).unwrap();
+        std::fs::write(
+            &cfg,
+            format!("[trial]\ntype = webdav\nurl = http://{addr}/\nvendor = other\n"),
+        )
+        .unwrap();
         command(&bin, "trial:", Some(&cfg))
     };
     if tls {
@@ -238,28 +266,36 @@ async fn loopback_roundtrip(protocol: &str, tls: bool) {
         );
         let python = std::env::var_os("OREOTERM_TEST_PYTHON").unwrap_or_else(|| "python3".into());
         serve = Command::new(python);
+        // With implicit TLS even the 220 greeting must follow the handshake.
         serve
-            .args([
-                "-m",
-                "pyftpdlib",
-                "--tls",
-                "--tls-control-required",
-                "--tls-data-required",
-                "-i",
-                "127.0.0.1",
-                "-p",
-                &addr.port().to_string(),
-                "-u",
-                "test",
-                "-P",
-                fixture,
-                "-w",
-            ])
-            .arg("--certfile")
+            .arg("-c")
+            .arg(
+                r#"
+import sys
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import TLS_FTPHandler
+from pyftpdlib.servers import FTPServer
+
+class Implicit(TLS_FTPHandler):
+    def handle(self):
+        self.secure_connection(self.ssl_context)
+    def handle_ssl_established(self):
+        super().handle()
+
+mode, port, cert, key, password, root = sys.argv[1:]
+handler = Implicit if mode == "ftps-implicit" else TLS_FTPHandler
+handler.certfile, handler.keyfile = cert, key
+handler.tls_control_required = handler.tls_data_required = True
+handler.authorizer = DummyAuthorizer()
+handler.authorizer.add_user("test", password, root, perm="elradfmwMT")
+FTPServer(("127.0.0.1", int(port)), handler).serve_forever()
+"#,
+            )
+            .arg(profile.protocol.scheme())
+            .arg(addr.port().to_string())
             .arg(&cert)
-            .arg("--keyfile")
             .arg(&key)
-            .arg("-d");
+            .arg(fixture);
         // Trust this fixture only in the test client. Keep certificate verification enabled.
         client.env("RCLONE_CA_CERT", &cert);
         client
@@ -277,17 +313,24 @@ async fn loopback_roundtrip(protocol: &str, tls: bool) {
     .unwrap();
     if protocol == "ftp" {
         let mut required = profile.clone();
-        required.protocol = core_model::ProtocolKind::Ftps;
+        if !tls {
+            required.protocol = ProtocolKind::Ftps;
+        }
         let attempt = ftp::client(&bin, &required, fixture).await.unwrap();
         // Neither a plain server nor a self-signed certificate is acceptable.
         let rejected = tokio::time::timeout(Duration::from_secs(15), async {
             let session = SftpSessionHandle::stdio(attempt).await?;
             session.list(&RemotePath::root()).await
-        }).await.unwrap();
-        assert!(rejected.is_err(), "FTPS must not downgrade or skip certificate checks");
+        })
+        .await
+        .unwrap();
+        assert!(
+            rejected.is_err(),
+            "FTPS must not downgrade or skip certificate checks"
+        );
     }
     let session = SftpSessionHandle::stdio(client).await.unwrap();
-    let path = RemotePath::new("/trial.txt");
+    let path = RemotePath::new("/trial 文件.txt");
     let src = tmp.path().join("input");
     let data = vec![77; 131077];
     std::fs::write(&src, &data).unwrap();
@@ -303,7 +346,14 @@ async fn loopback_roundtrip(protocol: &str, tls: bool) {
         )
         .await
         .unwrap();
-    assert!(session.list(&RemotePath::root()).await.unwrap().iter().any(|f| f.path == path));
+    assert!(
+        session
+            .list(&RemotePath::root())
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.path == path)
+    );
     let dst = tmp.path().join("output");
     session
         .download_to_file(
