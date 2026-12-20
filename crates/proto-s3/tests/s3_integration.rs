@@ -1411,3 +1411,28 @@ async fn multipart_reconnect_only_sends_missing_and_modified_parts() {
         assert!(state.multiparts.is_empty());
     }
 }
+
+#[tokio::test]
+async fn vendor_presets_sign_local_requests_with_the_selected_region() {
+    use proto_s3::S3Preset;
+    for service in S3Preset::ALL {
+        let server = MockS3Server::start(MockServerMode::ModernV4).await;
+        let mut profile = server.profile(None);
+        let mut options = service.options();
+        server._state.lock().unwrap().expected_region = options.region.clone();
+        // Only the mock transport changes. Real HTTPS bucket URLs are tested offline.
+        options.use_tls = false;
+        profile.s3 = Some(options);
+        let session = connect_s3(&profile, &server.creds()).await.unwrap();
+        assert_eq!(session.negotiated_info().sig_version, EffectiveSigVersion::V4);
+        assert_eq!(session.negotiated_info().region, service.options().region);
+        assert_eq!(session.list(&RemotePath::root()).await.unwrap().len(), 1);
+    }
+    let server = MockS3Server::start(MockServerMode::LegacyV2).await;
+    let mut profile = server.profile(None);
+    let mut options = S3Preset::Huawei.options();
+    options.use_tls = false;
+    profile.s3 = Some(options);
+    let session = connect_s3(&profile, &server.creds()).await.unwrap();
+    assert_eq!(session.negotiated_info().sig_version, EffectiveSigVersion::V2);
+}

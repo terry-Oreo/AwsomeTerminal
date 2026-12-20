@@ -55,15 +55,16 @@ impl ResolvedS3Config {
         let has_explicit_creds = creds.access_key_id.as_deref().is_some_and(|v| !v.is_empty())
             || creds.secret_access_key.as_deref().is_some_and(|v| !v.is_empty())
             || profile.username.as_deref().is_some_and(|u| !u.is_empty());
-        let env_ak = env_non_empty("AWS_ACCESS_KEY_ID");
-        let env_sk = env_non_empty("AWS_SECRET_ACCESS_KEY");
-        let env_tok = env_non_empty("AWS_SESSION_TOKEN");
-        let env_region = env_non_empty("AWS_REGION").or_else(|| env_non_empty("AWS_DEFAULT_REGION"));
+        let aws_env = |key: &str| s3.inherit_aws_defaults.then(|| env_non_empty(key)).flatten();
+        let env_ak = aws_env("AWS_ACCESS_KEY_ID");
+        let env_sk = aws_env("AWS_SECRET_ACCESS_KEY");
+        let env_tok = aws_env("AWS_SESSION_TOKEN");
+        let env_region = aws_env("AWS_REGION").or_else(|| aws_env("AWS_DEFAULT_REGION"));
         let env_endpoint =
-            env_non_empty("AWS_ENDPOINT_URL_S3").or_else(|| env_non_empty("AWS_ENDPOINT_URL"));
+            aws_env("AWS_ENDPOINT_URL_S3").or_else(|| aws_env("AWS_ENDPOINT_URL"));
 
-        let load_shared = explicit_aws_profile.is_some()
-            || (!has_explicit_creds && (env_ak.is_none() || env_sk.is_none()));
+        let load_shared = s3.inherit_aws_defaults && (explicit_aws_profile.is_some()
+            || (!has_explicit_creds && (env_ak.is_none() || env_sk.is_none())));
         let (shared_ak, shared_sk, shared_tok, shared_region) = if load_shared {
             if let Some(dir) = &aws_dir {
                 load_aws_shared_files(&dir.join("credentials"), &dir.join("config"), profile_name)
@@ -118,7 +119,7 @@ impl ResolvedS3Config {
             s3.region.clone()
         };
 
-        if region == "us-east-1" {
+        if s3.inherit_aws_defaults && region == "us-east-1" {
             if let Some(inferred) = extract_region_from_host(&endpoint_host) {
                 region = inferred;
             }
@@ -128,7 +129,7 @@ impl ResolvedS3Config {
         }
 
         let signature_version = match s3.signature_version {
-            S3SignatureVersion::Auto if !resolved_creds.is_present() && has_explicit_creds => {
+            S3SignatureVersion::Auto if !resolved_creds.is_present() && (has_explicit_creds || !s3.inherit_aws_defaults) => {
                 return Err(CoreError::AuthFailed("incomplete S3 credentials".into()));
             }
             S3SignatureVersion::Auto if !resolved_creds.is_present() => {

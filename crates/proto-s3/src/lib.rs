@@ -1,4 +1,6 @@
 mod checkpoint;
+mod preset;
+pub use preset::S3Preset;
 pub mod client;
 pub mod config;
 pub mod session;

@@ -83,6 +83,10 @@ pub struct S3Options {
     pub session_token: Option<String>,
     #[serde(default)]
     pub aws_profile: Option<String>,
+    /// Legacy profiles may use AWS environment/shared files. Vendor templates
+    /// use only credentials explicitly supplied for the chosen endpoint.
+    #[serde(default = "default_true")]
+    pub inherit_aws_defaults: bool,
     #[serde(default = "default_multipart_threshold")]
     pub multipart_threshold: u64,
     #[serde(default = "default_multipart_chunk_size")]
@@ -103,6 +107,7 @@ impl Default for S3Options {
             list_api_version: S3ListApiVersion::Auto,
             session_token: None,
             aws_profile: None,
+            inherit_aws_defaults: true,
             multipart_threshold: default_multipart_threshold(),
             multipart_chunk_size: default_multipart_chunk_size(),
             multipart_concurrency: default_multipart_concurrency(),
@@ -270,6 +275,13 @@ mod tests {
     }
 
     #[test]
+    fn old_s3_options_keep_aws_resolution() {
+        let options: S3Options = serde_json::from_str(r#"{"aws_profile":"old"}"#).unwrap();
+        assert!(options.inherit_aws_defaults);
+        assert_eq!(options.aws_profile.as_deref(), Some("old"));
+    }
+
+    #[test]
     fn s3_profile_round_trips_all_options() {
         let mut p = SftpProfile::new_s3("minio.internal");
         p.port = Some(9000);
@@ -285,6 +297,7 @@ mod tests {
             list_api_version: S3ListApiVersion::V1,
             session_token: Some("tok".into()),
             aws_profile: Some("legacy".into()),
+            inherit_aws_defaults: true,
             multipart_threshold: 16 * 1024 * 1024,
             multipart_chunk_size: 5 * 1024 * 1024,
             multipart_concurrency: 2,
