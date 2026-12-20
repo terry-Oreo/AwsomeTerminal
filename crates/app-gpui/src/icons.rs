@@ -12,6 +12,7 @@ pub enum Icon {
     Bookmark,
     Transfer,
     Plus,
+    Close,
     Check,
     Up,
     Refresh,
@@ -31,6 +32,8 @@ pub enum Icon {
     Key,
     Globe,
     Port,
+    PopOut,
+    Edit,
 }
 
 impl Icon {
@@ -54,6 +57,7 @@ impl Icon {
             Self::Bookmark => path!("M5 21V5Q5 3 7 3H17Q19 3 19 5V21L12 16ZM9 8H15"),
             Self::Transfer => path!("M7 20V4L3 8M7 4L11 8M17 4V20L13 16M17 20L21 16"),
             Self::Plus => path!("M5 12H19M12 5V19"),
+            Self::Close => path!("M6 6L18 18M6 18L18 6"),
             Self::Check => path!("M4 12L10 18L20 6"),
             Self::Up => path!("M12 20V4M5 11L12 4L19 11"),
             Self::Refresh => path!("M20 10A8 8 0 1 0 19 16M20 4V10H14"),
@@ -82,6 +86,10 @@ impl Icon {
             Self::Globe => {
                 path!("M3 12A9 9 0 1 0 21 12A9 9 0 1 0 3 12M3 12H21M12 3Q5 12 12 21Q19 12 12 3")
             }
+            Self::PopOut => {
+                path!("M14 3H21V10M21 3L11 13M10 5H4Q3 5 3 6V20Q3 21 4 21H18Q19 21 19 20V14")
+            }
+            Self::Edit => path!("M4 16L16 4L20 8L8 20L3 21ZM13 7L17 11"),
             Self::Port => path!("M10 4L7 20M17 4L14 20M5 9H21M3 15H19"),
         };
         svg()

@@ -171,13 +171,13 @@ impl Render for SettingsWindow {
                         if e.pressed_button == Some(MouseButton::Left) {
                             s.set_slider(e.position.x, w, cx);
                         } else {
-                            s.finish_slider();
+                            s.finish_slider(cx);
                         }
                     }
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|s, _, _, _| s.finish_slider()),
+                    cx.listener(|s, _, _, cx| s.finish_slider(cx)),
                 )
                 .child(s.settings_view(state, cx))
                 .child(
@@ -236,15 +236,15 @@ impl SettingsWindow {
 }
 
 impl Workspace {
-    fn finish_slider(&mut self) {
+    fn finish_slider(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.sliding) {
-            self.save();
+            self.save(cx, None);
         }
     }
 
     pub(super) fn dismiss_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.finish_slider();
-        self.commit_settings_field();
+        self.finish_slider(cx);
+        self.commit_settings_field(cx);
         self.settings_marked.clear();
         if let Some(state) = &mut self.settings {
             *state = Settings {
@@ -309,8 +309,8 @@ impl Workspace {
                         drop(subscription);
                         let _ = view.owner.update(cx, |s, cx| {
                             if s.settings_window == Some(handle) {
-                                s.finish_slider();
-                                s.commit_settings_field();
+                                s.finish_slider(cx);
+                                s.commit_settings_field(cx);
                                 s.settings = None;
                                 s.settings_window = None;
                                 s.settings_marked.clear();
@@ -350,7 +350,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn commit_settings_field(&mut self) {
+    pub(super) fn commit_settings_field(&mut self, cx: &mut Context<Self>) {
         let Some(settings) = self.settings.as_mut() else {
             return;
         };
@@ -368,7 +368,7 @@ impl Workspace {
             RuleKind::Host => self.prefs.profiles[idx].match_host = trimmed,
             RuleKind::Path => self.prefs.profiles[idx].match_path = trimmed,
         }
-        self.save();
+        self.save(cx, None);
     }
 
     pub(super) fn settings_key(&mut self, ks: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
@@ -385,7 +385,7 @@ impl Workspace {
                     settings.editing_field = None;
                 }
                 "enter" => {
-                    self.commit_settings_field();
+                    self.commit_settings_field(cx);
                 }
                 "backspace" => {
                     if let Some((_, buf)) = settings.editing_field.as_mut() {
@@ -438,7 +438,7 @@ impl Workspace {
                     settings.recording = None;
                     settings.warning = None;
                     self.prefs.shortcuts = keys;
-                    self.save();
+                    self.save(cx, None);
                 } else {
                     settings.warning = Some(tr("组合键已占用，请换一个字母。"));
                 }
@@ -612,7 +612,7 @@ impl Workspace {
                         s.error = Some(tr("请选择 PNG、JPEG、WebP 或 GIF 图片").into());
                     } else if let Some(profile) = s.prefs.profiles.get_mut(index) {
                         profile.image = Some(path);
-                        s.save();
+                        s.save(cx, None);
                     }
                     cx.notify();
                 });
@@ -689,7 +689,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, _, _, cx| {
-                    s.commit_settings_field();
+                    s.commit_settings_field(cx);
                     if let Some(st) = s.settings.as_mut() {
                         st.editing_field = Some((kind, initial.clone()));
                         st.font = None;
@@ -709,10 +709,10 @@ impl Workspace {
                     .hover(|d| d.bg(theme::bg_hover())).child(label)
                     .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, w, cx| {
                         if s.prefs.language == lang { return; }
-                        s.commit_settings_field();
+                        s.commit_settings_field(cx);
                         s.prefs.language = lang;
                         lang.activate();
-                        s.save();
+                        s.save(cx, None);
                         w.set_window_title(tr("OreoTerm 设置"));
                         update_menu(cx);
                         cx.refresh_windows();
@@ -1235,7 +1235,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, _, _, cx| {
-                            s.commit_settings_field();
+                            s.commit_settings_field(cx);
                             s.settings_marked.clear();
                             s.settings = Some(Settings {
                                 page,
@@ -1317,7 +1317,7 @@ impl Workspace {
                                             ..Default::default()
                                         });
                                         s.prefs.shortcuts = Shortcuts::default();
-                                        s.save();
+                                        s.save(cx, None);
                                         cx.notify();
                                     }),
                                 ),

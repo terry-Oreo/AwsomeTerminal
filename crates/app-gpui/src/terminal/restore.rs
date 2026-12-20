@@ -2,7 +2,7 @@ use super::*;
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     tabs: Vec<SavedTab>,
     active: usize,
     width: f32,
@@ -13,6 +13,8 @@ struct Snapshot {
 
 #[derive(Serialize, Deserialize)]
 struct SavedTab {
+    #[serde(default)]
+    name: Option<String>,
     layout: Layout,
     profile: usize,
     active: usize,
@@ -69,28 +71,73 @@ impl Remote {
 fn path() -> PathBuf {
     Preferences::path().with_file_name("workspace.json")
 }
-fn snapshot() -> Option<Snapshot> {
-    let mut s: Snapshot = serde_json::from_slice(&std::fs::read(path()).ok()?).ok()?;
-    if s.tabs
-        .iter()
-        .any(|t| !t.layout.valid(t.panes.len()) || t.active >= t.panes.len())
-    {
-        return None;
+// Keep the original top-level window fields readable by earlier releases.
+#[derive(Deserialize, Serialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct LayoutFile<T> {
+    #[serde(flatten)]
+    first: T,
+    #[serde(default)]
+    windows: Vec<T>,
+}
+
+thread_local! {
+    static SNAPSHOTS: std::cell::RefCell<Vec<(gpui::WindowId, Snapshot)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Snapshot {
+    fn valid(&self) -> bool {
+        !self.tabs.is_empty()
+            && self
+                .tabs
+                .iter()
+                .all(|t| t.layout.valid(t.panes.len()) && t.active < t.panes.len())
     }
-    for t in &mut s.tabs {
-        if t.profile == usize::MAX {
-            t.profile = 0;
+
+    pub(crate) fn bounds(&self) -> Bounds<Pixels> {
+        Bounds::new(
+            gpui::point(px(self.x), px(self.y)),
+            gpui::size(px(self.width.max(960.)), px(self.height.max(620.))),
+        )
+    }
+}
+
+pub(crate) fn windows() -> Vec<Snapshot> {
+    let Ok(bytes) = std::fs::read(path()) else {
+        return vec![];
+    };
+    let Ok(layout) = serde_json::from_slice::<LayoutFile<Snapshot>>(&bytes) else {
+        return vec![];
+    };
+    std::iter::once(layout.first)
+        .chain(layout.windows)
+        .filter(Snapshot::valid)
+        .collect()
+}
+
+fn save_window(id: gpui::WindowId, data: Snapshot) -> anyhow::Result<()> {
+    SNAPSHOTS.with_borrow_mut(|cache| {
+        if let Some((_, previous)) = cache.iter_mut().find(|(key, _)| *key == id) {
+            *previous = data;
+        } else {
+            cache.push((id, data));
         }
-    }
-    Some(s)
+        let mut saved = cache.iter().map(|(_, s)| s).filter(|s| !s.tabs.is_empty());
+        let first = saved.next().unwrap_or(&cache[0].1);
+        appearance::write_json(
+            path(),
+            &LayoutFile {
+                first,
+                windows: saved.collect(),
+            },
+        )
+    })
 }
-pub fn bounds() -> Option<Bounds<Pixels>> {
-    let s = snapshot()?;
-    Some(Bounds::new(
-        gpui::point(px(s.x), px(s.y)),
-        gpui::size(px(s.width.max(960.)), px(s.height.max(620.))),
-    ))
+
+pub(super) fn forget_window(id: gpui::WindowId) {
+    SNAPSHOTS.with_borrow_mut(|cache| cache.retain(|(key, _)| *key != id));
 }
+
 impl Workspace {
     pub(super) fn checkpoint(&mut self, w: &Window) {
         if !self.prefs.restore {
@@ -107,6 +154,7 @@ impl Workspace {
                 .tabs
                 .iter()
                 .map(|tab| SavedTab {
+                    name: tab.name.clone(),
                     layout: tab.layout.clone(),
                     active: tab.active,
                     profile: tab.profile,
@@ -122,12 +170,11 @@ impl Workspace {
                 })
                 .collect(),
         };
-        if let Err(e) = appearance::write_json(path(), &data) {
+        if let Err(e) = save_window(self.main_window.window_id(), data) {
             self.error = Some(tf!("布局保存失败 · {e}", "Could not save layout · {e}"))
         }
     }
-    pub(super) fn restore_tabs(&mut self, cx: &mut Context<Self>) {
-        let Some(saved) = snapshot() else { return };
+    pub(super) fn restore_tabs(&mut self, saved: Snapshot, cx: &mut Context<Self>) {
         let mut restarted = 0;
         for tab in saved.tabs {
             let mut panes = Vec::new();
@@ -157,7 +204,12 @@ impl Workspace {
                 tree
             };
             self.tabs.push(Tab {
-                profile: tab.profile.min(self.prefs.profiles.len().saturating_sub(1)),
+                name: tab.name,
+                profile: if tab.profile < self.prefs.profiles.len() {
+                    tab.profile
+                } else {
+                    0
+                },
                 layout,
                 active: tab.active.min(panes.len() - 1),
                 panes,
@@ -167,7 +219,9 @@ impl Workspace {
             self.active = saved.active.min(self.tabs.len() - 1);
             self.prefs.selected = self.tabs[self.active].profile;
             if restarted > 0 {
-                self.error = Some(tf!("已恢复布局 · {restarted} 个会话已结束或不可用，已改为新本地终端", "Layout restored · {restarted} unavailable sessions replaced with new local shells"
+                self.error = Some(tf!(
+                    "已恢复布局 · {restarted} 个会话已结束或不可用，已改为新本地终端",
+                    "Layout restored · {restarted} unavailable sessions replaced with new local shells"
                 ))
             }
         }
@@ -177,8 +231,44 @@ impl Workspace {
         for p in self.tabs.iter().flat_map(|t| &t.panes) {
             p.session.persist(self.prefs.restore)
         }
-        if !self.prefs.restore && path().exists() {
+        if !self.prefs.restore {
+            SNAPSHOTS.with_borrow_mut(Vec::clear);
             let _ = std::fs::remove_file(path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_layout_and_multiple_windows_with_custom_names_round_trip() {
+        let legacy = serde_json::json!({
+            "active":0, "x":10, "y":10, "width":1100, "height":700,
+            "tabs":[{"layout":{"Pane":0},"profile":1,"active":0,
+                     "panes":[{"id":Uuid::new_v4(),"cwd":"/tmp","remote":null}]}]
+        });
+        let mut file: LayoutFile<Snapshot> = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(file.first.valid() && file.windows.is_empty());
+        assert!(file.first.tabs[0].name.is_none());
+        let mut second: Snapshot = serde_json::from_value(legacy).unwrap();
+        second.tabs[0].name = Some("工作台".into());
+        second.tabs[0].panes[0].id = Uuid::new_v4();
+        second.x += 24.;
+        file.windows.push(second);
+        let saved = serde_json::to_vec(&LayoutFile {
+            first: &file.first,
+            windows: file.windows.iter().collect(),
+        })
+        .unwrap();
+        let loaded: LayoutFile<Snapshot> = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(loaded.windows.len(), 1);
+        assert_eq!(loaded.windows[0].x, 34.);
+        assert_eq!(loaded.windows[0].tabs[0].name.as_deref(), Some("工作台"));
+        assert_ne!(
+            loaded.first.tabs[0].panes[0].id,
+            loaded.windows[0].tabs[0].panes[0].id
+        );
     }
 }

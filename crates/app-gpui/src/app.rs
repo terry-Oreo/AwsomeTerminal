@@ -132,7 +132,7 @@ impl gpui::EventEmitter<OpenSshTerminal> for MySftpApp {}
 
 pub struct MySftpApp {
     bridge: Arc<BackendBridge>,
-    window: gpui::AnyWindowHandle,
+    pub(crate) window: gpui::AnyWindowHandle,
     focus_handle: FocusHandle,
     browser: BrowserState,
     search: Option<tokio::task::AbortHandle>,
@@ -225,7 +225,6 @@ impl MySftpApp {
     }
 
     fn spawn_interaction_listener(
-        window: gpui::AnyWindowHandle,
         host: String,
         mut rx: mpsc::UnboundedReceiver<GuiInteractionRequest>,
         cx: &mut Context<Self>,
@@ -233,6 +232,7 @@ impl MySftpApp {
         cx.spawn(async move |this, cx| {
             while let Some(req) = rx.recv().await {
                 if let GuiInteractionRequest::Conflict { ctx, upload, reply } = req {
+                    let Ok(window) = this.update(cx, |s, _| s.window) else { break };
                     let _ = reply.send(crate::conflicts::ask(window, &host, upload, ctx, cx).await);
                     continue;
                 }
@@ -377,7 +377,7 @@ impl MySftpApp {
         if self.connecting { return; }
         let label = mounted.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| format!("rclone://{name}"));
         let connection = self.bridge.new_connection(&label, None);
-        Self::spawn_interaction_listener(self.window, label.clone(), connection.take_interaction_rx().unwrap(), cx);
+        Self::spawn_interaction_listener(label.clone(), connection.take_interaction_rx().unwrap(), cx);
         self.connecting = true;
         self.set_status(tf!("正在连接 {label}…", "Connecting to {label}…"), false, cx);
         cx.spawn(async move |this, cx| {
@@ -595,7 +595,7 @@ impl MySftpApp {
             )
         };
         let connection = self.bridge.new_connection(&label, Some(profile.id));
-        Self::spawn_interaction_listener(self.window, label.clone(), connection.take_interaction_rx().unwrap(), cx);
+        Self::spawn_interaction_listener(label.clone(), connection.take_interaction_rx().unwrap(), cx);
         cx.spawn(async move |this, cx| {
             let bridge = Arc::clone(&connection);
             let join = connection

@@ -373,6 +373,7 @@ mod tests {
         peer.write_all(&0u32.to_be_bytes()).unwrap();
         let (session, mut rx) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
         let mut pane = Pane {
+            event_owner: Default::default(),
             id: 1,
             session,
             mcp: None,

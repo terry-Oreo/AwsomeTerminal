@@ -8,6 +8,7 @@ mod shell;
 mod sidebar;
 mod tools;
 mod tabs;
+use tabs::{FileTab, MovedTab};
 use crate::i18n::tr;
 use crate::theme;
 use appearance::Look;
@@ -35,7 +36,7 @@ use alacritty_terminal::{
 };
 use gpui::{
     Bounds, Context, ElementInputHandler, Entity, FocusHandle, Focusable, MouseButton, Pixels,
-    StyledImage, Window, canvas, div, prelude::*, px, rgba,
+    StyledImage, Window, canvas, div, prelude::*, px,
 };
 use crate::icons::Icon;
 use serde::{Deserialize, Serialize};
@@ -56,7 +57,10 @@ pub struct Preferences {
     pub debug_mode: bool,
 }
 
+type EventOwner = std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<Workspace>>>>;
+
 struct Pane {
+    event_owner: EventOwner,
     id: usize,
     session: Session,
     mcp: Option<mcp::Grant>,
@@ -82,6 +86,7 @@ impl Pane {
 }
 
 struct Tab {
+    name: Option<String>,
     panes: Vec<Pane>,
     active: usize,
     layout: Layout,
@@ -91,7 +96,10 @@ struct Tab {
 pub struct Workspace {
     focus: FocusHandle,
     bridge: Arc<std::sync::OnceLock<Arc<BackendBridge>>>,
-    files: Vec<Entity<MySftpApp>>,
+    files: Vec<FileTab>,
+    tab_menu: Option<(usize, Pixels)>,
+    tab_scroll: gpui::ScrollHandle,
+    rename: Option<tabs::Rename>,
     file_index: usize,
     activity: Option<Entity<Activity>>,
     debug: Option<Entity<crate::debug::DebugMonitor>>,
@@ -173,10 +181,26 @@ enum Action {
     ResetZoom,
 }
 
+enum Startup {
+    Restore(Option<restore::Snapshot>),
+    Move(Option<MovedTab>),
+}
+
 impl Workspace {
     pub fn new(
         bridge: Arc<std::sync::OnceLock<Arc<BackendBridge>>>,
+        prefs: Preferences,
+        saved: Option<restore::Snapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_tab(bridge, prefs, Startup::Restore(saved), window, cx)
+    }
+
+    fn with_tab(
+        bridge: Arc<std::sync::OnceLock<Arc<BackendBridge>>>,
         mut prefs: Preferences,
+        startup: Startup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -188,6 +212,9 @@ impl Workspace {
             prefs,
             focus: cx.focus_handle(),
             files: Vec::new(),
+            tab_menu: None,
+            tab_scroll: gpui::ScrollHandle::new(),
+            rename: None,
             file_index: 0,
             activity: None,
             debug: None,
@@ -223,10 +250,17 @@ impl Workspace {
             fonts,
             mono_fonts: None,
         };
-        if this.prefs.restore {
-            this.restore_tabs(cx);
+        match startup {
+            Startup::Restore(Some(snapshot)) => this.restore_tabs(snapshot, cx),
+            Startup::Restore(None) => {}
+            Startup::Move(Some(moved)) => this.accept_tab(moved, window, cx),
+            Startup::Move(None) => {
+                window.remove_window();
+                return this;
+            }
         }
-        if this.tabs.is_empty() {
+        cx.on_release(|s, _| restore::forget_window(s.main_window.window_id())).detach();
+        if this.tabs.is_empty() && this.files.is_empty() {
             this.action(Action::Tab, window, cx);
         } else {
             this.focus_page(window, cx);
@@ -313,8 +347,13 @@ impl Workspace {
             Session::start(launch, restore.map(|p| p.id), self.prefs.restore, scrollback)?;
         let id = self.next_id;
         self.next_id += 1;
-        cx.spawn(async move |this, cx| {
+        // Moving a live tab changes the event destination, never the PTY or parser.
+        let event_owner = EventOwner::default();
+        *event_owner.borrow_mut() = Some(cx.weak_entity());
+        let owner = event_owner.clone();
+        cx.spawn(async move |_, cx| {
             while let Some(event) = rx.recv().await {
+                let Some(this) = owner.borrow().clone() else { break };
                 let Ok(alive) = this.update(cx, |s, cx| {
                     let Some((tab_idx, pane_idx)) = s.tabs.iter().enumerate().find_map(|(ti, tab)| {
                         tab.panes
@@ -467,7 +506,7 @@ impl Workspace {
                     {
                         s.tabs[tab_idx].profile = next_prof;
                         if tab_idx == s.active {
-                            s.commit_settings_field();
+                            s.commit_settings_field(cx);
                             s.prefs.selected = next_prof;
                             let _ = s.main_window.update(cx, |_, w, _| s.prefs.apply(w));
                             cx.notify();
@@ -495,6 +534,7 @@ impl Workspace {
         })
         .detach();
         Ok(Pane {
+            event_owner,
             id,
             session,
             mcp: None,
@@ -514,10 +554,60 @@ impl Workspace {
         })
     }
 
-    fn save(&mut self) {
+    fn remap_profiles(&mut self, removed: usize) {
+        let remap = |index: &mut usize| {
+            if *index == removed {
+                *index = 0;
+            } else if *index > removed {
+                *index -= 1;
+            }
+        };
+        for tab in &mut self.tabs {
+            remap(&mut tab.profile);
+            for pane in &mut tab.panes {
+                if let Some(index) = &mut pane.saved_local_profile {
+                    remap(index);
+                }
+            }
+        }
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>, removed: Option<usize>) {
         if let Err(e) = self.prefs.save() {
             tracing::error!(target: "app_gpui", "failed to save terminal settings: {e}");
             self.error = Some(tf!("无法保存终端设置 · {e}", "Could not save terminal settings · {e}"));
+        }
+        // Preferences are shared on disk. Keep each window's selected profile local.
+        for handle in cx.windows() {
+            if handle == self.main_window { continue; }
+            let Some(target) = handle.downcast::<Self>() else { continue };
+            let prefs = self.prefs.clone();
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |s, w, cx| {
+                    if let Some(index) = removed {
+                        s.remap_profiles(index);
+                    }
+                    let old = std::mem::replace(&mut s.prefs, prefs);
+                    if let Some(tab) = s.tabs.get(s.active) {
+                        s.prefs.selected = tab.profile;
+                    }
+                    for tab in &s.tabs {
+                        for pane in &tab.panes {
+                            if old.restore != s.prefs.restore {
+                                pane.session.persist(s.prefs.restore);
+                            }
+                            let lines = s.prefs.profiles[tab.profile].scrollback;
+                            if old.profiles.get(tab.profile).is_none_or(|p| p.scrollback != lines) {
+                                pane.session.set_scrollback(lines);
+                            }
+                        }
+                    }
+                    s.prefs.apply(w);
+                    s.sync_debug_monitor(w, cx);
+                    s.checkpoint(w);
+                    cx.notify();
+                });
+            });
         }
     }
 
@@ -627,7 +717,7 @@ impl Workspace {
         let mut profile = remote.profile(&bridge);
         profile.default_path = Some(dir);
         self.add_file_tab(window, cx);
-        self.files[self.file_index].update(cx, |file, cx| file.connect_profile(profile, cx));
+        self.files[self.file_index].file.update(cx, |file, cx| file.connect_profile(profile, cx));
         self.show_files = true;
         self.focus_page(window, cx);
     }
@@ -688,15 +778,15 @@ impl Workspace {
     fn upload_drop(&mut self, profile: core_model::SftpProfile, paths: Vec<PathBuf>,
         window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dir) = profile.default_path.as_deref()
-            && let Some(idx) = self.files.iter().position(|f| f.read(cx).matches_remote(&profile))
+            && let Some(idx) = self.files.iter().position(|f| f.file.read(cx).matches_remote(&profile))
         {
             self.file_index = idx;
-            self.files[idx].update(cx, |file, cx| {
+            self.files[idx].file.update(cx, |file, cx| {
                 file.upload_to(paths, core_model::RemotePath::new(dir), cx)
             });
         } else {
             self.add_file_tab(window, cx);
-            self.files[self.file_index].update(cx, |file, cx| {
+            self.files[self.file_index].file.update(cx, |file, cx| {
                 file.connect_and_upload(profile, None, paths, cx);
             });
         }
@@ -709,7 +799,11 @@ impl Workspace {
             return;
         };
         let file = cx.new(|cx| MySftpApp::new(bridge, window, cx));
-        cx.subscribe_in(
+        self.attach_file(file, None, window, cx);
+    }
+
+    fn attach_file(&mut self, file: Entity<MySftpApp>, name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let ssh = cx.subscribe_in(
             &file,
             window,
             |s, _, event: &crate::app::OpenSshTerminal, w, cx| {
@@ -723,27 +817,25 @@ impl Workspace {
                     cx,
                 );
             },
-        )
-        .detach();
-        cx.subscribe(&file, |s, _, _: &crate::app::BookmarksChanged, cx| {
+        );
+        let bookmarks = cx.subscribe(&file, |s, _, _: &crate::app::BookmarksChanged, cx| {
             if s.ssh_sidebar.is_some() {
                 s.load_hosts(cx);
             }
-        })
-        .detach();
-        cx.observe(&file, |s, _, cx| {
+        });
+        let observer = cx.observe(&file, |s, _, cx| {
             if s.show_files {
                 cx.notify()
             }
-        })
-        .detach();
+        });
         self.file_index = self.files.len();
-        self.files.push(file);
+        self.files.push(FileTab { file, name, _subscriptions: [ssh, bookmarks, observer] });
     }
 
     fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_scroll.scroll_to_item(if self.show_files { self.file_index } else { self.active });
         if self.show_files {
-            window.focus(&self.files[self.file_index].read(cx).focus_handle(cx), cx);
+            window.focus(&self.files[self.file_index].file.read(cx).focus_handle(cx), cx);
         } else {
             window.focus(&self.focus, cx);
         }
@@ -761,7 +853,7 @@ impl Workspace {
         }
         if window.window_handle() != self.main_window {
             // Native appearance, split actions and checkpoints belong to the terminal window.
-            self.commit_settings_field();
+            self.commit_settings_field(cx);
             let main = self.main_window.downcast::<Self>().unwrap();
             cx.defer(move |cx| {
                 let _ = main.update(cx, |s, w, cx| {
@@ -773,12 +865,15 @@ impl Workspace {
             });
             return;
         }
-        self.commit_settings_field();
+        self.commit_settings_field(cx);
+        self.tab_menu = None;
+        self.rename = None;
         self.error = None;
         self.search = None;
         self.marked.clear();
         self.tool = None;
         self.divider = None;
+        let mut removed_profile = None;
         let changed = matches!(
             action,
             Action::Toggle
@@ -818,13 +913,8 @@ impl Workspace {
             }
             Action::DeleteProfile(idx) => {
                 if self.prefs.remove_profile(idx) {
-                    for tab in &mut self.tabs {
-                        if tab.profile == idx {
-                            tab.profile = 0;
-                        } else if tab.profile > idx {
-                            tab.profile -= 1;
-                        }
-                    }
+                    self.remap_profiles(idx);
+                    removed_profile = Some(idx);
                 }
             }
             Action::Scrollback(dir) => {
@@ -986,7 +1076,7 @@ impl Workspace {
                     let mut profile = remote.profile(&bridge);
                     profile.default_path = Some(dir);
                     self.add_file_tab(window, cx);
-                    self.files[self.file_index]
+                    self.files[self.file_index].file
                         .update(cx, |file, cx| file.connect_profile(profile, cx));
                     self.show_files = true;
                 } else {
@@ -1053,6 +1143,7 @@ impl Workspace {
                             self.active = self.tabs.len();
                             let pane_is_remote = pane.remote.is_some();
                             self.tabs.push(Tab {
+                                name: None,
                                 panes: vec![pane],
                                 active: 0,
                                 layout: Layout::Pane(0),
@@ -1129,7 +1220,7 @@ impl Workspace {
         }
         self.prefs.apply(window);
         if changed {
-            self.save();
+            self.save(cx, removed_profile);
         }
         self.checkpoint(window);
         self.focus_page(window, cx);
@@ -1200,77 +1291,6 @@ impl Workspace {
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut tabs = div()
-            .id("sessions")
-            .flex()
-            .items_center()
-            .min_w_0()
-            .gap(px(4.))
-            .overflow_x_scroll();
-        let count = if self.show_files {
-            self.files.len()
-        } else {
-            self.tabs.len()
-        };
-        for i in 0..count {
-            let (active, title) = if self.show_files {
-                (i == self.file_index, self.files[i].read(cx).tab_title())
-            } else {
-                let tab = &self.tabs[i];
-                let pane = &tab.panes[tab.active];
-                (
-                    i == self.active,
-                    if pane.exited {
-                        tr("已退出").into()
-                    } else {
-                        pane.title.clone()
-                    },
-                )
-            };
-            tabs = tabs.child(
-                div()
-                    .id(("tab", i))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .h(px(26.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(theme::bg_elevated())
-                            .border_1()
-                            .border_color(rgba(0x22d3ee59))
-                    })
-                    .hover(|d| d.bg(rgba(0x213048ff)))
-                    .when(!self.show_files, |d| {
-                        d.child(theme::dot(!self.tabs[i].panes[self.tabs[i].active].exited))
-                    })
-                    .child(
-                        div()
-                            .text_color(if active { theme::accent_cyan() } else { theme::text_muted() })
-                            .child(format!("{}", i + 1)),
-                    )
-                    .child(div().max_w(px(150.)).truncate().child(title))
-                    .when(!self.show_files, |d| {
-                        let mut grants = self.tabs[i].panes.iter().filter_map(|p| p.mcp.as_ref());
-                        let writable = grants.clone().any(|g| g.access == mcp::Access::ReadWrite);
-                        d.when(grants.next().is_some(), |d| d.child(
-                            div().text_size(px(10.))
-                                .text_color(if writable { theme::accent_amber() } else { theme::accent_cyan() })
-                                .child(if writable { "MCP RW" } else { "MCP R" })
-                        ))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, _, w, cx| {
-                            cx.stop_propagation();
-                            s.action(Action::Select(i), w, cx)
-                        }),
-                    ),
-            );
-        }
         div()
             .h(px(38.))
             .pl(px(76.))
@@ -1283,12 +1303,11 @@ impl Workspace {
             .border_b_1()
             .border_color(theme::border())
             .text_size(px(13.))
-            .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+
             .child(self.button("ssh-sidebar", "SSH", self.ssh_sidebar.is_some(), Action::Sidebar, cx))
-            .child(tabs)
+            .child(self.tab_strip(cx))
             .child(self.button("new", tr("新建标签"), false, Action::Tab, cx))
-            .child(self.button("close", "×", false, Action::Close, cx))
-            .child(div().flex_1().min_w(px(8.)))
+            .child(div().flex_1().h_full().min_w(px(8.)).on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move()))
             .when(
                 !self.show_files && self.current().is_some_and(|p| p.active_remote().is_some()),
                 |d| {
@@ -1407,7 +1426,7 @@ impl Render for Workspace {
         }
         body = if self.show_files {
             body.child(div().flex_1().min_w_0().h_full().relative()
-                .child(self.files[self.file_index].clone()))
+                .child(self.files[self.file_index].file.clone()))
         } else {
             body.child(self.terminal_view(window, cx))
         };
@@ -1416,7 +1435,7 @@ impl Render for Workspace {
             && self
                 .files
                 .get(self.file_index)
-                .is_some_and(|f| f.read(cx).has_overlay());
+                .is_some_and(|f| f.file.read(cx).has_overlay());
         if let Some(panel) = &self.activity
             && !file_overlay
         {
@@ -1446,6 +1465,9 @@ impl Render for Workspace {
                 .left_0()
                 .size(px(0.)),
             );
+        }
+        if let Some((i, x)) = self.tab_menu {
+            root = root.child(self.tab_menu_view(i, x, cx));
         }
         root
     }
@@ -1557,7 +1579,7 @@ impl Workspace {
                             move |bounds, _, w, cx| {
                                 view.update(cx, |s, cx| {
                                     let debug_search = s.debug_search_focused(w, cx);
-                                    if focused && !debug_search {
+                                    if focused && !debug_search && s.rename.is_none() {
                                         w.handle_input(
                                             &s.focus,
                                             ElementInputHandler::new(bounds, cx.entity()),
@@ -1578,8 +1600,9 @@ impl Workspace {
                                             && !pane.exited
                                             && w.is_window_active()
                                             && s.tool.is_none()
+                                            && s.rename.is_none()
                                             && !debug_search,
-                                        if s.search.is_some() || s.tool.is_some() {
+                                        if s.search.is_some() || s.tool.is_some() || s.rename.is_some() {
                                             ""
                                         } else {
                                             &s.marked

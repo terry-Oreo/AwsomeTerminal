@@ -357,6 +357,13 @@ impl Workspace {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let m = ks.modifiers;
+        if self.rename.is_some() || self.tab_menu.is_some() {
+            if self.tab_key(ks, w, cx) {
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+            return;
+        }
         if self.debug_search_focused(w, cx) {
             if key == "escape" {
                 if let Some(debug) = self.debug.clone() {
@@ -749,7 +756,9 @@ impl EntityInputHandler for Workspace {
             return;
         }
         self.marked.clear();
-        if self.tool.is_some() {
+        if self.rename.is_some() {
+            self.rename_input(text);
+        } else if self.tool.is_some() {
             self.tool_input(text);
         } else if self.search.is_some() {
             self.append_query(text);
@@ -790,7 +799,7 @@ impl EntityInputHandler for Workspace {
         if window.window_handle() != self.main_window {
             return self.settings.as_ref()?.input_bounds;
         }
-        self.current().map(|p| p.cursor)
+        self.rename.as_ref().map(|edit| edit.bounds).or_else(|| self.current().map(|p| p.cursor))
     }
     fn character_index_for_point(
         &mut self,

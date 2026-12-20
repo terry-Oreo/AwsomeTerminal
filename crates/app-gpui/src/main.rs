@@ -102,44 +102,33 @@ fn main() -> anyhow::Result<()> {
                 debug_mode = preferences.debug_mode,
                 "OreoTerm initialized"
             );
-            let bounds = if preferences.restore {
-                terminal::restore::bounds()
-                    .filter(|b| {
-                        cx.displays().iter().any(|d| {
-                            d.bounds()
-                                .contains(&gpui::point(b.left() + px(80.), b.top() + px(16.)))
-                        })
-                    })
-                    .unwrap_or(bounds)
-            } else {
-                bounds
-            };
-            let options = WindowOptions {
-                window_min_size: Some(size(px(960.), px(620.))),
-                window_background: preferences.appearance(),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("OreoTerm · Terminal".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(gpui::point(px(12.), px(12.))),
-                }),
-                ..Default::default()
-            };
-
-            let bridge_win = Arc::clone(&bridge);
-            let opening = cx.open_window(options, move |window, cx| {
-                cx.new(|cx| Workspace::new(bridge_win, preferences, window, cx))
-            });
-
+            let saved = if preferences.restore { terminal::restore::windows() } else { vec![] };
+            let count = saved.len().max(1);
+            let mut saved = saved.into_iter();
+            let mut openings = Vec::new();
+            for _ in 0..count {
+                let snapshot = saved.next();
+                let frame = snapshot.as_ref().map(|s| s.bounds())
+                    .filter(|b| cx.displays().iter().any(|d|
+                        d.bounds().contains(&gpui::point(b.left()+px(80.), b.top()+px(16.)))))
+                    .unwrap_or(bounds);
+                let options = workspace_options(&preferences, frame);
+                let bridge_win = Arc::clone(&bridge);
+                let prefs = preferences.clone();
+                openings.push(cx.open_window(options, move |window, cx| {
+                    cx.new(|cx| Workspace::new(bridge_win, prefs, snapshot, window, cx))
+                }));
+            }
             cx.spawn(async move |cx| {
-                if let Err(err) = opening.await {
-                    tracing::error!(target: "app_gpui", "failed to open OreoTerm window: {err}");
-                    eprintln!("failed to open OreoTerm window: {err}");
-                    cx.update(|cx| cx.quit());
+                let mut opened = false;
+                for opening in openings {
+                    match opening.await {
+                        Ok(_) => opened = true,
+                        Err(err) => tracing::error!(target: "app_gpui", "failed to open OreoTerm window: {err}"),
+                    }
                 }
-            })
-            .detach();
-
+                if !opened { cx.update(|cx| cx.quit()); }
+            }).detach();
             cx.activate(true);
         });
 
@@ -147,4 +136,18 @@ fn main() -> anyhow::Result<()> {
         bridge.unmount_all_sync();
     }
     Ok(())
+}
+
+fn workspace_options(preferences: &Preferences, bounds: Bounds<gpui::Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_min_size: Some(size(px(960.), px(620.))),
+        window_background: preferences.appearance(),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("OreoTerm · Terminal".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(gpui::point(px(12.), px(12.))),
+        }),
+        ..Default::default()
+    }
 }

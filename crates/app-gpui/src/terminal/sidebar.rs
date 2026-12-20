@@ -81,7 +81,7 @@ impl Workspace {
         let Some(file) = self.files.get(self.file_index) else {
             return;
         };
-        file.update(cx, |file, cx| match profile {
+        file.file.update(cx, |file, cx| match profile {
             Some(p) => file.connect_profile(p, cx),
             None => file.manage_ssh(cx),
         });

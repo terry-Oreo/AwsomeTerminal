@@ -187,6 +187,7 @@ mod tests {
 
     fn pane(id: usize, session: Session) -> Pane {
         Pane {
+            event_owner: Default::default(),
             id,
             session,
             mcp: None,
@@ -226,6 +227,7 @@ mod tests {
             server: Rc::new(server),
         });
         let tabs = [Tab {
+            name: None,
             panes: vec![fixture],
             active: 0,
             layout: Layout::Pane(0),
@@ -311,6 +313,7 @@ mod tests {
             "example.test",
         )));
         let mut tabs = [Tab {
+            name: None,
             panes: vec![local, ssh],
             active: 0,
             layout: Layout::Pane(0),

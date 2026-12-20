@@ -231,7 +231,7 @@ impl Workspace {
             return;
         }
         if let Some((t, p, a, b)) = hit.target {
-            self.commit_settings_field();
+            self.commit_settings_field(cx);
             self.active = t;
             self.tabs[t].active = p;
             self.maximized = false;
