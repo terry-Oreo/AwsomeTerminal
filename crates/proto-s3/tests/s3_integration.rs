@@ -50,6 +50,7 @@ struct MockState {
     max_keys_cap: usize,
     buckets: BTreeMap<String, BTreeMap<String, MockObject>>,
     multiparts: HashMap<String, (String, String, BTreeMap<u32, (Vec<u8>, String)>)>,
+    fail_second_part: bool,
     next_upload_id: u64,
     requests_log: Vec<(String, String)>,
 }
@@ -70,6 +71,7 @@ impl MockState {
             max_keys_cap: 2,
             buckets,
             multiparts: HashMap::new(),
+            fail_second_part: false,
             next_upload_id: 1,
             requests_log: Vec::new(),
         }
@@ -472,6 +474,9 @@ fn process_request(
             let pnum = get_q("partNumber")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(1);
+            if pnum == 2 && st.fail_second_part {
+                return xml_error(500, "InternalError", "interrupted", None);
+            }
             let Some((_, _, parts)) = st.multiparts.get_mut(&uid_str) else {
                 return xml_error(404, "NoSuchUpload", "No such upload", None);
             };
@@ -1369,4 +1374,40 @@ async fn s3_resume_replaces_partial_object_and_reports_full_size() {
     let rec = tm.upload_file(&sess,&src,&f,&opts,None,CancellationToken::new()).await.unwrap();
     assert_eq!(rec.transferred_bytes, 6);
     assert_eq!(sess.read_range(&f,0,6).await.unwrap().as_ref(), b"abcdef");
+}
+
+#[tokio::test]
+async fn multipart_reconnect_only_sends_missing_and_modified_parts() {
+    let server = MockS3Server::start(MockServerMode::ModernV4).await;
+    let mut profile = server.profile(Some("test-bucket"));
+    profile.s3.as_mut().unwrap().multipart_concurrency = 1;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("file");
+    let mut bytes = vec![4u8; 5 * 1024 * 1024 + 32];
+    for modified in [false, true] {
+        let remote = RemotePath::new(format!("/resume-{modified}"));
+        std::fs::write(&path, &bytes).unwrap();
+        server._state.lock().unwrap().fail_second_part = true;
+        for retry in [false, true] {
+            let session = connect_s3(&profile, &server.creds()).await.unwrap()
+                .with_upload_cache(tmp.path().join("parts"));
+            if retry {
+                let mut state = server._state.lock().unwrap();
+                state.requests_log.clear();
+                state.fail_second_part = false;
+                if modified {
+                    bytes[0] += 1;
+                    std::fs::write(&path, &bytes).unwrap();
+                }
+            }
+            let result = session.upload_from_file(&path, &remote, 0, None, Arc::new(TransferMetrics::new(0)),
+                None, CancellationToken::new()).await;
+            assert_eq!(result.is_ok(), retry, "{result:?}");
+        }
+        let state = server._state.lock().unwrap();
+        let sent = state.requests_log.iter().filter(|(m,t)| m == "PUT" && t.contains("partNumber")).count();
+        assert_eq!(sent, if modified { 2 } else { 1 });
+        assert_eq!(state.buckets["test-bucket"][remote.file_name().unwrap()].data, bytes);
+        assert!(state.multiparts.is_empty());
+    }
 }

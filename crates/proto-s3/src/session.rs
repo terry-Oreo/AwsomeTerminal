@@ -35,11 +35,17 @@ enum S3Target {
 /// and legacy (SigV2/V1/single-PUT/single-DELETE) S3 endpoints.
 pub struct S3SessionHandle {
     client: Arc<S3Client>,
+    upload_cache: Option<std::path::PathBuf>,
 }
 
 impl S3SessionHandle {
     pub fn from_client(client: Arc<S3Client>) -> Self {
-        Self { client }
+        Self { client, upload_cache: dirs::cache_dir().map(|p| p.join("MySftp/s3-uploads")) }
+    }
+
+    pub fn with_upload_cache(mut self, root: std::path::PathBuf) -> Self {
+        self.upload_cache = Some(root);
+        self
     }
 
     pub fn config(&self) -> &ResolvedS3Config {
@@ -261,31 +267,39 @@ impl S3SessionHandle {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<u64> {
-        let upload_id = match self.client.initiate_multipart(bucket, key).await {
-            Ok(id) => id,
-            Err(CoreError::Unsupported(_)) => {
-                let uploaded = self
-                    .client
-                    .put_object_from_file_single(
-                        bucket,
-                        key,
-                        local,
-                        file_size,
-                        metrics,
-                        limiter,
-                        cancel,
-                    )
-                    .await?;
-                return Ok(uploaded);
-            }
-            Err(e) => return Err(e),
-        };
-
         let min_for_limit = file_size.div_ceil(10_000).max(5 * 1024 * 1024) as usize;
         let part_size = self.client.cfg.multipart_chunk_size.max(min_for_limit);
         let concurrency = self.client.cfg.multipart_concurrency.max(1);
         let total_parts = file_size.div_ceil(part_size as u64).max(1) as u32;
 
+        let mut checkpoint = self.upload_cache.as_ref().map(|root|
+            crate::checkpoint::Checkpoint::open(root, self.config(), bucket, key, local, file_size, part_size)
+        ).transpose()?;
+        let previous = checkpoint.as_mut().map(|c| std::mem::take(&mut c.parts)).unwrap_or_default();
+        let saved = checkpoint.as_ref().and_then(|c| c.upload.clone());
+        let init = match saved {
+            Some(id) => Ok(id),
+            None => self.client.initiate_multipart(bucket, key).await,
+        };
+        let upload_id = match init {
+            Ok(id) => {
+                if let Some(c) = checkpoint.as_mut() && c.upload.is_none() {
+                    if let Err(e) = c.begin(&id) {
+                        c.clear();
+                        let _ = self.client.abort_multipart(bucket, key, &id).await;
+                        return Err(e);
+                    }
+                }
+                id
+            }
+            Err(CoreError::Unsupported(_)) => {
+                if let Some(c) = &checkpoint { c.clear(); }
+                return self.client.put_object_from_file_single(
+                    bucket, key, local, file_size, metrics, limiter, cancel,
+                ).await;
+            }
+            Err(e) => return Err(e),
+        };
         metrics.set_total_bytes(file_size);
 
         let local_path = local.to_path_buf();
@@ -295,6 +309,7 @@ impl S3SessionHandle {
         let mut completed: Vec<(u32, String)> = Vec::with_capacity(total_parts as usize);
 
         let spawn_part = |part_num: u32| {
+            let cached = previous.get(&part_num).cloned();
             let path = local_path.clone();
             let cli = Arc::clone(&client);
             let uid = upload_id.clone();
@@ -320,6 +335,11 @@ impl S3SessionHandle {
                 .await
                 .map_err(|e| CoreError::Other(format!("multipart read join: {e}")))??;
 
+                let hash = crate::signer::sha256_hex(&buf);
+                if let Some((expected, etag)) = cached && expected == hash {
+                    m.add_bytes(len as u64);
+                    return Ok::<_, CoreError>((part_num, etag, None));
+                }
                 if let Some(l) = &lim {
                     l.acquire(buf.len(), &tok).await?;
                 }
@@ -327,7 +347,7 @@ impl S3SessionHandle {
                     .upload_part(&bkt, &ky, &uid, part_num, Bytes::from(buf))
                     .await?;
                 m.add_bytes(len as u64);
-                Ok::<(u32, String), CoreError>((part_num, etag))
+                Ok((part_num, etag, Some(hash)))
             }
         };
 
@@ -341,8 +361,11 @@ impl S3SessionHandle {
                 if cancel.is_cancelled() {
                     return Err(CoreError::Cancelled);
                 }
-                let part = res?;
-                completed.push(part);
+                let (num, etag, hash) = res?;
+                if let (Some(c), Some(hash)) = (&mut checkpoint, hash) {
+                    c.record(num, &hash, &etag)?;
+                }
+                completed.push((num, etag));
                 if next_part <= total_parts {
                     in_flight.push(spawn_part(next_part));
                     next_part += 1;
@@ -353,7 +376,10 @@ impl S3SessionHandle {
         .await;
 
         if let Err(err) = upload_res {
-            let _ = self.client.abort_multipart(bucket, key, &upload_id).await;
+            if checkpoint.is_none() || matches!(err, CoreError::Cancelled | CoreError::NotFound(_)) {
+                if let Some(c) = &checkpoint { c.clear(); }
+                let _ = self.client.abort_multipart(bucket, key, &upload_id).await;
+            }
             return Err(err);
         }
 
@@ -363,9 +389,11 @@ impl S3SessionHandle {
             .complete_multipart(bucket, key, &upload_id, &completed)
             .await
         {
+            if let Some(c) = &checkpoint { c.clear(); }
             let _ = self.client.abort_multipart(bucket, key, &upload_id).await;
             return Err(err);
         }
+        if let Some(c) = &checkpoint { c.clear(); }
 
         Ok(file_size)
     }
