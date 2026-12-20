@@ -1,4 +1,146 @@
+use super::client_setup::{Client, Plan};
 use super::*;
+
+#[derive(Default)]
+pub(super) enum Setup {
+    #[default]
+    Idle,
+    Pending(uuid::Uuid),
+    Confirm(Plan),
+    Message(&'static str),
+}
+
+impl Workspace {
+    fn setup_client(&mut self, client: Client, confirmed: Option<Plan>, cx: &mut Context<Self>) {
+        let Some(st) = &mut self.settings else { return };
+        if matches!(st.setup, Setup::Pending(_)) {
+            return;
+        }
+        let id = uuid::Uuid::new_v4();
+        st.setup = Setup::Pending(id);
+        st.mcp_copied = None;
+        st.mcp_client = match client {
+            Client::Codex => Config::Toml,
+            Client::Antigravity => Config::Json,
+        };
+        let task = cx.background_executor().spawn(async move {
+            let Some(plan) = confirmed else {
+                return client
+                    .detect()
+                    .map(Setup::Confirm)
+                    .unwrap_or_else(Setup::Message);
+            };
+            Setup::Message(match plan.apply(!plan.installed) {
+                Ok(()) if plan.installed => tr("已移除，请重载客户端。"),
+                Ok(()) => tr("已配置。请重载客户端，在向导中验证连接。"),
+                Err(e) => e,
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(st) = &mut s.settings
+                    && matches!(st.setup,Setup::Pending(n) if n==id)
+                {
+                    st.setup = result;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn setup_row(state: &Setup, cx: &mut Context<Self>) -> gpui::Div {
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .flex_wrap()
+            .child(tr("一键配置"));
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .text_color(theme::text_secondary());
+        if matches!(state, Setup::Pending(_)) {
+            return body.child(tr("正在处理客户端配置…"));
+        }
+        for (client, label) in [
+            (Client::Codex, "Codex"),
+            (Client::Antigravity, "Antigravity"),
+        ] {
+            row = row.child(
+                control(
+                    client.name(),
+                    label,
+                    matches!(state,Setup::Confirm(p) if p.client==client),
+                )
+                .on_click(cx.listener(move |s, _, _, cx| s.setup_client(client, None, cx))),
+            );
+        }
+        let body = body.child(row);
+        match state {
+            Setup::Confirm(p) => {
+                let plan = p.clone();
+                let label = if p.installed {
+                    tr("确认移除")
+                } else {
+                    tr("确认写入")
+                };
+                body.child(div().text_color(theme::text_primary()).child(format!(
+                    "{} {} · {} · oreoterm · stdio",
+                    p.client.name(),
+                    p.version,
+                    tr("当前用户")
+                )))
+                .child(
+                    div().id("mcp-destination").overflow_x_scroll().child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_family(theme::mono_font())
+                            .child(format!("{}\n{} --mcp", p.target.display(), p.exe.display())),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            control("setup-confirm", label, !p.installed).on_click(cx.listener(
+                                move |s, _, _, cx| {
+                                    if matches!(
+                                        s.settings.as_ref().map(|st| &st.setup),
+                                        Some(Setup::Confirm(_))
+                                    ) {
+                                        s.setup_client(plan.client, Some(plan.clone()), cx);
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            control("setup-cancel", tr("取消"), false).on_click(cx.listener(
+                                |s, _, _, cx| {
+                                    if let Some(st) = &mut s.settings {
+                                        st.setup = Setup::Idle;
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(tr("不会自动共享分屏。")),
+                )
+            }
+            Setup::Message(text) => {
+                body.child(div().text_color(theme::text_primary()).child(*text))
+            }
+            _ => body,
+        }
+    }
+}
+
 use crate::terminal::mcp::{Access, Config};
 use std::time::Instant;
 
@@ -332,6 +474,9 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(move |s, _, _, cx| {
                     if let Some(st) = &mut s.settings {
+                        if matches!(st.setup, Setup::Confirm(_)) {
+                            st.setup = Setup::Idle;
+                        }
                         st.mcp_client = kind;
                         st.mcp_copied = None;
                     }
@@ -363,7 +508,10 @@ impl Workspace {
         } else {
             top = top.child(Self::http_toggle(false, cx));
         }
-        let mut body = card().child(top).child(options);
+        let mut body = card()
+            .child(top)
+            .when(!http, |d| d.child(Self::setup_row(&settings.setup, cx)))
+            .child(options);
         if !http || self.mcp_http.is_some() {
             let snippet = selected
                 .preview(self.mcp_http.as_ref())

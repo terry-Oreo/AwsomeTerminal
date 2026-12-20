@@ -271,6 +271,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "tempfile",
+ "toml 0.8.23",
  "tokio",
  "tokio-util",
  "tracing",

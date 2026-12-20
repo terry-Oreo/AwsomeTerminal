@@ -1,3 +1,4 @@
+mod client_setup;
 mod mcp_panel;
 use crate::i18n::tr;
 use super::{Action, Workspace, appearance::*, tools::Tool};
@@ -108,6 +109,7 @@ pub(super) struct Settings {
     page: Page,
     recording: Option<usize>,
     mcp_client: super::mcp::Config,
+    setup: mcp_panel::Setup,
     guide: Option<mcp_panel::Guide>,
     mcp_copied: Option<super::mcp::Config>,
     warning: Option<&'static str>,

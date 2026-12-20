@@ -117,6 +117,25 @@ fn english_label(label: &str) -> &str {
         "活跃" => "Active",
         "空闲" => "Idle",
         "打开 MCP 设置" => "Open MCP settings",
+        "未检测到支持的 CLI，请使用下方手动配置。" => {
+            "CLI unavailable or unsupported. Use manual setup below."
+        }
+        "已有其他 oreoterm 配置或配置无法解析，已停止操作。" => {
+            "Conflicting oreoterm entry or invalid configuration. No changes made."
+        }
+        "配置或 CLI 已变化，请重新检测。" => {
+            "Configuration or CLI changed. Check again."
+        }
+        "已移除，请重载客户端。" => "Removed. Reload the client.",
+        "已配置。请重载客户端，在向导中验证连接。" => {
+            "Configured. Reload the client and verify the connection in the guide."
+        }
+        "一键配置" => "Quick setup",
+        "正在处理客户端配置…" => "Checking client configuration…",
+        "确认移除" => "Confirm removal",
+        "确认写入" => "Confirm installation",
+        "当前用户" => "Current user",
+        "不会自动共享分屏。" => "Panes stay private by default.",
         "配置向导" => "Setup guide",
         "退出向导" => "Exit guide",
         "配置客户端" => "Configure client",
