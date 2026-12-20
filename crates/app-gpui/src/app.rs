@@ -43,6 +43,7 @@ mod relay;
 mod limits;
 mod object;
 mod search;
+mod vault;
 
 enum ModalState {
     Object(Box<object::Object>),
@@ -415,18 +416,6 @@ impl MySftpApp {
                     Err(e) => s.set_status(e.to_string(), true, cx),
                 }
             });
-        }).detach();
-    }
-
-    fn pick_volume(&mut self, cx: &mut Context<Self>) {
-        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false, directories: true, multiple: false,
-            prompt: Some(tf!("打开已挂载的目录", "Open Mounted Folder").into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(mut paths))) = picker.await && let Some(path) = paths.pop() {
-                let _ = this.update(cx, |s, cx| s.open_external(String::new(), Some(path), RemotePath::root(), cx));
-            }
         }).detach();
     }
 
@@ -1168,7 +1157,10 @@ impl MySftpApp {
                     ))
                     .when(!connected, |el| el.child(small_btn(
                         "open-volume", tf!("挂载卷…","Mounted Folder…"),
-                        cx.listener(|s, _, _, cx| s.pick_volume(cx)),
+                        cx.listener(|s, _, _, cx| s.pick_volume(false, cx)),
+                    )).child(small_btn(
+                        "open-cryptomator", "Cryptomator…",
+                        cx.listener(|s, _, window, cx| s.cryptomator(window, cx)),
                     )))
                     .child(action_btn(
                         "btn-connect",
