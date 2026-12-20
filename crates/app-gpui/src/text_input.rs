@@ -1,4 +1,5 @@
 use crate::theme;
+use gpui::{Bounds, Pixels, ShapedLine, TextAlign, canvas, fill, point, size};
 use gpui::{
     ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder, px,
@@ -15,6 +16,7 @@ pub struct TextInput {
     address: bool,
     connected: Option<String>,
     selected_all: bool,
+    layout: Option<(ShapedLine, Pixels)>,
     on_submit: Option<TextInputCallback>,
     on_change: Option<TextInputCallback>,
 }
@@ -30,6 +32,7 @@ impl TextInput {
             address: false,
             connected: None,
             selected_all: false,
+            layout: None,
             on_submit: None,
             on_change: None,
         }
@@ -274,17 +277,39 @@ impl Render for TextInput {
         } else {
             ("SFTP", theme::badge_dir())
         };
+        let placeholder = display_text.is_none();
+        let text = display_text.unwrap_or_else(|| crate::i18n::tr(&self.placeholder).to_owned());
+        let text = text.replace(['\r', '\n'], " ");
+        let selected = focused && self.selected_all && !self.value.is_empty();
+        let caret = if self.masked {
+            self.value[..self.cursor].chars().count() * '•'.len_utf8()
+        } else {
+            self.cursor
+        };
+        let entity = cx.entity();
+        let font_size = if self.address { px(12.) } else { px(13.) };
         div()
             .id(("text-input", cx.entity_id()))
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     if this.address && this.value.is_empty() && this.connected.is_some() {
                         this.materialize_connected(true);
                     } else {
                         this.selected_all = false;
+                        if let Some((line, left)) = &this.layout {
+                            let index = line.closest_index_for_x(event.position.x - *left);
+                            this.cursor = if this.masked {
+                                this.value
+                                    .char_indices()
+                                    .nth(index / '•'.len_utf8())
+                                    .map_or(this.value.len(), |(i, _)| i)
+                            } else {
+                                this.value.floor_char_boundary(index)
+                            };
+                        }
                     }
                     cx.notify();
                 }),
@@ -292,48 +317,119 @@ impl Render for TextInput {
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
             .items_center()
-            .h(px(if self.address { 32. } else { 28. }))
+            .h(px(32.))
+            .min_w_0()
             .px(px(10.))
-            .rounded(px(6.))
+            .rounded(px(7.))
             .bg(theme::bg_base())
             .border_1()
             .border_color(if focused {
-                theme::border_glow()
+                theme::accent_cyan()
             } else {
-                theme::border()
+                theme::border_strong()
+            })
+            .when(!focused, |d| {
+                d.hover(|s| s.border_color(theme::border_glow()))
             })
             .text_size(px(12.5))
             .cursor_text()
             .overflow_hidden()
             .when(self.address, |d| {
-                d.font_family(theme::mono_font()).text_size(px(12.)).gap(px(8.)).child(
-                    div()
-                        .flex_none()
-                        .text_size(px(10.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(color)
-                        .bg(theme::bg_elevated())
-                        .px(px(5.))
-                        .rounded(px(4.))
-                        .child(tag),
-                )
+                d.font_family(theme::mono_font())
+                    .text_size(px(12.))
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(color)
+                            .bg(theme::bg_elevated())
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .child(tag),
+                    )
             })
-            .child(match display_text {
-                Some(txt) => {
-                    let mut el = div()
-                        .whitespace_nowrap()
-                        .text_color(theme::text_primary())
-                        .child(txt);
-                    if self.selected_all {
-                        el = el.bg(theme::bg_selected());
-                    }
-                    el
-                }
-                None => div()
-                    .truncate()
-                    .text_color(theme::text_muted())
-                    .child(crate::i18n::tr(&self.placeholder).to_owned()),
-            })
+            .child(
+                div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, cx| {
+                            let layout = InputLine {
+                                text,
+                                caret,
+                                selected,
+                                focused,
+                                placeholder,
+                                font_size,
+                            }
+                            .paint(bounds, w, cx);
+                            entity.update(cx, |input, _| input.layout = Some(layout));
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+    }
+}
+
+pub(crate) struct InputLine {
+    pub text: String,
+    pub caret: usize,
+    pub selected: bool,
+    pub focused: bool,
+    pub placeholder: bool,
+    pub font_size: Pixels,
+}
+
+impl InputLine {
+    pub fn paint(
+        self,
+        bounds: Bounds<Pixels>,
+        w: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (ShapedLine, Pixels) {
+        let Self {
+            text,
+            caret,
+            selected,
+            focused,
+            placeholder,
+            font_size,
+        } = self;
+        let mut run = w.text_style().to_run(text.len());
+        run.color = if placeholder {
+            theme::text_muted()
+        } else {
+            theme::text_primary()
+        }
+        .into();
+        let line = w
+            .text_system()
+            .shape_line(text.into(), font_size, &[run], None);
+        let x = line.x_for_index(caret);
+        // Keep the insertion point visible even in long paths and masked keys.
+        let scroll = if focused && !selected {
+            (x + px(3.) - bounds.size.width).max(px(0.))
+        } else {
+            px(0.)
+        };
+        let origin = bounds.origin - point(scroll, px(0.));
+        if selected {
+            w.paint_quad(fill(
+                Bounds::new(origin, size(line.width, bounds.size.height)),
+                theme::bg_selected(),
+            ));
+        }
+        let _ = line.paint(origin, bounds.size.height, TextAlign::Left, None, w, cx);
+        if focused && !selected {
+            let pos = point(origin.x + x, bounds.center().y - px(8.));
+            w.paint_quad(fill(
+                Bounds::new(pos, size(px(1.5), px(16.))),
+                theme::accent_cyan(),
+            ));
+        }
+        (line, origin.x)
     }
 }
 

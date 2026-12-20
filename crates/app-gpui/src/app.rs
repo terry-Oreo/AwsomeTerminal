@@ -4,7 +4,7 @@ use crate::bridge::{
 };
 use crate::browser_state::{BrowserState, SortColumn, SortOrder};
 use crate::text_input::TextInput;
-use crate::theme;
+use crate::{icons::Icon, theme};
 use core_model::{
     Capabilities, ChecksumAlgo, FileEntry, FileKind, ProtocolKind, RemotePath, S3AddressingStyle,
     S3ListApiVersion, S3Options, S3SignatureVersion, SftpProfile,
@@ -38,6 +38,7 @@ struct ContextMenuState {
     target: ContextTarget,
 }
 
+mod bookmark;
 mod synchronize;
 mod relay;
 mod limits;
@@ -95,23 +96,7 @@ enum ModalState {
         dirs_only: bool,
         files_only: bool,
     },
-    SaveBookmark {
-        editing_id: Option<Uuid>,
-        protocol: ProtocolKind,
-        nickname: Entity<TextInput>,
-        host: Entity<TextInput>,
-        port: Entity<TextInput>,
-        user: Entity<TextInput>,
-        path: Entity<TextInput>,
-        s3_region: Entity<TextInput>,
-        s3_bucket: Entity<TextInput>,
-        s3_secret: Entity<TextInput>,
-        s3_use_tls: bool,
-        s3_allow_invalid_certs: bool,
-        s3_sig: S3SignatureVersion,
-        s3_style: S3AddressingStyle,
-        s3_list_api: S3ListApiVersion,
-    },
+    SaveBookmark(bookmark::Form),
     Preview {
         title: String,
         content: String,
@@ -1148,7 +1133,7 @@ impl MySftpApp {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(280.))
+                            .min_w(px(220.))
                             .child(self.quick_connect_input.clone()),
                     )
                     .child(small_btn(
@@ -1175,7 +1160,7 @@ impl MySftpApp {
                         } else {
                             tr("连接")
                         },
-                        theme::accent_blue(),
+                        theme::accent_cyan(),
                         cx.listener(|this, _, window, cx| {
                             let val = this.quick_connect_input.read(cx).value().to_string();
                             this.connect_from_uri(&val, window, cx);
@@ -1208,17 +1193,17 @@ impl MySftpApp {
                     .when(connected, |el| {
                         el.child(small_btn(
                             "btn-up",
-                            tr("↑ 上级"),
+                            tr("上级"),
                             cx.listener(|this, _, _, cx| this.go_up_dir(cx)),
                         ))
                         .child(small_btn(
                             "btn-refresh",
-                            tr("↻ 刷新"),
+                            tr("刷新"),
                             cx.listener(|this, _, _, cx| this.refresh_current(cx)),
                         ))
                         .child(small_btn(
                             "btn-mkdir",
-                            tr("＋ 文件夹"),
+                            tr("文件夹"),
                             cx.listener(|this, _, _, cx| {
                                 let input = cx.new(|cx| TextInput::new("新文件夹名称", cx));
                                 this.modal = Some(ModalState::NewFolder { input });
@@ -1227,13 +1212,13 @@ impl MySftpApp {
                         ))
                         .child(small_btn(
                             "btn-upload",
-                            tr("⇧ 上传"),
+                            tr("上传"),
                             cx.listener(|this, _, _, cx| this.pick_and_upload_local_file(cx)),
                         ))
                         .when(caps.contains(Capabilities::REMOTE_EXEC), |el| {
                             el.child(small_btn(
                                 "btn-term",
-                                tr(">_ 终端"),
+                                tr("终端"),
                                 cx.listener(|this, _, _, cx| {
                                     let dir = this.browser.current_dir.clone();
                                     match this.bridge.terminal_args(&dir) {
@@ -1269,103 +1254,6 @@ impl MySftpApp {
                         })
                     }),
             )
-    }
-
-    fn open_bookmark_modal(
-        &mut self,
-        preset_protocol: ProtocolKind,
-        editing: Option<&SftpProfile>,
-        prefill_ssh: Option<&SshConfigHost>,
-        cx: &mut Context<Self>,
-    ) {
-        let active = self.bridge.active_profile();
-        let (
-            editing_id,
-            protocol,
-            nick_v,
-            host_v,
-            port_v,
-            user_v,
-            path_v,
-            s3_opts,
-            secret_placeholder,
-        ) = if let Some(bm) = editing {
-            (
-                Some(bm.id),
-                bm.protocol,
-                bm.nickname.clone(),
-                bm.host.clone(),
-                bm.port.map(|p| p.to_string()).unwrap_or_default(),
-                bm.username.clone().unwrap_or_default(),
-                bm.default_path.clone().unwrap_or_default(),
-                bm.s3_options(),
-                "Secret Access Key (留空保留原密钥)",
-            )
-        } else if let Some(h) = prefill_ssh {
-            (
-                None,
-                ProtocolKind::Sftp,
-                h.alias.clone(),
-                h.alias.clone(),
-                h.port.map(|p| p.to_string()).unwrap_or_default(),
-                h.user.clone().unwrap_or_default(),
-                String::new(),
-                S3Options::default(),
-                "Secret Access Key (存入钥匙串)",
-            )
-        } else {
-            let matching = active.as_ref().filter(|p| p.protocol == preset_protocol);
-            (
-                None,
-                preset_protocol,
-                matching.map(|p| p.nickname.clone()).unwrap_or_default(),
-                matching.map(|p| p.host.clone()).unwrap_or_default(),
-                matching
-                    .and_then(|p| p.port)
-                    .map(|p| p.to_string())
-                    .unwrap_or_default(),
-                matching
-                    .and_then(|p| p.username.clone())
-                    .unwrap_or_default(),
-                matching
-                    .map(|_| self.browser.current_dir.as_str().to_string())
-                    .unwrap_or_default(),
-                matching.map(|p| p.s3_options()).unwrap_or_default(),
-                "Secret Access Key (存入钥匙串)",
-            )
-        };
-
-        let nickname = cx.new(|cx| TextInput::new("书签名称", cx).with_value(nick_v));
-        let host = cx.new(|cx| TextInput::new("主机 / S3 Endpoint", cx).with_value(host_v));
-        let port = cx.new(|cx| TextInput::new("端口 (22 / 443 / 9000)", cx).with_value(port_v));
-        let user = cx.new(|cx| TextInput::new("用户名 / Access Key ID", cx).with_value(user_v));
-        let path = cx.new(|cx| TextInput::new("默认远程目录", cx).with_value(path_v));
-        let s3_region = cx
-            .new(|cx| TextInput::new("Region (如 us-east-1)", cx).with_value(s3_opts.region.clone()));
-        let s3_bucket = cx.new(|cx| {
-            TextInput::new("Bucket (可选，留空列全部桶)", cx)
-                .with_value(s3_opts.bucket.clone().unwrap_or_default())
-        });
-        let s3_secret = cx.new(|cx| TextInput::new(secret_placeholder, cx).masked(true));
-
-        self.modal = Some(ModalState::SaveBookmark {
-            editing_id,
-            protocol,
-            nickname,
-            host,
-            port,
-            user,
-            path,
-            s3_region,
-            s3_bucket,
-            s3_secret,
-            s3_use_tls: s3_opts.use_tls,
-            s3_allow_invalid_certs: s3_opts.allow_invalid_certs,
-            s3_sig: s3_opts.signature_version,
-            s3_style: s3_opts.addressing_style,
-            s3_list_api: s3_opts.list_api_version,
-        });
-        cx.notify();
     }
 
     fn render_protocol_header(
@@ -1404,9 +1292,9 @@ impl MySftpApp {
                 el.child(tiny_btn(
                     id,
                     tr("+ 新建"),
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.open_bookmark_modal(proto, None, None, cx);
+                        this.open_bookmark_modal(window, proto, None, None, cx);
                     }),
                 ))
             })
@@ -1510,9 +1398,9 @@ impl MySftpApp {
                     .child(tiny_btn(
                         SharedString::from(format!("edit-bm-{bm_id}")),
                         tr("编辑"),
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.open_bookmark_modal(bm_edit.protocol, Some(&bm_edit), None, cx);
+                            this.open_bookmark_modal(window, bm_edit.protocol, Some(&bm_edit), None, cx);
                         }),
                     ))
                     .child(theme::ghost_danger_btn(
@@ -1597,9 +1485,9 @@ impl MySftpApp {
             .child(tiny_btn(
                 SharedString::from(format!("save-ssh-{i}")),
                 tr("收藏"),
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.open_bookmark_modal(ProtocolKind::Sftp, None, Some(&host_for_save), cx);
+                    this.open_bookmark_modal(window, ProtocolKind::Sftp, None, Some(&host_for_save), cx);
                 }),
             ))
     }
@@ -1642,10 +1530,13 @@ impl MySftpApp {
                     list = list.child(
                         div()
                             .p(px(18.))
+                            .flex_1()
                             .flex()
                             .flex_col()
+                            .justify_center()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(14.))
+                            .child(Icon::Bookmark.view(32.).text_color(theme::accent_cyan()))
                             .child(
                                 div()
                                     .text_size(px(13.))
@@ -1659,8 +1550,9 @@ impl MySftpApp {
                                     .child(small_btn(
                                         "empty-add-sftp",
                                         tr("+ 新建 SFTP 书签"),
-                                        cx.listener(|this, _, _, cx| {
+                                        cx.listener(|this, _, window, cx| {
                                             this.open_bookmark_modal(
+                                                window,
                                                 ProtocolKind::Sftp,
                                                 None,
                                                 None,
@@ -1671,8 +1563,9 @@ impl MySftpApp {
                                     .child(small_btn(
                                         "empty-add-s3",
                                         tr("+ 新建 S3 书签"),
-                                        cx.listener(|this, _, _, cx| {
+                                        cx.listener(|this, _, window, cx| {
                                             this.open_bookmark_modal(
+                                                window,
                                                 ProtocolKind::S3,
                                                 None,
                                                 None,
@@ -1837,6 +1730,8 @@ impl MySftpApp {
                             .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::text_primary())
+                            .flex().items_center().gap(px(8.))
+                            .child(Icon::Bookmark.view(16.).text_color(theme::accent_cyan()))
                             .child(tr("书签与连接")),
                     )
                     .child(
@@ -1850,9 +1745,9 @@ impl MySftpApp {
                             ))
                             .child(tiny_btn(
                                 "btn-add-bm",
-                                tr("+保存"),
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_bookmark_modal(add_default_proto, None, None, cx);
+                                tr("+ 新建"),
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_bookmark_modal(window, add_default_proto, None, None, cx);
                                 }),
                             ))
                             .child(tiny_btn(
@@ -2091,8 +1986,8 @@ impl MySftpApp {
             .flex_col()
             .bg(theme::bg_base())
             .overflow_hidden()
-            // Breadcrumbs + Filter bar
-            .child(
+            // Navigation and sorting only apply to an open connection.
+            .when(connected, |d| d.child(
                 div()
                     .h(px(40.))
                     .flex_none()
@@ -2110,6 +2005,7 @@ impl MySftpApp {
                             .items_center()
                             .gap(px(4.))
                             .overflow_hidden()
+                            .child(Icon::Folder.view(15.).text_color(theme::badge_dir()))
                             .children(breadcrumbs.into_iter().enumerate().map(|(i, (seg, p))| {
                                 div()
                                     .id(("crumb", i))
@@ -2188,6 +2084,7 @@ impl MySftpApp {
                             .child(self.sort_header(tr("修改时间"), SortColumn::Modified, false, cx)),
                     ),
             )
+            )
             // Virtualized File List
             .child(
                 div()
@@ -2214,10 +2111,14 @@ impl MySftpApp {
                                 .flex_col()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(8.))
+                                .gap(px(10.))
+                                .child(div().size(px(62.)).rounded(px(18.))
+                                    .bg(theme::bg_selected()).border_1().border_color(theme::border_glow())
+                                    .flex().items_center().justify_center()
+                                    .child(Icon::Server.view(30.).text_color(theme::accent_cyan())))
                                 .child(
                                     div()
-                                        .text_size(px(16.))
+                                        .text_size(px(18.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::text_primary())
                                         .child(tr("连接到服务器")),
@@ -2311,12 +2212,12 @@ impl MySftpApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dir = entry.is_dir_or_link_to_dir();
-        let (badge, badge_color) = if entry.kind == FileKind::Symlink {
-            ("LINK", theme::badge_link())
+        let (icon, badge_color) = if entry.kind == FileKind::Symlink {
+            (Icon::Link, theme::badge_link())
         } else if is_dir {
-            ("DIR", theme::badge_dir())
+            (Icon::Folder, theme::badge_dir())
         } else {
-            ("FILE", theme::text_secondary())
+            (Icon::File, theme::text_secondary())
         };
 
         let display_name = match &entry.metadata.symlink_target {
@@ -2405,26 +2306,7 @@ impl MySftpApp {
                     .items_center()
                     .gap(px(8.))
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .flex_none()
-                            .border_1()
-                            .bg(gpui::Rgba {
-                                a: if badge == "FILE" { 0.12 } else { 0.14 },
-                                ..badge_color
-                            })
-                            .border_color(gpui::Rgba {
-                                a: if badge == "FILE" { 0.25 } else { 0.35 },
-                                ..badge_color
-                            })
-                            .text_size(px(10.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(badge_color)
-                            .child(badge),
-                    )
+                    .child(icon.view(17.).text_color(badge_color))
                     .child(
                         div()
                             .text_size(px(13.))
@@ -2938,7 +2820,7 @@ impl MySftpApp {
             .child(panel)
     }
 
-    fn render_modal(&self, modal: &ModalState, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_modal(&self, modal: &ModalState, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let card = match modal {
             ModalState::Limits(l) => l.render(cx),
             ModalState::Search(entries) => Self::search_results(entries.len(), cx),
@@ -3041,7 +2923,7 @@ impl MySftpApp {
                 ..
             } => modal_card(
                 tf!("输入密码 ({username}@{host})", "Password for {username}@{host}"),
-                div().child(input.clone()),
+                field(Icon::Lock, tr("密码"), input),
                 tr("取消"),
                 tr("确认"),
                 cx.listener(|this, _, _, cx| {
@@ -3067,7 +2949,7 @@ impl MySftpApp {
                 key_path, input, ..
             } => modal_card(
                 tf!("解锁私钥口令 ({key_path})", "Unlock Private Key ({key_path})"),
-                div().child(input.clone()),
+                field(Icon::Key, tr("私钥口令"), input),
                 tr("取消"),
                 tr("解锁"),
                 cx.listener(|this, _, _, cx| {
@@ -3154,7 +3036,7 @@ impl MySftpApp {
             ),
             ModalState::NewFolder { input } => modal_card(
                 tr("新建远端文件夹"),
-                div().child(input.clone()),
+                field(Icon::Folder, tr("新文件夹名称"), input),
                 tr("取消"),
                 tr("创建"),
                 cx.listener(|this, _, _, cx| {
@@ -3187,7 +3069,7 @@ impl MySftpApp {
             ),
             ModalState::NewFile { input } => modal_card(
                 tr("新建远端空文件"),
-                div().child(input.clone()),
+                field(Icon::File, tr("新文件名称"), input),
                 tr("取消"),
                 tr("创建"),
                 cx.listener(|this, _, _, cx| {
@@ -3225,7 +3107,7 @@ impl MySftpApp {
                 };
                 modal_card(
                     tr("重命名 / 移动"),
-                    div().child(input),
+                    field(Icon::Folder, tr("新路径"), &input),
                     tr("取消"),
                     tr("确定"),
                     cx.listener(|this, _, _, cx| {
@@ -3262,7 +3144,7 @@ impl MySftpApp {
             }
             ModalState::ServerCopy { input, .. } => modal_card(
                 tr("服务端直接复制"),
-                div().child(input.clone()),
+                field(Icon::Folder, tr("目标路径"), input),
                 tr("取消"),
                 tr("复制"),
                 cx.listener(|this, _, _, cx| {
@@ -3302,7 +3184,7 @@ impl MySftpApp {
                 }),
             ),
             ModalState::MoveSelection { entries, input } => modal_card(
-                tf!("移动 {} 项到远端目录", "Move {} items to remote folder", entries.len()), input.clone(),
+                tf!("移动 {} 项到远端目录", "Move {} items to remote folder", entries.len()), field(Icon::Folder, tr("目标路径"), input),
                 tr("取消"), tr("确定"),
                 cx.listener(|s, _, _, cx| { s.modal = None; cx.notify(); }),
                 cx.listener(|s, _, _, cx| {
@@ -3341,7 +3223,7 @@ impl MySftpApp {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(input.clone())
+                        .child(field(Icon::Lock, tr("权限"), input))
                         .child(
                             div()
                                 .flex()
@@ -3452,381 +3334,7 @@ impl MySftpApp {
                     }),
                 )
             }
-            ModalState::SaveBookmark {
-                editing_id,
-                protocol,
-                nickname,
-                host,
-                port,
-                user,
-                path,
-                s3_region,
-                s3_bucket,
-                s3_secret,
-                s3_use_tls,
-                s3_allow_invalid_certs,
-                s3_sig,
-                s3_style,
-                s3_list_api,
-            } => {
-                let is_s3 = *protocol == ProtocolKind::S3;
-                let is_editing = editing_id.is_some();
-                let tls_on = *s3_use_tls;
-                let insecure = *s3_allow_invalid_certs;
-                let sig = *s3_sig;
-                let style = *s3_style;
-                let list_api = *s3_list_api;
-                modal_card(
-                    match (is_editing, is_s3) {
-                        (true, true) => tr("编辑 S3 书签"),
-                        (true, false) => tr("编辑 SFTP 书签"),
-                        (false, true) => tr("保存 S3 书签 (支持新老版本 S3)"),
-                        (false, false) => tr("保存 SFTP 书签"),
-                    },
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(6.))
-                                .child(toggle_pill(
-                                    "bm-proto-sftp",
-                                    "SFTP",
-                                    !is_s3,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(ModalState::SaveBookmark { protocol, .. }) =
-                                            &mut this.modal
-                                        {
-                                            *protocol = ProtocolKind::Sftp;
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toggle_pill(
-                                    "bm-proto-s3",
-                                    tr("S3 (新/老版本)"),
-                                    is_s3,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(ModalState::SaveBookmark { protocol, .. }) =
-                                            &mut this.modal
-                                        {
-                                            *protocol = ProtocolKind::S3;
-                                        }
-                                        cx.notify();
-                                    }),
-                                )),
-                        )
-                        .child(nickname.clone())
-                        .child(host.clone())
-                        .child(port.clone())
-                        .child(user.clone())
-                        .when(is_s3, |el| {
-                            el.child(s3_secret.clone())
-                                .child(s3_region.clone())
-                                .child(s3_bucket.clone())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(4.))
-                                        .child(toggle_pill(
-                                            "bm-s3-sig-auto",
-                                            tr("签名:Auto"),
-                                            sig == S3SignatureVersion::Auto,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_sig,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_sig = S3SignatureVersion::Auto;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "bm-s3-sig-v4",
-                                            "SigV4",
-                                            sig == S3SignatureVersion::V4,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_sig,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_sig = S3SignatureVersion::V4;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "bm-s3-sig-v2",
-                                            tr("SigV2(老)"),
-                                            sig == S3SignatureVersion::V2,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_sig,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_sig = S3SignatureVersion::V2;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "bm-s3-sig-anon",
-                                            tr("匿名"),
-                                            sig == S3SignatureVersion::Anonymous,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_sig,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_sig = S3SignatureVersion::Anonymous;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(4.))
-                                        .child(toggle_pill(
-                                            "bm-s3-style-auto",
-                                            tr("地址:Auto"),
-                                            style == S3AddressingStyle::Auto,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_style,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_style = S3AddressingStyle::Auto;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "bm-s3-style-path",
-                                            "Path",
-                                            style == S3AddressingStyle::Path,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_style,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_style = S3AddressingStyle::Path;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "bm-s3-style-vhost",
-                                            "Virtual",
-                                            style == S3AddressingStyle::VirtualHosted,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_style,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_style = S3AddressingStyle::VirtualHosted;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "bm-s3-list-auto",
-                                            "List:Auto",
-                                            list_api == S3ListApiVersion::Auto,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_list_api,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_list_api = S3ListApiVersion::Auto;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "bm-s3-list-v2",
-                                            "V2",
-                                            list_api == S3ListApiVersion::V2,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_list_api,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_list_api = S3ListApiVersion::V2;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "bm-s3-list-v1",
-                                            tr("V1(老)"),
-                                            list_api == S3ListApiVersion::V1,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_list_api,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_list_api = S3ListApiVersion::V1;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(4.))
-                                        .child(toggle_pill(
-                                            "bm-s3-tls",
-                                            if tls_on { "HTTPS" } else { "HTTP" },
-                                            tls_on,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_use_tls,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_use_tls = !*s3_use_tls;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "bm-s3-insecure",
-                                            tr("允许自签证书"),
-                                            insecure,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ModalState::SaveBookmark {
-                                                    s3_allow_invalid_certs,
-                                                    ..
-                                                }) = &mut this.modal
-                                                {
-                                                    *s3_allow_invalid_certs =
-                                                        !*s3_allow_invalid_certs;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                        })
-                        .child(path.clone()),
-                    tr("取消"),
-                    tr("保存"),
-                    cx.listener(|this, _, _, cx| {
-                        this.modal = None;
-                        cx.notify();
-                    }),
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(ModalState::SaveBookmark {
-                            editing_id,
-                            protocol,
-                            nickname,
-                            host,
-                            port,
-                            user,
-                            path,
-                            s3_region,
-                            s3_bucket,
-                            s3_secret,
-                            s3_use_tls,
-                            s3_allow_invalid_certs,
-                            s3_sig,
-                            s3_style,
-                            s3_list_api,
-                        }) = this.modal.take()
-                        {
-                            let host_v = host.read(cx).value().trim().to_string();
-                            let ep = if host_v.is_empty() && protocol == ProtocolKind::S3 {
-                                "s3.amazonaws.com".to_string()
-                            } else {
-                                host_v
-                            };
-                            if !ep.is_empty() {
-                                let mut p = match protocol {
-                                    ProtocolKind::Sftp => SftpProfile::new(&ep),
-                                    ProtocolKind::S3 => SftpProfile::new_s3(&ep),
-                                };
-                                if let Some(id) = editing_id {
-                                    p.id = id;
-                                }
-                                let nick_v = nickname.read(cx).value().trim().to_string();
-                                p.nickname = if nick_v.is_empty() { ep } else { nick_v };
-                                p.port = port.read(cx).value().trim().parse::<u16>().ok();
-                                let u_v = user.read(cx).value().trim().to_string();
-                                if !u_v.is_empty() {
-                                    p.username = Some(u_v);
-                                }
-                                let path_v = path.read(cx).value().trim().to_string();
-                                if !path_v.is_empty() {
-                                    p.default_path = Some(path_v);
-                                }
-                                if protocol == ProtocolKind::S3 {
-                                    let reg_v = s3_region.read(cx).value().trim().to_string();
-                                    let bkt_v = s3_bucket.read(cx).value().trim().to_string();
-                                    let sec_v = s3_secret.read(cx).value().trim().to_string();
-                                    p.s3 = Some(S3Options {
-                                        region: if reg_v.is_empty() {
-                                            "us-east-1".into()
-                                        } else {
-                                            reg_v
-                                        },
-                                        bucket: (!bkt_v.is_empty()).then_some(bkt_v),
-                                        use_tls: s3_use_tls,
-                                        allow_invalid_certs: s3_allow_invalid_certs,
-                                        signature_version: s3_sig,
-                                        addressing_style: s3_style,
-                                        list_api_version: s3_list_api,
-                                        ..Default::default()
-                                    });
-                                    if !sec_v.is_empty() {
-                                        if let Err(e) = this.bridge.save_s3_secret(&p, &sec_v) {
-                                            this.set_status(tf!("保存密钥失败: {e}", "Could not save key: {e}"), true, cx);
-                                            return;
-                                        }
-                                    }
-                                }
-                                if let Err(e) = this.bridge.save_bookmark(&p) {
-                                    this.set_status(tf!("保存书签失败: {e}", "Could not save bookmark: {e}"), true, cx);
-                                } else {
-                                    this.bookmarks = this.bridge.list_bookmarks();
-                                    cx.emit(BookmarksChanged);
-                                    let expected_cat = match p.protocol {
-                                        ProtocolKind::Sftp => BookmarkCategory::Sftp,
-                                        ProtocolKind::S3 => BookmarkCategory::S3,
-                                    };
-                                    if this.bookmark_category != BookmarkCategory::All
-                                        && this.bookmark_category != expected_cat
-                                    {
-                                        this.bookmark_category = expected_cat;
-                                    }
-                                    this.set_status(
-                                        tf!("已保存书签 {}", "Saved bookmark {}", p.nickname),
-                                        false,
-                                        cx,
-                                    );
-                                }
-                            }
-                        }
-                        cx.notify();
-                    }),
-                )
-            }
+            ModalState::SaveBookmark(form) => form.render(window, cx),
             ModalState::Preview { title, content } => div()
                 .w(px(640.))
                 .max_h(px(480.))
@@ -3861,7 +3369,7 @@ impl MySftpApp {
                 .child(div().flex().justify_end().child(action_btn(
                     "prev-close",
                     tr("关闭"),
-                    theme::accent_blue(),
+                    theme::accent_cyan(),
                     cx.listener(|this, _, _, cx| {
                         this.modal = None;
                         cx.notify();
@@ -3904,6 +3412,16 @@ impl Render for MySftpApp {
             .text_color(theme::text_primary())
             .font_family(".SystemUIFont")
             .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, window, cx| {
+                if let Some(ModalState::SaveBookmark(form)) = &s.modal {
+                    match e.keystroke.key.as_str() {
+                        "escape" => s.dismiss_bookmark(window, cx),
+                        "enter" => s.save_bookmark_form(window, cx),
+                        "tab" => form.focus_next(e.keystroke.modifiers.shift, window, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if e.keystroke.key == "escape" && let Some(task) = s.search.take() {
                     task.abort();
                     s.set_status(tr("已取消"), false, cx);
@@ -4015,14 +3533,14 @@ impl Render for MySftpApp {
                             }),
                     ),
             )
-            .when(self.bookmarks_open, |el| {
+            .when(self.bookmarks_open && !matches!(self.modal, Some(ModalState::SaveBookmark(_))), |el| {
                 el.child(self.render_bookmarks(window, cx))
             })
             .when_some(context_menu, |el, menu| {
                 el.child(self.render_context_menu(&menu, window, cx))
             })
             .when_some(self.modal.as_ref(), |el, modal| {
-                el.child(self.render_modal(modal, cx))
+                el.child(self.render_modal(modal, window, cx))
             })
     }
 }
@@ -4037,7 +3555,7 @@ fn selection_bar() -> gpui::Div {
         .bg(theme::accent_cyan())
 }
 fn action_btn(
-    id: impl Into<gpui::ElementId>,
+    id: &'static str,
     label: impl Into<SharedString>,
     bg: gpui::Rgba,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
@@ -4054,22 +3572,19 @@ fn action_btn(
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .bg(bg)
         .text_size(px(12.))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(gpui::rgb(0xffffff))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .gap(px(6.))
+        .bg(bg)
+        .text_color(theme::bg_base())
         .when(bg == theme::accent_green(), |d| {
-            d.bg(gpui::rgba(0x10b98129))
-                .border_1()
-                .border_color(gpui::rgba(0x10b9818c))
-                .text_color(gpui::rgb(0x34d399))
-                .hover(|s| s.bg(gpui::rgba(0x10b98145)))
-                .active(|s| s.bg(gpui::rgba(0x10b98159)))
+            d.bg(theme::tint(bg, 0.12))
+                .border_1().border_color(theme::tint(bg, 0.5)).text_color(bg)
         })
-        .when(bg == theme::accent_blue(), |d| {
-            d.hover(|s| s.bg(gpui::rgb(0x2563eb)))
-                .active(|s| s.bg(gpui::rgb(0x1d4ed8)))
-        })
+        .when(id == "btn-connect", |d| d.child(Icon::Connect.view(15.).text_color(theme::bg_base())))
+        .when(id == "bookmark-save", |d| d.child(Icon::Check.view(15.).text_color(theme::bg_base())))
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.75))
         .when(disabled, |d| d.opacity(0.42))
         .when(!disabled, |d| d.cursor_pointer())
         .on_mouse_down(MouseButton::Left, on_click)
@@ -4077,10 +3592,22 @@ fn action_btn(
 }
 
 fn small_btn(
-    id: impl Into<gpui::ElementId>,
+    id: &'static str,
     label: impl Into<SharedString>,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let icon = match id {
+        "bookmarks" | "empty-open-bookmarks" => Some(Icon::Bookmark),
+        "open-volume" | "btn-quota" => Some(Icon::Drive),
+        "open-cryptomator" => Some(Icon::Lock),
+        "btn-disconnect" => Some(Icon::Disconnect),
+        "btn-up" => Some(Icon::Up),
+        "btn-refresh" => Some(Icon::Refresh),
+        "btn-mkdir" => Some(Icon::NewFolder),
+        "btn-upload" => Some(Icon::Upload),
+        "btn-term" => Some(Icon::Terminal),
+        _ => None,
+    };
     div()
         .id(id)
         .flex_none()
@@ -4100,6 +3627,8 @@ fn small_btn(
         .hover(|s| s.bg(theme::bg_hover()))
         .active(|s| s.opacity(0.85))
         .on_mouse_down(MouseButton::Left, on_click)
+        .gap(px(5.))
+        .when_some(icon, |d, icon| d.child(icon.view(15.)))
         .child(label.into())
 }
 
@@ -4169,20 +3698,15 @@ fn toggle_pill(
         .id(id)
         .px(px(8.))
         .py(px(4.))
-        .rounded(px(4.))
-        .bg(if active {
-            theme::accent_blue()
-        } else {
-            theme::bg_base()
-        })
+        .rounded(px(6.))
+        .bg(theme::bg_base())
         .border_1()
-        .border_color(theme::border())
+        .border_color(theme::border_strong())
         .text_size(px(11.5))
-        .text_color(if active {
-            gpui::rgb(0x0d1117)
-        } else {
-            theme::text_secondary()
-        })
+        .text_color(theme::text_secondary())
+        .when(active, |d| d.bg(theme::bg_selected()).border_color(theme::border_glow())
+            .text_color(theme::accent_cyan()).font_weight(gpui::FontWeight::SEMIBOLD))
+        .hover(|s| s.border_color(theme::accent_cyan()))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, on_click)
         .child(label.into())
@@ -4221,6 +3745,26 @@ fn menu_item(
         .child(label.into())
 }
 
+fn field(icon: Icon, label: &'static str, input: &Entity<TextInput>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(px(5.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_color(theme::text_secondary())
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(icon.view(14.).text_color(theme::accent_cyan()))
+                .child(label),
+        )
+        .child(input.clone())
+}
+
 fn modal_card(
     title: impl Into<SharedString>,
     body: impl IntoElement,
@@ -4230,10 +3774,11 @@ fn modal_card(
     on_ok: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
     div()
-        .w(px(420.))
-        .p(px(18.))
-        .rounded(px(10.))
-        .bg(theme::bg_elevated())
+        .w(px(440.))
+        .p(px(20.))
+        .rounded(px(14.))
+        .shadow_lg()
+        .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border_strong())
         .flex()
@@ -4256,7 +3801,7 @@ fn modal_card(
                 .child(action_btn(
                     "modal-ok",
                     ok_label,
-                    theme::accent_blue(),
+                    theme::accent_cyan(),
                     on_ok,
                 )),
         )
