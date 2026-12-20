@@ -261,6 +261,11 @@ mod tests {
         let (endpoint, mut rx) = Endpoint::start().unwrap();
         assert!(endpoint.url().starts_with("http://127.0.0.1:"));
         let token = endpoint.token().to_string();
+        for kind in [super::super::Config::Token, super::super::Config::Url] {
+            let preview = kind.preview(Some(&endpoint)).unwrap();
+            assert!(preview.contains(&endpoint.url()));
+            assert!(!preview.contains(&token));
+        }
         let auth = format!("Authorization: Bearer {token}\r\n");
         let call =
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_sessions"}});

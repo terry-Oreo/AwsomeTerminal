@@ -1,9 +1,10 @@
+mod mcp_panel;
 use crate::i18n::tr;
 use super::{Action, Workspace, appearance::*, tools::Tool};
 use crate::{icons::Icon, theme};
 use gpui::{
     App, Bounds, Context, KeyBinding, Keystroke, Menu, MenuItem, MouseButton, Window, canvas, div,
-    prelude::*, px, rgb, rgba,
+    prelude::*, px, rgb,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +107,7 @@ pub(super) struct Settings {
     pub(super) editing_field: Option<(RuleKind, String)>,
     page: Page,
     recording: Option<usize>,
+    mcp_client: super::mcp::Config,
     mcp_copied: Option<super::mcp::Config>,
     warning: Option<&'static str>,
 }
@@ -919,158 +921,6 @@ impl Workspace {
                 .child(self.button("paste-hist",tr("粘贴历史"),false,Action::Tool(Tool::PasteHistory),cx))
                 .child(self.button("copy-mode",tr("复制模式"),false,Action::CopyMode,cx)))))
     }
-    fn mcp_settings(&self, settings: &Settings, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        use super::mcp::{Access, Config};
-        let copy = |kind: Config, label: &'static str| {
-            div()
-                .id(label)
-                .px(px(9.))
-                .py(px(5.))
-                .rounded(px(6.))
-                .bg(theme::bg_elevated())
-                .text_color(theme::accent_cyan())
-                .cursor_pointer()
-                .hover(|d| d.bg(theme::bg_hover()))
-                .child(if settings.mcp_copied == Some(kind) { tr("已复制") } else { label })
-                .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| {
-                    match kind.copy_text(s.mcp_http.as_ref()) {
-                        Ok(text) => {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                            if let Some(st) = &mut s.settings {
-                                st.mcp_copied = Some(kind);
-                            }
-                            s.error = None;
-                        }
-                        Err(e) => s.error = Some(e.to_string()),
-                    }
-                    cx.notify();
-                }))
-        };
-        let enabled = self.mcp_http.is_some();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(row("stdio")
-                .child(copy(Config::Json, tr("通用 JSON")))
-                .child(copy(Config::VsCode, "VS Code"))
-                .child(copy(Config::Toml, "Codex TOML"))
-                .child(copy(Config::Path, tr("复制路径"))))
-            .child(div().text_size(px(12.)).text_color(theme::text_secondary())
-                .child(tr("点击复制客户端配置。手动配置时，命令填可执行文件路径，参数填 --mcp。")))
-            .child(rule())
-            .child(row("Streamable HTTP")
-                .when(enabled, |d| d
-                    .child(copy(Config::Url, tr("复制 URL")))
-                    .child(copy(Config::Token, tr("复制令牌"))))
-                .child(div().id("mcp-http").cursor_pointer().px(px(9.)).py(px(5.))
-                    .rounded(px(6.)).bg(theme::bg_elevated())
-                    .text_color(if enabled { theme::accent_amber() } else { theme::accent_cyan() })
-                    .hover(|d| d.bg(theme::bg_hover()))
-                    .child(if enabled { tr("停止服务") } else { tr("开启本机服务") })
-                    .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
-                        s.error = s.toggle_mcp_http(cx).err().map(|e| format!("MCP · {e}"));
-                        if let Some(st) = &mut s.settings {
-                            st.mcp_copied = None;
-                        }
-                        cx.notify();
-                    }))))
-            .when_some(self.mcp_http.as_ref(), |d, http| d.child(
-                div().font_family(theme::mono_font()).child(http.url())))
-            .child(div().text_size(px(12.)).text_color(theme::text_secondary())
-                .child(tr("仅限本机。请求头使用 Authorization: Bearer <令牌>。每次开启都会更换地址和令牌。")))
-            .child(rule())
-            .child(tr("选择允许 AI 访问的终端分屏"))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::text_secondary())
-                    .child(tr(
-                        "共享后，本机同一用户的程序可以读取屏幕和回滚记录，包括共享前的内容。",
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::accent_amber())
-                    .child(tr(
-                        "读写允许直接执行命令，包括在 SSH 会话中。请仅共享可信分屏。",
-                    )),
-            )
-            .child(rule());
-        let mut count = 0;
-        for (ti, tab) in self.tabs.iter().enumerate() {
-            for (pi, pane) in tab.panes.iter().enumerate().filter(|(_, p)| !p.exited) {
-                count += 1;
-                let id = pane.id;
-                let current = pane.mcp.as_ref().map_or(Access::Off, |g| g.access);
-                let target = pane
-                    .active_remote()
-                    .map(|r| format!("SSH · {}", r.host))
-                    .unwrap_or_else(|| tr("本地").into());
-                let mut line = div()
-                    .id(("mcp", id))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_h(px(36.))
-                    .child(
-                        div()
-                            .font_family(theme::mono_font())
-                            .text_color(if ti == self.active && pi == tab.active {
-                                theme::accent_cyan()
-                            } else {
-                                theme::text_secondary()
-                            })
-                            .child(format!("{}.{}", ti + 1, pi + 1)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("{target}   {}", pane.title)),
-                    );
-                for (access, label) in [
-                    (Access::Off, tr("不共享")),
-                    (Access::ReadOnly, tr("只读")),
-                    (Access::ReadWrite, tr("读写")),
-                ] {
-                    line = line.child(
-                        div()
-                            .id(label)
-                            .cursor_pointer()
-                            .rounded(px(5.))
-                            .px(px(9.))
-                            .py(px(5.))
-                            .text_color(theme::text_secondary())
-                            .when(access == current, |d| {
-                                if access == Access::ReadWrite {
-                                    d.bg(rgba(0xf59e0b22)).text_color(theme::accent_amber())
-                                } else {
-                                    d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
-                                }
-                            })
-                            .hover(|d| d.bg(theme::bg_hover()))
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |s, _, _, cx| {
-                                    s.error = s
-                                        .set_mcp_access(id, access, cx)
-                                        .err()
-                                        .map(|e| format!("MCP · {e}"));
-                                    cx.notify();
-                                }),
-                            ),
-                    );
-                }
-                body = body.child(line);
-            }
-        }
-        body.when(count == 0, |d| d.child(tr("没有运行中的终端会话")))
-    }
-
     pub(super) fn settings_view(
         &self,
         settings: &Settings,

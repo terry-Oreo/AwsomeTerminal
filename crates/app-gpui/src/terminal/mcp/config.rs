@@ -2,9 +2,10 @@ use super::Endpoint;
 use serde_json::json;
 use std::io;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::terminal) enum Config {
     Path,
+    #[default]
     Json,
     VsCode,
     Toml,
@@ -26,15 +27,31 @@ impl Config {
         Ok(self.stdio(&exe.to_string_lossy()))
     }
 
+    // HTTP previews never read the secret, even if called with the token action.
+    pub(in crate::terminal) fn preview(self, http: Option<&Endpoint>) -> io::Result<String> {
+        if matches!(self, Self::Url | Self::Token) {
+            let url = Self::Url.copy_text(http)?;
+            return Ok(format!("{url}\nAuthorization: Bearer ••••••••"));
+        }
+        let text = self.copy_text(None)?;
+        if self == Self::Path {
+            Ok(format!("oreoterm\n{text}\n--mcp"))
+        } else {
+            Ok(text.trim_end().to_owned())
+        }
+    }
+
     fn stdio(self, path: &str) -> String {
         let command = json!({"command":path,"args":["--mcp"]});
         match self {
             Self::Path => path.to_owned(),
-            Self::Json => json!({"mcpServers":{"oreoterm":command}}).to_string(),
+            Self::Json => {
+                format!("{{\n  \"mcpServers\": {{\n    \"oreoterm\": {command}\n  }}\n}}")
+            }
             Self::VsCode => {
                 let mut server = command;
                 server["type"] = json!("stdio");
-                json!({"servers":{"oreoterm":server}}).to_string()
+                format!("{{\n  \"servers\": {{\n    \"oreoterm\": {server}\n  }}\n}}")
             }
             Self::Toml => format!(
                 "[mcp_servers.oreoterm]\ncommand = {}\nargs = [\"--mcp\"]\n",
@@ -48,6 +65,18 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_agree_with_exported_configuration() {
+        for kind in [Config::Json, Config::VsCode, Config::Toml] {
+            assert_eq!(
+                kind.preview(None).unwrap(),
+                kind.copy_text(None).unwrap().trim_end()
+            );
+        }
+        assert!(Config::Path.preview(None).unwrap().ends_with("--mcp"));
+        assert!(Config::Token.preview(None).is_err());
+    }
 
     #[test]
     fn command_and_arguments_remain_separate() {
