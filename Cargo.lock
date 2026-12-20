@@ -263,6 +263,7 @@ dependencies = [
  "libc",
  "mach2",
  "objc2 0.6.5",
+ "percent-encoding",
  "proto-s3",
  "proto-sftp",
  "raw-window-handle",

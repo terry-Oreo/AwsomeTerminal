@@ -113,7 +113,7 @@ cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignor
 
 ## 文件传输标签
 
-点击顶栏右侧的文件夹图标进入文件传输，点击终端图标返回。点击「＋」或按 ⌘T 新建连接，各标签分别管理认证、目录、过滤和选择状态。「书签」按需弹出，按全部、SFTP、S3、SSH Config 分类，可新建、编辑、删除、从 SSH 配置收藏，并查看活动挂载。选择主机在当前标签连接，Esc 关闭弹窗。编辑书签时可用 Tab 或 ⇧Tab 切换字段，回车保存，Esc 取消。
+点击顶栏右侧的文件夹图标进入文件传输，点击终端图标返回。点击「＋」或按 ⌘T 新建连接，各标签分别管理认证、目录、过滤和选择状态。「书签」按需弹出，按全部、SFTP、FTP、S3、SSH Config 分类，可新建、编辑、删除、从 SSH 配置收藏，并查看活动挂载。单击选中，双击或回车在当前标签连接，Esc 关闭弹窗。编辑书签时可用 Tab 或 ⇧Tab 切换字段，回车保存，Esc 取消。
 
 使用「传输进度」或 ⌘J 手动开关右下角浮窗。开始传输时不会自动弹出。浮窗显示所有标签的活动任务、最多 40 条最近结果和挂载动态。应用运行时，隐藏浮窗、回到终端或关闭传输标签均不影响已开始的传输。点击「取消」可以终止任务。同一路径及其下载临时文件不能被多个任务同时占用。
 
@@ -140,7 +140,9 @@ cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignor
 
 ### 扩展连接与加密卷
 
-WebDAV、FTP、FTPS、SMB 和其他云存储可通过 [rclone](https://rclone.org/overview/) 连接。先在终端运行 `rclone config` 配置远端。如果应用内置了辅助程序，也可在仓库根目录运行 `target/OreoTerm.app/Contents/Helpers/rclone config`。例如，远端命名为 `work` 后，在快速连接栏输入 `rclone://work/reports`。地址只填写配置名和路径。认证由 rclone 管理，连接时需能无交互读取配置。各后端的续传、权限和重命名能力可能不同。
+**FTP 与 FTPS**　在「文件传输 → 新建 FTP 连接」保存主机、端口、用户名和目录，再从 FTP 分类双击书签。也可输入 `ftps://user@host/path`（默认显式 TLS，21）、`ftps-implicit://user@host/path`（隐式 TLS，990）或 `ftp://user@host/path`（明文，21）。两种 FTPS 都校验证书，失败不会退回明文。FTP 会明文发送密码和文件。请在连接时输入密码，书签和地址都不保存密码。需要下述 rclone 辅助程序，无需预先配置命名远端。
+
+WebDAV、FTP、FTPS、SMB 和其他云存储也可通过 [rclone](https://rclone.org/overview/) 连接。先在终端运行 `rclone config` 配置远端。如果应用内置了辅助程序，也可在仓库根目录运行 `target/OreoTerm.app/Contents/Helpers/rclone config`。例如，远端命名为 `work` 后，在快速连接栏输入 `rclone://work/reports`。地址只填写配置名和路径。认证由 rclone 管理，连接时需能无交互读取配置。各后端的续传、权限和重命名能力可能不同。
 
 在未连接的标签点「挂载卷…」可选择已有挂载目录。「Cryptomator…」可启动官方应用，创建或解锁保险库后，返回 OreoTerm 选择已解锁目录。导出和临时预览可能在保险库外留下明文。传输完成后请断开连接，并在 Cryptomator 中锁定保险库。
 

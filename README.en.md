@@ -113,7 +113,7 @@ cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignor
 
 ## File transfer tabs
 
-Use the folder icon on the right to open file transfer and the terminal icon to return. Use **＋** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **Bookmarks** opens a categorized popup for saved **SFTP** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Select a host to connect in the current tab, or press Esc to dismiss the popup. In the bookmark editor, Tab and Shift-Tab move between fields, Return saves, and Esc cancels.
+Use the folder icon on the right to open file transfer and the terminal icon to return. Use **＋** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **Bookmarks** opens a categorized popup for saved **SFTP**, **FTP/FTPS** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Double-click a host or select it and press Return to connect in the current tab, or press Esc to dismiss the popup. In the bookmark editor, Tab and Shift-Tab move between fields, Return saves, and Esc cancels.
 
 Use **Transfers** or ⌘J to toggle the floating panel manually. Starting a transfer leaves it hidden if it was hidden. It shows all running file transfers and up to 40 recent results across tabs. Hide the panel, switch to the terminal or close a transfer tab to leave started transfers running while the app remains open. Use **Cancel** on a running file to cancel its transfer. The window also shows **Mounts**. Concurrent jobs cannot reserve the same local destination or its partial file.
 
@@ -134,6 +134,8 @@ Choose **+ Group** in Bookmarks and use **Edit** to assign a bookmark. Select a 
 In an SFTP directory, **Terminal** opens a new tab with the system OpenSSH client. It starts a separate SSH connection and may prompt for authentication. S3 has no remote shell.
 
 ### Additional connections and encrypted volumes
+
+**FTP and FTPS**   Choose File Transfer → New FTP Connection. Save the host, username, port and directory, then double-click the bookmark under FTP. Quick Connect accepts `ftps://user@host/path` (explicit TLS, port 21, default), `ftps-implicit://user@host/path` (implicit TLS, port 990), and `ftp://user@host/path` (plain text, port 21). Both FTPS modes verify certificates and fail closed. Plain FTP exposes passwords and file contents. Enter passwords only at the connection prompt. Direct connections require the rclone helper below and work without a named remote.
 
 Use [rclone](https://rclone.org/overview/) for WebDAV, FTP, FTPS, SMB and other cloud providers. Configure a remote with `rclone config` or run `target/OreoTerm.app/Contents/Helpers/rclone config` from the repository root if the helper is bundled. For a remote named `work`, enter `rclone://work/reports` in Quick Connect. Only include the remote name and path. rclone handles authentication and must be able to read its configuration without prompting. Resume, permission and rename support varies by backend.
 

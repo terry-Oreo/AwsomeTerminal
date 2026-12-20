@@ -122,7 +122,11 @@ impl MySftpApp {
         }
         let nickname =
             cx.new(|cx| TextInput::new("留空使用主机名", cx).with_value(source.nickname));
-        cx.focus_view(&nickname, window);
+        cx.on_next_frame(window, |app, w, cx| {
+            if let Some(ModalState::SaveBookmark(form)) = &app.modal {
+                cx.focus_view(&form.nickname, w);
+            }
+        });
         let form = Form {
             original: editing.cloned(),
             group: match editing {
@@ -138,7 +142,7 @@ impl MySftpApp {
                     .with_value(source.port.map(|p| p.to_string()).unwrap_or_default())
             }),
             user: cx.new(|cx| {
-                TextInput::new("可选", cx).with_value(source.username.unwrap_or_default())
+                TextInput::new(if protocol.is_ftp() { "user" } else { "可选" }, cx).with_value(source.username.unwrap_or_default())
             }),
             jump: cx.new(|cx| {
                 TextInput::new("user@jump:2222,second", cx)
@@ -210,7 +214,9 @@ impl MySftpApp {
                 self.reload_bookmarks();
                 cx.emit(BookmarksChanged);
                 if self.bookmark_category != BookmarkCategory::All {
-                    self.bookmark_category = if p.is_s3() {
+                    self.bookmark_category = if p.protocol.is_ftp() {
+                        BookmarkCategory::Ftp
+                    } else if p.is_s3() {
                         BookmarkCategory::S3
                     } else {
                         BookmarkCategory::Sftp
@@ -232,8 +238,8 @@ fn endpoint(
     port: &str,
 ) -> Result<(String, Option<u16>), String> {
     let host = match (protocol, host.trim()) {
-        (ProtocolKind::Sftp, "") => return Err(tr("请输入主机名或 IP 地址").into()),
         (ProtocolKind::S3, "") => "s3.amazonaws.com",
+        (_, "") => return Err(tr("请输入主机名或 IP 地址").into()),
         (_, host) => host,
     };
     let port = match port.trim() {
@@ -346,6 +352,9 @@ impl Form {
         p.port = port;
         p.username = value(&self.user);
         p.default_path = value(&self.path);
+        if p.protocol.is_ftp() {
+            proto_sftp::rclone::ftp::validate(&p).map_err(|_| tr("请单独填写主机名和 FTP 用户名，端口不要写在主机名中。").to_owned())?;
+        }
         if p.protocol == ProtocolKind::Sftp {
             p.proxy_jump = value(&self.jump);
             if let Some(jump) = &p.proxy_jump {
@@ -369,7 +378,7 @@ impl Form {
         let mut fields = vec![&self.nickname, &self.host, &self.port, &self.user];
         if self.protocol == ProtocolKind::S3 {
             fields.extend([&self.secret, &self.region, &self.bucket]);
-        } else {
+        } else if self.protocol == ProtocolKind::Sftp {
             fields.push(&self.jump);
         }
         fields.push(&self.path);
@@ -384,7 +393,10 @@ impl Form {
 
     pub(super) fn render(&self, window: &Window, cx: &mut Context<MySftpApp>) -> gpui::Div {
         let s3 = self.protocol == ProtocolKind::S3;
+        let ftp = self.protocol.is_ftp();
         let title = match (self.original.is_some(), s3) {
+            (true, _) if ftp => tr("编辑 FTP 书签"),
+            (false, _) if ftp => tr("新建 FTP 连接"),
             (true, true) => tr("编辑 S3 书签"),
             (true, false) => tr("编辑 SFTP 书签"),
             (false, true) => tr("新建 S3 连接"),
@@ -401,6 +413,12 @@ impl Form {
                         change(form);
                         form.error = None;
                         if old != form.protocol {
+                            if old.is_ftp() != form.protocol.is_ftp() {
+                                form.user = cx.new(|cx| TextInput::new(if form.protocol.is_ftp() { "user" } else { "可选" }, cx));
+                                for input in [&form.port, &form.secret] {
+                                    input.update(cx, |input, cx| input.clear(cx));
+                                }
+                            }
                             if form.original.is_none() {
                                 form.select_preset(None, cx);
                             }
@@ -421,6 +439,11 @@ impl Form {
             .when(s3 && self.original.is_none(), |d| {
                 d.child(self.preset_picker(cx))
             })
+            .when(ftp, |d| d.child(options(tr("传输安全"))
+                .child(choice("bm-explicit",tr("显式 FTPS"),self.protocol==ProtocolKind::Ftps,|f|f.protocol=ProtocolKind::Ftps))
+                .child(choice("bm-implicit",tr("隐式 FTPS"),self.protocol==ProtocolKind::FtpsImplicit,|f|f.protocol=ProtocolKind::FtpsImplicit))
+                .child(choice("bm-plain",tr("明文 FTP"),self.protocol==ProtocolKind::Ftp,|f|f.protocol=ProtocolKind::Ftp)))
+                .child(ftp_notice(self.protocol)))
             .child(field(Icon::Bookmark, tr("书签名称"), &self.nickname))
             .when(!self.groups.is_empty(), |d| {
                 let items = std::iter::once((None, tr("未分组").to_string())).chain(
@@ -483,7 +506,7 @@ impl Form {
                     .child(
                         field(
                             Icon::User,
-                            if s3 { "Access Key ID" } else { tr("用户名") },
+                            if s3 { "Access Key ID" } else if ftp { tr("FTP 用户名（必填）") } else { tr("用户名") },
                             &self.user,
                         )
                         .flex_1(),
@@ -499,7 +522,7 @@ impl Form {
                         .child(field(Icon::Drive, "Bucket", &self.bucket).flex_1()),
                 )
             })
-            .when(!s3, |d| {
+            .when(!s3 && !ftp, |d| {
                 d.child(field(Icon::Network, tr("跳板机 · ProxyJump"), &self.jump))
             })
             .child(field(Icon::Folder, tr("默认远程目录"), &self.path))
@@ -632,14 +655,17 @@ impl Form {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(choice("bm-sftp", "SFTP", !s3, |f| {
+                    .child(choice("bm-sftp", "SFTP", !s3 && !ftp, |f| {
                         f.protocol = ProtocolKind::Sftp
+                    }))
+                    .child(choice("bm-ftp", "FTP / FTPS", ftp, |f| {
+                        if !f.protocol.is_ftp() { f.protocol = ProtocolKind::Ftps; }
                     }))
                     .child(choice("bm-s3", "S3", s3, |f| f.protocol = ProtocolKind::S3)),
             )
             .child(
                 div()
-                    .id(("bookmark-fields", s3 as usize))
+                    .id(("bookmark-fields", self.protocol as usize))
                     .overflow_y_scroll()
                     .max_h(window.viewport_size().height - px(210.))
                     .child(body),
@@ -669,7 +695,9 @@ impl Form {
                             .child(
                                 self.error
                                     .clone()
-                                    .unwrap_or_else(|| tr("Tab 切换字段 · ↵ 保存").into()),
+                                    .unwrap_or_else(|| if ftp {
+                                        tr("通过 rclone 连接，密码仅在连接时输入。").into()
+                                    } else { tr("Tab 切换字段 · ↵ 保存").into() }),
                             ),
                     )
                     .child(small_btn(

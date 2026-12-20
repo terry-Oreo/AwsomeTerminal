@@ -272,6 +272,12 @@ impl Render for TextInput {
         let address = display_text.as_deref().unwrap_or_default();
         let (tag, color) = if address.starts_with("s3:") || address.starts_with("s3+") {
             ("S3", theme::accent_cyan())
+        } else if address.starts_with("ftp:") {
+            ("FTP", theme::accent_amber())
+        } else if address.starts_with("ftps:") || address.starts_with("ftps-implicit:") {
+            ("FTPS", theme::accent_green())
+        } else if address.starts_with("rclone:") {
+            ("rclone", theme::badge_link())
         } else if address.starts_with("ssh:") {
             ("SSH", theme::badge_link())
         } else {

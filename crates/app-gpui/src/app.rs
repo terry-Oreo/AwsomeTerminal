@@ -39,6 +39,7 @@ struct ContextMenuState {
 }
 
 mod bookmark;
+mod ftp;
 mod connection_error;
 mod groups;
 mod synchronize;
@@ -110,6 +111,7 @@ enum ModalState {
 enum BookmarkCategory {
     All,
     Sftp,
+    Ftp,
     S3,
     SshConfig,
 }
@@ -123,13 +125,19 @@ enum BookmarkTarget {
 #[derive(Default)]
 struct BookmarkGroups {
     sftp: Vec<Arc<SftpProfile>>,
+    ftp: Vec<Arc<SftpProfile>>,
     s3: Vec<Arc<SftpProfile>>,
 }
 
 impl From<Vec<SftpProfile>> for BookmarkGroups {
     fn from(bookmarks: Vec<SftpProfile>) -> Self {
-        let (s3, sftp) = bookmarks.into_iter().map(Arc::new).partition(|p| p.is_s3());
-        Self { sftp, s3 }
+        let mut groups = Self::default();
+        for p in bookmarks {
+            let group = if p.protocol.is_ftp() { &mut groups.ftp }
+                else if p.is_s3() { &mut groups.s3 } else { &mut groups.sftp };
+            group.push(Arc::new(p));
+        }
+        groups
     }
 }
 
@@ -186,7 +194,7 @@ impl MySftpApp {
         let quick_connect_input = cx.new(|cx| {
             let weak_for_submit = app_weak.clone();
             TextInput::new(
-                "sftp://user@host  ·  s3://bucket  ·  rclone://remote",
+                "sftp://user@host  ·  ftps://user@host  ·  s3://bucket  ·  rclone://remote",
                 cx,
             )
             .address()
@@ -242,7 +250,7 @@ impl MySftpApp {
             bookmark_category: BookmarkCategory::All,
             bookmark_updates: None,
             navigation: 0,
-            status_message: "选择书签或输入 SFTP / S3 地址连接".into(),
+            status_message: "选择书签或输入 SFTP、FTP、FTPS 或 S3 地址连接".into(),
             status_is_error: false,
             s3_failure: None,
             connecting: false,
@@ -367,8 +375,11 @@ impl MySftpApp {
                 let input = cx.new(|cx| TextInput::new("密码", cx).masked(true));
                 let window = self.window;
                 let focus = input.clone();
+                let owner = self.focus_handle.clone();
                 cx.defer(move |cx| {
-                    let _ = window.update(cx, |_, w, cx| w.focus(&focus.focus_handle(cx), cx));
+                    let _ = window.update(cx, |_, w, cx| {
+                        if owner.contains_focused(w, cx) { w.focus(&focus.focus_handle(cx), cx); }
+                    });
                 });
                 ModalState::Password {
                     protocol,
@@ -467,7 +478,14 @@ impl MySftpApp {
             match self.bridge.external_reconnect() {
                 Ok(Some((name, mounted))) => self.open_external(name, mounted, self.browser.current_dir.clone(), cx),
                 Err(e) => self.set_status(e.to_string(), true, cx),
-                Ok(None) => self.set_status(tf!("请输入主机或 sftp://、s3://、rclone:// 地址", "Enter a host or an sftp://, s3:// or rclone:// address"), true, cx),
+                Ok(None) => self.set_status(tf!("请输入主机或 SFTP、FTP、FTPS、S3、rclone 地址", "Enter a host or an SFTP, FTP, FTPS, S3 or rclone address"), true, cx),
+            }
+            return;
+        }
+        if trimmed.split_once(':').is_some_and(|(scheme, _)| matches!(scheme.to_ascii_lowercase().as_str(), "ftp" | "ftps" | "ftps-implicit")) {
+            match ftp::parse(trimmed) {
+                Ok(p) => self.connect_profile(p, cx),
+                Err(e) => self.set_status(e, true, cx),
             }
             return;
         }
@@ -629,7 +647,9 @@ impl MySftpApp {
             profile.host.clone()
         };
         let port = profile.effective_port();
-        let address = if profile.is_s3() {
+        let address = if profile.protocol.is_ftp() {
+            ftp::address(&profile)
+        } else if profile.is_s3() {
             let opts = profile.s3_options();
             format!(
                 "s3+{}://{host}:{port}/{}",
@@ -705,7 +725,11 @@ impl MySftpApp {
                             } else {
                                 tr("FTPS 连接失败，请检查 TLS 模式、证书、端口和账号密码。未尝试明文连接。")
                             };
-                            app.set_status(format!("{hint} · {err}"), true, cx);
+                            let message = match err {
+                                core_model::CoreError::Protocol(_) => hint.to_owned(),
+                                _ => format!("{hint} · {err}"),
+                            };
+                            app.set_status(message, true, cx);
                         } else {
                             app.set_status(tf!("连接失败: {err}", "Connection failed: {err}"), true, cx);
                         }
@@ -1390,7 +1414,7 @@ impl MySftpApp {
 
     fn connect_selected(&mut self, cx: &mut Context<Self>) {
         let profile = match self.selected_bookmark.take() {
-            Some(BookmarkTarget::Saved(id)) => self.bookmarks.sftp.iter().chain(&self.bookmarks.s3)
+            Some(BookmarkTarget::Saved(id)) => self.bookmarks.sftp.iter().chain(&self.bookmarks.s3).chain(&self.bookmarks.ftp)
                 .find(|p| p.id == id).map(|p| (**p).clone()),
             Some(BookmarkTarget::Alias(i)) => self.ssh_hosts.get(i).map(|h| SftpProfile::new(&h.alias)),
             None => None,
@@ -1411,7 +1435,11 @@ impl MySftpApp {
         } else {
             bm.nickname.clone()
         };
-        let (tag, color) = if bm.is_s3() {
+        let (tag, color) = if bm.protocol == ProtocolKind::Ftp {
+            ("FTP", theme::accent_amber())
+        } else if bm.protocol.is_ftp() {
+            ("FTPS", theme::accent_green())
+        } else if bm.is_s3() {
             ("S3", theme::accent_cyan())
         } else {
             ("SFTP", theme::badge_dir())
@@ -1567,6 +1595,7 @@ impl MySftpApp {
     }
 
     fn render_bookmarks(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ftp_count = self.bookmarks.ftp.len();
         let sftp_count = self.bookmarks.sftp.len();
         let s3_count = self.bookmarks.s3.len();
         let mounts = self.mounts.clone();
@@ -1581,8 +1610,9 @@ impl MySftpApp {
         let ssh_count = if self.groups.filter == groups::Filter::All || category == BookmarkCategory::SshConfig {
             self.ssh_hosts.len()
         } else { 0 };
-        let total_count = sftp_count + s3_count + ssh_count;
+        let total_count = sftp_count + ftp_count + s3_count + ssh_count;
         let add_default_proto = match category {
+            BookmarkCategory::Ftp => ProtocolKind::Ftps,
             BookmarkCategory::S3 => ProtocolKind::S3,
             BookmarkCategory::Sftp | BookmarkCategory::SshConfig => ProtocolKind::Sftp,
             BookmarkCategory::All => current
@@ -1593,6 +1623,7 @@ impl MySftpApp {
 
         let mut groups = vec![
             (BookmarkCategory::Sftp, sftp_count),
+            (BookmarkCategory::Ftp, ftp_count),
             (BookmarkCategory::S3, s3_count),
             (BookmarkCategory::SshConfig, ssh_count),
         ];
@@ -1632,6 +1663,10 @@ impl MySftpApp {
                             }),
                         ))
                         .child(small_btn(
+                            "empty-add-ftp", tr("+ 新建 FTP 书签"),
+                            cx.listener(|this, _, w, cx| this.open_bookmark_modal(w, ProtocolKind::Ftps, None, None, cx)),
+                        ))
+                        .child(small_btn(
                             "empty-add-s3",
                             tr("+ 新建 S3 书签"),
                             cx.listener(|this, _, window, cx| {
@@ -1648,6 +1683,7 @@ impl MySftpApp {
                 .into_any_element()
         } else if groups.len() == 1 && groups[0].1 == 0 {
             let message = match category {
+                BookmarkCategory::Ftp => tr("暂无 FTP 书签。点击「+ 新建」添加 FTP 或 FTPS 连接。"),
                 BookmarkCategory::Sftp => tr("暂无 SFTP 书签。点击右上角「+ 新建」添加，或从 SSH Config 收藏。"),
                 BookmarkCategory::S3 => tr("暂无 S3 书签。点击右上角「+ 新建」配置 AWS S3 或兼容对象存储。"),
                 _ => tr("未在 ~/.ssh/config 中发现可用主机别名。"),
@@ -1663,6 +1699,9 @@ impl MySftpApp {
                             (BookmarkCategory::Sftp, None) => this.render_protocol_header(
                                 "add-sftp-bm", tr("SFTP 书签"), count, theme::badge_dir(),
                                 Some(ProtocolKind::Sftp), cx).into_any_element(),
+                            (BookmarkCategory::Ftp, None) => this.render_protocol_header(
+                                "add-ftp-bm", "FTP / FTPS", count, theme::accent_green(),
+                                Some(ProtocolKind::Ftps), cx).into_any_element(),
                             (BookmarkCategory::S3, None) => this.render_protocol_header(
                                 "add-s3-bm", tr("S3 对象存储"), count, theme::accent_cyan(),
                                 Some(ProtocolKind::S3), cx).into_any_element(),
@@ -1674,6 +1713,8 @@ impl MySftpApp {
                                 let active = current_host.as_deref() == Some(host.alias.as_str());
                                 this.render_ssh_host_row(i, host.clone(), active, cx).into_any_element()
                             }
+                            (BookmarkCategory::Ftp, Some(i)) => this.render_bookmark_row(
+                                this.bookmarks.ftp.get(i)?.clone(), current_id, cx).into_any_element(),
                             (BookmarkCategory::Sftp | BookmarkCategory::S3, Some(i)) => {
                                 let saved = if group == BookmarkCategory::S3 { &this.bookmarks.s3 } else { &this.bookmarks.sftp };
                                 this.render_bookmark_row(saved.get(i)?.clone(), current_id, cx).into_any_element()
@@ -1775,6 +1816,17 @@ impl MySftpApp {
                             this.pending_delete = None;
                             this.selected_bookmark = None;
                             this.bookmark_category = BookmarkCategory::Sftp;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(tab_btn(
+                        "bm-cat-ftp",
+                        format!("FTP ({ftp_count})"),
+                        category == BookmarkCategory::Ftp,
+                        cx.listener(|this, _, _, cx| {
+                            this.pending_delete = None;
+                            this.selected_bookmark = None;
+                            this.bookmark_category = BookmarkCategory::Ftp;
                             cx.notify();
                         }),
                     ))
@@ -2127,7 +2179,7 @@ impl MySftpApp {
                                         .text_size(px(12.5))
                                         .text_color(theme::text_secondary())
                                         .child(
-                                            tr("在上方输入 SFTP 或 S3 地址，也可以从书签选择主机。"),
+                                            tr("在上方输入 SFTP、FTP、FTPS 或 S3 地址，也可以从书签选择主机。"),
                                         ),
                                 )
                                 .child(
@@ -2139,9 +2191,18 @@ impl MySftpApp {
                                             this.toggle_bookmarks(cx);
                                         }),
                                     )).child(small_btn(
+                                        "new-ftp", tr("新建 FTP 连接"),
+                                        cx.listener(|this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            this.bookmark_category = BookmarkCategory::Ftp;
+                                            this.toggle_bookmarks(cx);
+                                            this.open_bookmark_modal(w, ProtocolKind::Ftps, None, None, cx);
+                                        }),
+                                    )).child(small_btn(
                                         "new-s3",
                                         tr("新建 S3 连接"),
                                         cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
                                             this.bookmark_category = BookmarkCategory::S3;
                                             this.toggle_bookmarks(cx);
                                             this.open_bookmark_modal(window, ProtocolKind::S3, None, None, cx);
@@ -3634,12 +3695,13 @@ fn small_btn(
         "btn-mkdir" => Some(Icon::NewFolder),
         "btn-upload" => Some(Icon::Upload),
         "btn-term" => Some(Icon::Terminal),
+        "new-ftp" => Some(Icon::Server),
         "new-s3" => Some(Icon::Cloud),
         "btn-edit-cur-folder" => Some(Icon::Edit),
         _ => None,
     };
     let label = label.into();
-    let compact = icon.is_some() && !matches!(id, "empty-open-bookmarks" | "new-s3");
+    let compact = icon.is_some() && !matches!(id, "empty-open-bookmarks" | "new-ftp" | "new-s3");
     div()
         .id(id).group("file-tool")
         .flex_none()
@@ -3903,7 +3965,7 @@ mod tests {
                 Sftp => 0,
                 S3 => 1001,
                 SshConfig => 1003,
-                All => unreachable!(),
+                All | Ftp => unreachable!(),
             };
             assert_eq!(index, (row - start).checked_sub(1));
             assert!(index.is_none_or(|i| i < count));
@@ -3918,7 +3980,10 @@ mod tests {
         sftp.nickname = "Web".into();
         let mut s3 = SftpProfile::new_s3("s3.amazonaws.com");
         s3.nickname = "Assets".into();
-        let groups = BookmarkGroups::from(vec![sftp.clone(), s3.clone()]);
+        let ftp = ftp::parse("ftps://user@localhost").unwrap();
+        let groups = BookmarkGroups::from(vec![sftp.clone(), s3.clone(), ftp.clone()]);
+        assert_eq!(*groups.ftp[0], ftp);
+        assert_eq!(groups.sftp.len(), 1);
         assert_eq!(*groups.sftp[0], sftp);
         assert_eq!(*groups.s3[0], s3);
     }
