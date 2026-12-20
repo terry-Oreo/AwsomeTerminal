@@ -177,7 +177,9 @@ fn read_client_msg(c: &mut impl Read) -> io::Result<ClientMsg> {
 
 pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<()> {
     let mut client: Option<UnixStream> = None;
-    let mut history = VecDeque::with_capacity(REPLAY);
+    // Buffer early shell output until the first client receives it and sends
+    // its restore preference. Live scrollback belongs to the terminal grid.
+    let mut history = Some(VecDeque::with_capacity(REPLAY));
     let mut pending = VecDeque::<u8>::new();
     let mut keep = false;
     let mut detached = Instant::now();
@@ -224,7 +226,14 @@ pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<(
                 Ok(ClientMsg::Close) => break,
                 Ok(ClientMsg::Input(bytes)) => pending.extend(bytes),
                 Ok(ClientMsg::Resize(size)) => pty.on_resize(size),
-                Ok(ClientMsg::Keep(value)) => keep = value,
+                Ok(ClientMsg::Keep(value)) => {
+                    keep = value;
+                    if keep {
+                        history.get_or_insert_with(|| VecDeque::with_capacity(REPLAY));
+                    } else {
+                        history = None;
+                    }
+                }
             }
         }
         if fds[0].revents != 0 {
@@ -235,7 +244,7 @@ pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<(
                 let _ = c.write_all(&[0]);
                 continue;
             }
-            let data = history.make_contiguous();
+            let data = history.as_mut().map(VecDeque::make_contiguous).unwrap_or_default();
             if c.write_all(&[1])
                 .and_then(|_| c.write_all(&(data.len() as u32).to_be_bytes()))
                 .and_then(|_| c.write_all(data))
@@ -260,8 +269,10 @@ pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<(
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(_) => break,
             };
-            history.drain(..(history.len() + n).saturating_sub(REPLAY));
-            history.extend(&buf[..n]);
+            if let Some(history) = &mut history {
+                history.drain(..(history.len() + n).saturating_sub(REPLAY));
+                history.extend(&buf[..n]);
+            }
             if let Some(c) = client.as_mut()
                 && c.write_all(&buf[..n]).is_err()
             {
