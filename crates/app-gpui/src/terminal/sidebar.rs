@@ -171,8 +171,10 @@ impl Workspace {
         }
     }
 
-    fn host_row(index: usize, row: &Row, cx: &mut Context<Self>) -> gpui::Div {
+    fn host_row(index: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        // GPUI stores hover state by element ID and notifies on enter/leave.
         let line = div()
+            .id(("ssh-row", index))
             .h(px(48.))
             .w_full()
             .flex()

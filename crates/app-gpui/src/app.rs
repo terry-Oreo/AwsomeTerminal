@@ -113,13 +113,13 @@ enum BookmarkCategory {
 
 #[derive(Default)]
 struct BookmarkGroups {
-    sftp: Vec<SftpProfile>,
-    s3: Vec<SftpProfile>,
+    sftp: Vec<Arc<SftpProfile>>,
+    s3: Vec<Arc<SftpProfile>>,
 }
 
 impl From<Vec<SftpProfile>> for BookmarkGroups {
     fn from(bookmarks: Vec<SftpProfile>) -> Self {
-        let (s3, sftp) = bookmarks.into_iter().partition(SftpProfile::is_s3);
+        let (s3, sftp) = bookmarks.into_iter().map(Arc::new).partition(|p| p.is_s3());
         Self { sftp, s3 }
     }
 }
@@ -1313,7 +1313,7 @@ impl MySftpApp {
 
     fn render_bookmark_row(
         &self,
-        bm: SftpProfile,
+        bm: Arc<SftpProfile>,
         current_id: Option<Uuid>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1342,9 +1342,9 @@ impl MySftpApp {
                 bm.effective_port()
             )
         };
-        let bm_click = bm.clone();
-        let bm_edit = bm.clone();
-        let bm_id = bm.id;
+        let bm_click = Arc::clone(&bm);
+        let bm_edit = bm;
+        let bm_id = bm_edit.id;
         div()
             .id(SharedString::from(format!("bm-{bm_id}")))
             .px(px(10.))
@@ -1360,7 +1360,7 @@ impl MySftpApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    this.connect_profile(bm_click.clone(), cx);
+                    this.connect_profile((*bm_click).clone(), cx);
                 }),
             )
             .flex()
@@ -3774,13 +3774,32 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_ranges_survive_jumps_between_list_ends() {
+        use BookmarkCategory::*;
+        let groups = [(Sftp, 1000), (S3, 1), (SshConfig, 1000)];
+        for row in [2003, 0, 1003, 1001, 1000, 1002, 1, 2003] {
+            let (category, count, index) = bookmark_row(&groups, row).unwrap();
+            let start = match category {
+                Sftp => 0,
+                S3 => 1001,
+                SshConfig => 1003,
+                All => unreachable!(),
+            };
+            assert_eq!(index, (row - start).checked_sub(1));
+            assert!(index.is_none_or(|i| i < count));
+        }
+        assert_eq!(bookmark_row(&groups, 2003), Some((SshConfig, 1000, Some(999))));
+        assert_eq!(bookmark_row(&groups, 2004), None);
+    }
+
+    #[test]
     fn partition_bookmarks_splits_sftp_and_s3() {
         let mut sftp = SftpProfile::new("web.example.com");
         sftp.nickname = "Web".into();
         let mut s3 = SftpProfile::new_s3("s3.amazonaws.com");
         s3.nickname = "Assets".into();
         let groups = BookmarkGroups::from(vec![sftp.clone(), s3.clone()]);
-        assert_eq!(groups.sftp, vec![sftp]);
-        assert_eq!(groups.s3, vec![s3]);
+        assert_eq!(*groups.sftp[0], sftp);
+        assert_eq!(*groups.s3[0], s3);
     }
 }
