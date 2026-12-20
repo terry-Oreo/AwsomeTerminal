@@ -17,6 +17,7 @@ use layout::{Divider, Layout};
 use restore::Remote;
 mod history;
 mod input;
+mod line_edit;
 mod paint;
 mod resources;
 mod session;

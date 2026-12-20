@@ -135,7 +135,12 @@ impl Pane {
             cell_height: f32::from(cell.height) as u16,
         });
         let term = self.session.term.lock();
-        let screen = term.renderable_content();
+        let mut screen = term.renderable_content();
+        if screen.selection.is_some()
+            && let Some(caret) = self.session.editor.caret(&term)
+        {
+            screen.cursor.point = caret;
+        }
         let vi_mode = screen.mode.contains(TermMode::VI);
         let scheme = look.colors();
         let cursor_accent = if vi_mode {

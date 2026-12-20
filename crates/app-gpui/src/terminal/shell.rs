@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const EDIT_HOOK: &str = include_str!("line-edit.sh");
 const SSH_HOOK: &str = include_str!("ssh-hook.sh");
 const COMMON: &str = r#"_ms_emit() { local x; x=$(printf '%s' "$2" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;OreoTerm/%s/%s\007' "$1" "$x"; }"#;
 const ZSH: &str = r#"_ms_before() { [[ "$1" == ' '* ]] || _ms_emit cmd "$1"; }; _ms_prompt() { local rc=$?; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; autoload -Uz add-zsh-hook; add-zsh-hook preexec _ms_before; add-zsh-hook precmd _ms_prompt"#;
@@ -35,27 +36,39 @@ pub fn local_hostname() -> &'static str {
     })
 }
 pub fn launch(ssh: Option<&[String]>, cwd: Option<PathBuf>) -> io::Result<Launch> {
-    let mut env = HashMap::from([
-        ("TERM".into(), "xterm-256color".into()),
-        ("COLORTERM".into(), "truecolor".into()),
-        ("TERM_PROGRAM".into(), "OreoTerm".into()),
-    ]);
     if let Some(args) = ssh {
         return Ok(Launch {
             program: "/usr/bin/ssh".into(),
             args: args.to_vec(),
             cwd: dirs::home_dir(),
-            env,
+            env: terminal_env(),
         });
     }
     let program = std::env::var("SHELL")
         .ok()
         .filter(|s| s.starts_with('/'))
         .unwrap_or_else(|| "/bin/zsh".into());
+    local_launch(program, cwd)
+}
+
+fn terminal_env() -> HashMap<String, String> {
+    HashMap::from([
+        ("TERM".into(), "xterm-256color".into()),
+        ("COLORTERM".into(), "truecolor".into()),
+        ("TERM_PROGRAM".into(), "OreoTerm".into()),
+    ])
+}
+
+pub(super) fn local_launch(program: String, cwd: Option<PathBuf>) -> io::Result<Launch> {
+    let mut env = terminal_env();
     let mut args = vec!["-l".into()];
     let dir = super::Preferences::path().with_file_name("shell-v1");
     let shell = program.rsplit('/').next().unwrap();
     if matches!(shell, "zsh" | "bash") {
+        env.insert(
+            "OREOTERM_EDIT_TOKEN".into(),
+            uuid::Uuid::new_v4().simple().to_string(),
+        );
         fs::create_dir_all(&dir)?;
         let write = |name: &str, content: String| -> io::Result<()> {
             let path = dir.join(name);
@@ -70,7 +83,7 @@ pub fn launch(ssh: Option<&[String]>, cwd: Option<PathBuf>) -> io::Result<Launch
             // Keep normal login startup files, including a custom ZDOTDIR.
             for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
                 let tail = if name == ".zlogin" {
-                    format!("{COMMON}\n{ZSH}\n{SSH_HOOK}")
+                    format!("{COMMON}\n{ZSH}\n{SSH_HOOK}\n{EDIT_HOOK}")
                 } else {
                     "_MS_DOT=$ZDOTDIR; ZDOTDIR=$_MS_HOOK".into()
                 };
@@ -97,6 +110,7 @@ for f in ~/.bash_profile ~/.bash_login ~/.profile; do if [[ -r "$f" ]]; then sou
 {COMMON}
 {BASH}
 {SSH_HOOK}
+{EDIT_HOOK}
 "#
                 ),
             )?;

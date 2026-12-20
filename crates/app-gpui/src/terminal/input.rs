@@ -436,6 +436,24 @@ impl Workspace {
             w.prevent_default();
             return;
         }
+        if !self.show_files
+            && self.marked.is_empty()
+            && !m.control
+            && !(m.platform && m.alt)
+            && matches!(key, "left" | "right")
+            && (!m.platform || self.prefs.shortcuts.action(ks, false).is_none())
+            && let Some(pane) = self.current()
+            && pane.active_remote().is_none()
+            && !pane.exited
+            && pane
+                .session
+                .arrow(key == "right", m.platform, m.alt, m.shift)
+        {
+            cx.notify();
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         if m.platform {
             let action = if let Some(action) = self.prefs.shortcuts.action(ks, self.show_files) {
                 action
@@ -609,7 +627,16 @@ impl Workspace {
             3 => SelectionType::Lines,
             _ => SelectionType::Simple,
         };
-        p.session.term.lock().selection = Some(Selection::new(kind, point, side));
+        {
+            let mut term = p.session.term.lock();
+            if !p.session.editor.select(
+                &mut term,
+                point,
+                e.click_count == 2 && p.active_remote().is_none() && !p.exited,
+            ) {
+                term.selection = Some(Selection::new(kind, point, side));
+            }
+        }
         self.checkpoint(w);
         cx.notify();
     }

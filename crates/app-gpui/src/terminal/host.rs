@@ -140,6 +140,7 @@ fn watch(fd: i32, events: i16) -> libc::pollfd {
 enum ClientMsg {
     Close,
     Input(Vec<u8>),
+    Edit(Vec<u8>, Vec<u8>),
     Resize(WindowSize),
     Keep(bool),
 }
@@ -149,6 +150,16 @@ fn read_client_msg(c: &mut impl Read) -> io::Result<ClientMsg> {
     c.read_exact(&mut kind)?;
     match kind[0] {
         0 => Ok(ClientMsg::Close),
+        5 => {
+            let mut sizes = [0; 4];
+            c.read_exact(&mut sizes)?;
+            let [a, b, c1, d] = sizes;
+            let mut edit = vec![0; u16::from_be_bytes([a, b]) as usize];
+            let mut fallback = vec![0; u16::from_be_bytes([c1, d]) as usize];
+            c.read_exact(&mut edit)?;
+            c.read_exact(&mut fallback)?;
+            Ok(ClientMsg::Edit(edit, fallback))
+        }
         1 => {
             let mut n = [0; 2];
             c.read_exact(&mut n)?;
@@ -225,6 +236,18 @@ pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<(
                 }
                 Ok(ClientMsg::Close) => break,
                 Ok(ClientMsg::Input(bytes)) => pending.extend(bytes),
+                Ok(ClientMsg::Edit(edit, fallback)) => {
+                    // A foreground job or canonical-mode read owns the tty now.
+                    // Never send it synthesized line editor operations.
+                    let fd = pty.file().as_raw_fd();
+                    let mut attrs = std::mem::MaybeUninit::uninit();
+                    let editing = unsafe {
+                        libc::tcgetpgrp(fd) == pty.child().id() as libc::pid_t
+                            && libc::tcgetattr(fd, attrs.as_mut_ptr()) == 0
+                            && attrs.assume_init().c_lflag & (libc::ICANON | libc::ECHO) == 0
+                    };
+                    pending.extend(if editing { edit } else { fallback });
+                }
                 Ok(ClientMsg::Resize(size)) => pty.on_resize(size),
                 Ok(ClientMsg::Keep(value)) => {
                     keep = value;

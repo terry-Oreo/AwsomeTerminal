@@ -209,6 +209,15 @@ Host target
 
 if __name__ == "__main__":
     with lab() as (d, cfg, ports):
+        if "--editing" in sys.argv:
+            sp.run(
+                ["cargo", "test", "--locked", "-p", "app-gpui", "--bin", "app-gpui",
+                 "ssh_keeps_original_keys", "--", "--ignored"],
+                env={**os.environ, "OREOTERM_TEST_SSH_CONFIG": str(cfg)},
+                check=True,
+                timeout=120,
+            )
+            sys.exit(0)
         if "--tunnels" in sys.argv:
             tunnels(cfg)
             sys.exit(0)

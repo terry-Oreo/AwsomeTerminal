@@ -1,4 +1,5 @@
 use super::host::{self, Launch};
+use super::line_edit::Editor;
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
@@ -22,9 +23,14 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 #[derive(Clone)]
-pub struct Listener(mpsc::UnboundedSender<Event>, Arc<AtomicBool>);
+pub struct Listener(mpsc::UnboundedSender<Event>, Arc<AtomicBool>, Arc<Editor>);
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
+        if let Event::Title(title) = &event
+            && self.2.marker(title)
+        {
+            return;
+        }
         if self.1.load(Ordering::Relaxed) && !matches!(event, Event::Title(_) | Event::ResetTitle) {
             return;
         }
@@ -60,6 +66,7 @@ impl Dimensions for GridSize {
 }
 
 pub struct Session {
+    pub(super) editor: Arc<Editor>,
     pub term: Arc<FairMutex<Term<Listener>>>,
     tx: std::sync::mpsc::Sender<Vec<u8>>,
     pub id: Uuid,
@@ -82,6 +89,7 @@ fn advance_and_track_scroll(
     term: &mut Term<Listener>,
     bytes: &[u8],
     scrolled: &AtomicI64,
+    editor: &Editor,
 ) {
     let track = !term.mode().contains(TermMode::ALT_SCREEN);
     let before_hist = if track { term.grid().history_size() } else { 0 };
@@ -90,7 +98,18 @@ fn advance_and_track_scroll(
     } else {
         None
     };
-    parser.advance(term, bytes);
+    // Sample the exact grid position at the marker, even when the first
+    // typed characters arrive in the same read as the prompt.
+    if !bytes.contains(&7) {
+        parser.advance(term, bytes);
+    } else {
+        for chunk in bytes.split_inclusive(|b| *b == 7) {
+            parser.advance(term, chunk);
+            if chunk.last() == Some(&7) {
+                editor.after_bell(term);
+            }
+        }
+    }
     if !track || term.mode().contains(TermMode::ALT_SCREEN) {
         return;
     }
@@ -123,20 +142,37 @@ impl Session {
         } else {
             host::launch(&launch)?
         };
-        Self::connect(id, stream, keep, scrollback)
+        let token = launch
+            .env
+            .get("OREOTERM_EDIT_TOKEN")
+            .cloned()
+            .filter(|_| restore.is_none());
+        Self::connect_editor(id, stream, keep, scrollback, token)
     }
 
+    #[cfg(test)]
     pub(super) fn connect(
+        id: Uuid,
+        stream: UnixStream,
+        keep: bool,
+        scrollback: usize,
+    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+        Self::connect_editor(id, stream, keep, scrollback, None)
+    }
+
+    pub(super) fn connect_editor(
         id: Uuid,
         mut stream: UnixStream,
         keep: bool,
         scrollback: usize,
+        token: Option<String>,
     ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+        let editor = Arc::new(Editor::new(token));
         let size = host::DEFAULT_SIZE;
         let (send, rx) = mpsc::unbounded_channel();
         let replaying = Arc::new(AtomicBool::new(true));
         let scrolled = Arc::new(AtomicI64::new(0));
-        let listener = Listener(send.clone(), replaying.clone());
+        let listener = Listener(send.clone(), replaying.clone(), editor.clone());
         let config = Config {
             scrolling_history: scrollback.clamp(1_000, 200_000),
             ..Default::default()
@@ -145,6 +181,7 @@ impl Session {
         let (tx, messages) = std::sync::mpsc::channel::<Vec<u8>>();
         let mut writer = stream.try_clone()?;
         let grid = term.clone();
+        let markers = editor.clone();
         let scroll_counter = scrolled.clone();
         std::thread::spawn(move || {
             for message in messages {
@@ -160,7 +197,13 @@ impl Session {
                 let _ = send.send(Event::Exit);
                 return;
             };
-            parser.advance(&mut *grid.lock(), &data);
+            advance_and_track_scroll(
+                &mut parser,
+                &mut grid.lock(),
+                &data,
+                &AtomicI64::new(0),
+                &markers,
+            );
             replaying.store(false, Ordering::Relaxed);
             let _ = send.send(Event::Wakeup);
             let mut buf = [0; 32768];
@@ -173,6 +216,7 @@ impl Session {
                     &mut *grid.lock(),
                     &buf[..n],
                     &scroll_counter,
+                    &markers,
                 );
                 if send.send(Event::Wakeup).is_err() {
                     break;
@@ -181,6 +225,7 @@ impl Session {
             let _ = send.send(Event::Exit);
         });
         let session = Self {
+            editor,
             term,
             tx,
             size,
@@ -227,7 +272,11 @@ impl Session {
             return;
         }
         self.size = size;
-        self.term.lock().resize(GridSize(size));
+        {
+            let mut term = self.term.lock();
+            term.resize(GridSize(size));
+            self.editor.resized(&term);
+        }
         let mut msg = vec![2];
         for n in [
             size.num_lines,
@@ -248,6 +297,11 @@ impl Session {
     }
 
     pub(super) fn try_send_bytes(&self, text: &[u8]) -> std::io::Result<()> {
+        self.editor.reset();
+        self.write_input(text)
+    }
+
+    fn write_input(&self, text: &[u8]) -> std::io::Result<()> {
         for chunk in text.chunks(u16::MAX as usize) {
             let mut msg = vec![1];
             msg.extend((chunk.len() as u16).to_be_bytes());
@@ -258,18 +312,59 @@ impl Session {
     }
 
     pub fn input(&self, text: String) {
+        self.typed(&text, &text);
+    }
+
+    pub(super) fn arrow(&self, right: bool, cmd: bool, alt: bool, shift: bool) -> bool {
         let mut term = self.term.lock();
+        let Some(edit) = self.editor.arrow(&mut term, right, cmd, alt, shift) else {
+            return false;
+        };
+        if !edit.is_empty() {
+            let key = if right { "right" } else { "left" };
+            let fallback = if cmd {
+                None
+            } else {
+                special_key(
+                    key,
+                    false,
+                    shift,
+                    alt,
+                    term.mode().contains(TermMode::APP_CURSOR),
+                )
+            };
+            self.guarded(&edit, fallback.as_deref().unwrap_or_default());
+        }
+        true
+    }
+
+    fn guarded(&self, edit: &str, fallback: &str) {
+        let mut msg = vec![5];
+        msg.extend((edit.len() as u16).to_be_bytes());
+        msg.extend((fallback.len() as u16).to_be_bytes());
+        msg.extend(edit.as_bytes());
+        msg.extend(fallback.as_bytes());
+        let _ = self.tx.send(msg);
+    }
+
+    fn typed(&self, text: &str, wire: &str) {
+        let mut term = self.term.lock();
+        let edit = self.editor.input(&term, text, wire);
         term.selection = None;
         if term.grid().display_offset() > 0 {
             term.scroll_display(Scroll::Bottom);
         }
         drop(term);
-        self.send(text);
+        if let Some(bytes) = edit {
+            self.guarded(&bytes, wire);
+        } else {
+            let _ = self.write_input(wire.as_bytes());
+        }
     }
 
     pub fn paste(&self, text: &str) {
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        self.input(paste_text(text, bracketed));
+        self.typed(text, &paste_text(text, bracketed));
     }
 }
 
