@@ -142,7 +142,7 @@ impl BrowserState {
     }
 
     pub fn rebuild_indices(&mut self) {
-        let needle = self.filter.trim().to_lowercase();
+        let needle = pattern(&self.filter);
         let mut indices: Vec<usize> = self
             .entries
             .iter()
@@ -151,7 +151,7 @@ impl BrowserState {
                 if !self.show_hidden && e.name.starts_with('.') {
                     return false;
                 }
-                if !needle.is_empty() && !e.name.to_lowercase().contains(&needle) {
+                if !needle.as_ref().is_ok_and(|re| re.is_match(&e.name)) {
                     return false;
                 }
                 true
@@ -227,4 +227,23 @@ fn selection_follows_visible_order_and_never_survives_filter_or_navigation() {
     assert_eq!(b.selected.len(), 1);
     b.set_directory(RemotePath::new("/other"), vec![]);
     assert!(b.selected.is_empty());
+}
+
+pub fn pattern(input: &str) -> Result<regex::Regex, regex::Error> {
+    let input = input.trim();
+    if let Some(regex) = input.strip_prefix("re:") {
+        regex::Regex::new(regex)
+    } else {
+        regex::RegexBuilder::new(&regex::escape(input))
+            .case_insensitive(true)
+            .build()
+    }
+}
+
+#[test]
+fn plain_filter_is_literal_and_regex_is_opt_in() {
+    assert!(pattern("a.b").unwrap().is_match("A.B.pdf"));
+    assert!(!pattern("a.b").unwrap().is_match("a-b.pdf"));
+    assert!(pattern(r"re:^降雨.*\.csv$").unwrap().is_match("降雨01.csv"));
+    assert!(pattern("re:[").is_err());
 }

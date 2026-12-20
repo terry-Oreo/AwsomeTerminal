@@ -41,8 +41,10 @@ struct ContextMenuState {
 mod synchronize;
 mod relay;
 mod limits;
+mod search;
 
 enum ModalState {
+    Search(Vec<FileEntry>),
     Limits(limits::Limits),
     Sync(synchronize::Review),
     HostKey {
@@ -145,6 +147,7 @@ pub struct MySftpApp {
     window: gpui::AnyWindowHandle,
     focus_handle: FocusHandle,
     browser: BrowserState,
+    search: Option<tokio::task::AbortHandle>,
     drag_origin: Option<(Point<Pixels>, usize)>,
     quick_connect_input: Entity<TextInput>,
     filter_input: Entity<TextInput>,
@@ -187,10 +190,16 @@ impl MySftpApp {
 
         let filter_input = cx.new(|cx| {
             let weak_for_change = app_weak.clone();
-            TextInput::new("⌕  过滤当前目录…", cx).on_change(move |val, _window, cx| {
+            let search = app_weak.clone();
+            TextInput::new("⌕  过滤 · 回车递归 · re: 正则", cx).on_submit(move |val, _, cx| {
+                if let Some(ent) = search.upgrade() {
+                    ent.update(cx, |app, cx| app.search_tree(val, cx));
+                }
+            }).on_change(move |val, _window, cx| {
                 let f = val.to_string();
                 if let Some(ent) = weak_for_change.upgrade() {
                     ent.update(cx, |app, cx| {
+                        if let Some(task) = app.search.take() { task.abort(); }
                         app.browser.set_filter(f);
                         cx.notify();
                     });
@@ -206,6 +215,7 @@ impl MySftpApp {
             window: window.window_handle(),
             focus_handle,
             browser: BrowserState::new(),
+            search: None,
             drag_origin: None,
             quick_connect_input,
             filter_input,
@@ -2843,6 +2853,7 @@ impl MySftpApp {
     fn render_modal(&self, modal: &ModalState, cx: &mut Context<Self>) -> impl IntoElement {
         let card = match modal {
             ModalState::Limits(l) => l.render(cx),
+            ModalState::Search(entries) => Self::search_results(entries.len(), cx),
             ModalState::Sync(r) => r.render(cx),
             ModalState::HostKey { prompt, .. } => {
                 let is_changed = matches!(prompt.status, HostKeyStatus::Changed { .. });
@@ -3804,6 +3815,12 @@ impl Render for MySftpApp {
             .text_color(theme::text_primary())
             .font_family(".SystemUIFont")
             .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" && let Some(task) = s.search.take() {
+                    task.abort();
+                    s.set_status(tr("已取消"), false, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if !s.has_overlay() && s.focus_handle.is_focused(window) {
                     if e.keystroke.modifiers.platform && e.keystroke.key == "a" {
                         s.browser.select_all();

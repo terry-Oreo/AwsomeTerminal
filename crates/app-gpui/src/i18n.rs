@@ -213,7 +213,7 @@ fn english_label(label: &str) -> &str {
         "远端有冲突，已跳过自动覆盖" => "Remote file changed. Upload skipped.",
         "当前协议不支持远端 SSH 终端" => "This protocol does not support SSH terminals",
         "输入 sftp://user@host/path、s3://bucket 或 s3+http://host:9000..." => "Enter sftp://user@host/path, s3://bucket or s3+http://host:9000...",
-        "⌕  过滤当前目录…" => "⌕  Filter folder…",
+        "⌕  过滤 · 回车递归 · re: 正则" => "⌕ Filter · ↵ recursive · re: regex",
         "选择书签或输入 SFTP / S3 地址连接" => "Choose a bookmark or enter an SFTP or S3 address.",
         "等待认证" => "Awaiting authentication",
         "连接中…" => "Connecting…",
