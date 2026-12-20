@@ -103,16 +103,43 @@ cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignor
 
 Use **＋ New Connection** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **Bookmarks** opens a categorized popup for saved **SFTP** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Select a host to connect in the current tab, or press Esc to dismiss the popup.
 
-Use **Transfers** or ⌘J to toggle the floating panel manually. Starting a transfer leaves it hidden if it was hidden. It shows all running file transfers and up to 40 recent results across tabs. Hide the panel, switch to the terminal or close a transfer tab to leave started transfers running while the app remains open. Use **Cancel** on a running file to cancel its transfer. The window also shows **Mounts**. Concurrent GUI downloads targeting the same local name are rejected while the first download is active.
+Use **Transfers** or ⌘J to toggle the floating panel manually. Starting a transfer leaves it hidden if it was hidden. It shows all running file transfers and up to 40 recent results across tabs. Hide the panel, switch to the terminal or close a transfer tab to leave started transfers running while the app remains open. Use **Cancel** on a running file to cancel its transfer. The window also shows **Mounts**. Concurrent jobs cannot reserve the same local destination or its partial file.
+
+| Action | Usage |
+| --- | --- |
+| Select and manage files | ⌘-click toggles a row, Shift selects a range and ⌘A selects visible rows. Right-click to download, move, delete or change POSIX permissions where supported. Check the targets in the deletion prompt. |
+| Download and resolve conflicts | Drag selections to Finder or right-click to save as, choose a destination or set the default folder. Skip, keep both, resume or overwrite a conflicting file. The choice can apply to the remaining conflicts in this batch. |
+| Search and preview | Filter by name, press Return to search subfolders and Esc to stop. Prefix a regular expression with `re:`, for example `re:^report.*[.]csv$`. Press Space on one file to download a temporary copy for macOS Quick Look. |
+| Copy across tabs | Press ⌘C in the source tab and ⌘V in the destination folder of another connection. Keep the source connected. Copies pass through a local temporary folder one file at a time. Symlinks are unsupported. |
+| Synchronize folders | Right-click a folder, choose **Synchronize Folder…**, select upload, download or two-way sync and choose a local folder. Review and select changes before applying them. The GUI excludes deletions. |
+| Tune transfers | Right-click **Transfer Settings…** to control parallel files across tabs (default 4, range 1–32), upload and download rates in KiB/s (0 for unlimited) and optional SHA-256 verification. Verification requires remote checksum support. |
+| Recover files | Reconnect using the original bookmark, press ⌘J, choose **Retry** and verify both paths. Queued and interrupted files can be recovered. Each folder is queued as it is scanned. Unscanned subfolders and unsaved quick connections cannot be restored after restarting. |
 
 In an SFTP directory, **Terminal** opens a new tab with the system OpenSSH client. It starts a separate SSH connection and may prompt for authentication. S3 has no remote shell.
+
+### Additional connections and encrypted volumes
+
+Use [rclone](https://rclone.org/overview/) for WebDAV, FTP, FTPS, SMB and other cloud providers. Configure a remote with `rclone config` or run `target/OreoTerm.app/Contents/Helpers/rclone config` from the repository root if the helper is bundled. For a remote named `work`, enter `rclone://work/reports` in Quick Connect. Only include the remote name and path. rclone handles authentication and must be able to read its configuration without prompting. Resume, permission and rename support varies by backend.
+
+In a disconnected tab, select **Mounted Folder…** for an existing mount. **Cryptomator…** can launch the official app to create or unlock a vault. Return to OreoTerm to select the unlocked folder. Exports and temporary previews may leave plaintext outside the vault. Finish transfers, disconnect and lock the vault in Cryptomator.
+
+To bundle the helper, point `OREOTERM_RCLONE_DIST` at an extracted distribution containing `rclone` and `README.txt`, for example `OREOTERM_RCLONE_DIST=/path/to/rclone-dist ./scripts/build-macos.sh debug`. Rebuilding without the variable removes the bundled helper. At runtime OreoTerm checks the absolute path in `OREOTERM_RCLONE`, the bundled helper, `/opt/homebrew/bin/rclone` and `/usr/local/bin/rclone` in that order. Native SFTP and S3 work independently of rclone.
+
+The optional local integration tests use temporary directories and loopback servers. After bundling rclone, run the following from the repository root. Use a Python environment with pyftpdlib 2.2 and pyOpenSSL for explicit FTPS.
+
+```sh
+OREOTERM_TEST_PYTHON=/path/to/venv/bin/python \
+OREOTERM_RCLONE="$PWD/target/OreoTerm.app/Contents/Helpers/rclone" \
+cargo test -p proto-sftp --lib --locked rclone:: -- --include-ignored
+```
 
 ## Transfer behavior
 
 - Single-direction sync requires an existing source directory. Review a dry run before using `--delete`.
 - Before resuming a partial download or SFTP upload, OreoTerm reads back the existing prefix in chunks. This costs additional network traffic. A mismatched prefix or unsupported range read causes a fresh transfer.
 - A failed unmount keeps cached files for retry. If the app exits, check `~/Library/Caches/MySftp/vfs_cache/` for the affected mount and its `RECOVERY.txt` index. Copy the retained blobs to a safe location and compare them with the remote files before restoring. Recovery after exit is manual.
-- SFTP supports offset-based transfers. S3 supports ranged downloads. For uploads, `--resume` skips matching objects after checksum comparison and re-uploads changed objects in full. Interrupted multipart upload IDs are not persisted.
+- Large S3 downloads can fetch ranges in parallel. Multipart uploads save checkpoints under `~/Library/Caches/MySftp/s3-uploads/`. A retry checks local parts and reuses valid uploaded parts after interruption. Explicit cancellation attempts to abort the multipart upload.
+- Right-click an S3 object to copy a temporary SigV4 download link (15 minutes, 1 hour or 24 hours). Share only with authorized recipients. **Object Properties and Versions…** can update metadata and storage class or copy an older version back. Availability depends on the server and permissions. Copies may incur charges and affect object properties.
 - S3 directory moves copy a snapshot of keys before deleting those keys. Moves are not atomic. Avoid concurrent writes to the same keys during a move.
 - Run `cargo test --workspace --locked` with loopback sockets, PTYs, and local NFS mounting available for integration tests.
 
