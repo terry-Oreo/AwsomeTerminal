@@ -176,7 +176,7 @@ impl MySftpApp {
         let quick_connect_input = cx.new(|cx| {
             let weak_for_submit = app_weak.clone();
             TextInput::new(
-                "输入 sftp://user@host/path、s3://bucket 或 s3+http://host:9000...",
+                "sftp://user@host  ·  s3://bucket  ·  rclone://remote",
                 cx,
             )
             .address()
@@ -387,6 +387,49 @@ impl MySftpApp {
         cx.notify();
     }
 
+    fn open_external(&mut self, name: String, mounted: Option<PathBuf>, root: RemotePath, cx: &mut Context<Self>) {
+        if self.connecting { return; }
+        let label = mounted.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| format!("rclone://{name}"));
+        let connection = self.bridge.new_connection(&label, None);
+        Self::spawn_interaction_listener(self.window, label.clone(), connection.take_interaction_rx().unwrap(), cx);
+        self.connecting = true;
+        self.set_status(tf!("正在连接 {label}…", "Connecting to {label}…"), false, cx);
+        cx.spawn(async move |this, cx| {
+            let bridge = connection.clone();
+            let dir = root.clone();
+            let result = connection.rt.spawn(async move { bridge.connect_external(name, mounted, &dir).await }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.connecting = false;
+                match result {
+                    Ok(Ok(entries)) => {
+                        s.navigation += 1;
+                        s.context_menu = None;
+                        s.modal = None;
+                        s.bridge = connection;
+                        s.connected_label = Some(label.clone());
+                        s.browser.set_directory(root, entries);
+                        s.quick_connect_input.update(cx, |input, cx| input.connected(Some(label.clone()), cx));
+                        s.set_status(label, false, cx);
+                    }
+                    Ok(Err(e)) => s.set_status(e.to_string(), true, cx),
+                    Err(e) => s.set_status(e.to_string(), true, cx),
+                }
+            });
+        }).detach();
+    }
+
+    fn pick_volume(&mut self, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false, directories: true, multiple: false,
+            prompt: Some(tf!("打开已挂载的目录", "Open Mounted Folder").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = picker.await && let Some(path) = paths.pop() {
+                let _ = this.update(cx, |s, cx| s.open_external(String::new(), Some(path), RemotePath::root(), cx));
+            }
+        }).detach();
+    }
+
     fn connect_from_uri(&mut self, raw: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -395,6 +438,15 @@ impl MySftpApp {
                 return;
             }
             self.set_status(tr("请输入目标主机或 sftp:// / s3:// URI"), true, cx);
+            return;
+        }
+        if let Some(address) = trimmed.strip_prefix("rclone://") {
+            let (name, path) = address.split_once('/').unwrap_or((address, ""));
+            if let Err(e) = proto_sftp::rclone::remote_name(name) {
+                self.set_status(e.to_string(), true, cx);
+                return;
+            }
+            self.open_external(name.into(), None, RemotePath::root().join(path), cx);
             return;
         }
         if trimmed.starts_with("s3://")
@@ -1110,6 +1162,10 @@ impl MySftpApp {
                             s.toggle_bookmarks(cx);
                         }),
                     ))
+                    .when(!connected, |el| el.child(small_btn(
+                        "open-volume", tf!("挂载卷…","Mounted Folder…"),
+                        cx.listener(|s, _, _, cx| s.pick_volume(cx)),
+                    )))
                     .child(action_btn(
                         "btn-connect",
                         if self.connecting {
@@ -2610,7 +2666,7 @@ impl MySftpApp {
                             cx.notify();
                         }),
                     ))
-                    .child(menu_item(
+                    .when(caps.contains(Capabilities::SERVER_COPY), |d| d.child(menu_item(
                         "ctx-srvcp-dir",
                         tr("服务端复制"),
                         None,
@@ -2627,7 +2683,7 @@ impl MySftpApp {
                             });
                             cx.notify();
                         }),
-                    ))
+                    )))
                     .child(menu_item(
                         "ctx-copy-path-dir",
                         tr("复制远程路径"),
@@ -2763,7 +2819,7 @@ impl MySftpApp {
                             cx.notify();
                         }),
                     ))
-                    .child(menu_item(
+                    .when(caps.contains(Capabilities::SERVER_COPY), |d| d.child(menu_item(
                         "ctx-srvcp-file",
                         tr("服务端复制"),
                         None,
@@ -2780,7 +2836,7 @@ impl MySftpApp {
                             });
                             cx.notify();
                         }),
-                    ))
+                    )))
                     .child(menu_item(
                         "ctx-copy-path-file",
                         tr("复制远程路径"),

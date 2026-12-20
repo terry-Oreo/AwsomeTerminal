@@ -209,7 +209,7 @@ pub struct BackendBridge {
     downloads: Arc<Downloads>,
     connections: Arc<Mutex<HashMap<Uuid, std::sync::Weak<BackendBridge>>>>,
     pub s3: std::sync::OnceLock<Arc<proto_s3::S3SessionHandle>>,
-    active_session: Mutex<Option<(SftpProfile, Arc<dyn ProtocolSession>)>>,
+    active_session: Mutex<Option<(Option<SftpProfile>, Arc<dyn ProtocolSession>)>>,
     mounts: Arc<Mutex<HashMap<Uuid, LazyFolderMount>>>,
     editor_watches: Arc<Mutex<HashMap<Uuid, (EditorWatchInfo, CancellationToken)>>>,
 }
@@ -361,7 +361,7 @@ impl BackendBridge {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(p, _)| p.clone())
+            .and_then(|(p, _)| p.clone())
     }
 
     pub fn current_session(&self) -> Option<Arc<dyn ProtocolSession>> {
@@ -393,6 +393,16 @@ impl BackendBridge {
             profile.username.as_deref().unwrap_or(""),
         );
         cred_store.set_password(&key, secret.trim())
+    }
+
+    pub async fn connect_external(&self, name: String, mounted: Option<PathBuf>, root: &RemotePath) -> CoreResult<Vec<FileEntry>> {
+        let session = match mounted {
+            Some(path) => proto_sftp::rclone::mounted(&path).await?,
+            None => proto_sftp::rclone::connect(&name).await?,
+        };
+        let entries = session.list(root).await?;
+        *self.active_session.lock().unwrap() = Some((None, Arc::new(session)));
+        Ok(entries)
     }
 
     pub async fn connect_async(
@@ -432,7 +442,7 @@ impl BackendBridge {
             &initial_dir,
         );
         let id = profile.id;
-        *self.active_session.lock().unwrap() = Some((profile, sess));
+        *self.active_session.lock().unwrap() = Some((Some(profile), sess));
         let mut connections = self.connections.lock().unwrap();
         connections.retain(|_, weak| weak.strong_count() > 0);
         connections.insert(id, Arc::downgrade(self));
@@ -446,7 +456,7 @@ impl BackendBridge {
     pub async fn retry_file(&self, record: core_model::TransferRecord) -> CoreResult<()> {
         let (profile, session) = self.active_session.lock().unwrap().clone()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
-        if Some(profile.id) != record.bookmark_id || !record.local_path.is_absolute() {
+        if record.bookmark_id.is_none() || profile.map(|p| p.id) != record.bookmark_id || !record.local_path.is_absolute() {
             return Err(CoreError::InvalidPath(record.local_path.display().to_string()));
         }
         let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Resume, ..Default::default() };

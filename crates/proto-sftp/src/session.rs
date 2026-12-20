@@ -40,7 +40,8 @@ struct ServerExtensions {
 
 /// Live SFTP session wrapping a shared `SshConnection` and a `RawSftpSession`.
 pub struct SftpSessionHandle {
-    conn: Arc<SshConnection>,
+    conn: Option<Arc<SshConnection>>,
+    serial: tokio::sync::Mutex<()>,
     raw: Arc<RawSftpSession>,
     exts: ServerExtensions,
     caps: Capabilities,
@@ -103,7 +104,8 @@ impl SftpSessionHandle {
         }
 
         Ok(Self {
-            conn,
+            conn: Some(conn),
+            serial: Default::default(),
             raw: Arc::new(raw),
             exts: ServerExtensions {
                 posix_rename,
@@ -117,14 +119,30 @@ impl SftpSessionHandle {
         })
     }
 
-    pub fn connection(&self) -> &Arc<SshConnection> {
-        &self.conn
+    pub(crate) async fn stdio(cmd: tokio::process::Command) -> CoreResult<Self> {
+        let raw = RawSftpSession::new(crate::transport::ProxyCommandStream::stdio(cmd)?);
+        raw.set_timeout(60);
+        raw.init().await.map_err(map_sftp_error)?;
+        Ok(Self {
+            conn: None,
+            serial: Default::default(),
+            raw: Arc::new(raw),
+            exts: ServerExtensions {
+                posix_rename: false, hardlink: false, statvfs: false, fsync: false,
+                expand_path: false, limits: Limits::default(),
+            },
+            caps: Capabilities::LIST | Capabilities::READ | Capabilities::WRITE | Capabilities::FIND,
+        })
+    }
+
+    pub fn connection(&self) -> CoreResult<&Arc<SshConnection>> {
+        self.conn.as_ref().ok_or_else(|| CoreError::Unsupported("SSH command channel unavailable".into()))
     }
 
     fn tuning(&self) -> TransferTuning {
         TransferTuning {
-            pipeline_depth: self.conn.config.pipeline_depth,
-            chunk_size: self.conn.config.chunk_size,
+            pipeline_depth: self.conn.as_ref().map_or(1, |c| c.config.pipeline_depth),
+            chunk_size: self.conn.as_ref().map_or(32768, |c| c.config.chunk_size),
             supports_fsync: self.exts.fsync,
             limits: self.exts.limits,
         }
@@ -133,7 +151,8 @@ impl SftpSessionHandle {
     /// Opens a dedicated multiplexed SFTP channel for bulk transfer when the server allows it,
     /// falling back to `self.raw` if channel opening fails.
     async fn open_transfer_channel(&self) -> (Arc<RawSftpSession>, bool) {
-        match self.conn.open_sftp_raw().await {
+        let Some(conn) = &self.conn else { return (self.raw.clone(), false) };
+        match conn.open_sftp_raw().await {
             Ok((raw, _)) => (Arc::new(raw), true),
             Err(_) => (Arc::clone(&self.raw), false),
         }
@@ -147,7 +166,7 @@ impl ProtocolSession for SftpSessionHandle {
     }
 
     fn is_alive(&self) -> bool {
-        self.conn.is_alive()
+        self.conn.as_ref().is_none_or(|c| c.is_alive())
     }
 
     async fn home_dir(&self) -> CoreResult<RemotePath> {
@@ -199,7 +218,7 @@ impl ProtocolSession for SftpSessionHandle {
         let (tx, rx) = mpsc::channel(8);
         let raw = Arc::clone(&self.raw);
         let base_path = path.clone();
-        let follow_links = self.conn.config.follow_symlinks;
+        let follow_links = self.conn.as_ref().is_some_and(|c| c.config.follow_symlinks);
 
         tokio::spawn(async move {
             let mut buf = Vec::with_capacity(batch_size);
@@ -457,7 +476,7 @@ impl ProtocolSession for SftpSessionHandle {
                 }));
             }
         }
-        quota_df_fallback(&self.conn, path).await
+        quota_df_fallback(self.connection()?, path).await
     }
 
     async fn read_range(&self, path: &RemotePath, offset: u64, len: usize) -> CoreResult<Bytes> {
@@ -473,6 +492,7 @@ impl ProtocolSession for SftpSessionHandle {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<u64> {
+        let _guard = if self.conn.is_none() { Some(self.serial.lock().await) } else { None };
         let (chan, dedicated) = self.open_transfer_channel().await;
         let res = pipelined_download(
             chan.clone(),
@@ -501,6 +521,7 @@ impl ProtocolSession for SftpSessionHandle {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<u64> {
+        let _guard = if self.conn.is_none() { Some(self.serial.lock().await) } else { None };
         let (chan, dedicated) = self.open_transfer_channel().await;
         let res = pipelined_upload(
             chan.clone(),
@@ -526,7 +547,7 @@ impl ProtocolSession for SftpSessionHandle {
         dst: &RemotePath,
         recursive: bool,
     ) -> CoreResult<()> {
-        server_copy_exec(&self.conn, src, dst, recursive).await
+        server_copy_exec(self.connection()?, src, dst, recursive).await
     }
 
     async fn compress(
@@ -535,30 +556,43 @@ impl ProtocolSession for SftpSessionHandle {
         archive: &RemotePath,
         format: ArchiveFormat,
     ) -> CoreResult<()> {
-        compress_exec(&self.conn, sources, archive, format).await
+        compress_exec(self.connection()?, sources, archive, format).await
     }
 
     async fn uncompress(&self, archive: &RemotePath, dest_dir: &RemotePath) -> CoreResult<()> {
-        uncompress_exec(&self.conn, archive, dest_dir).await
+        uncompress_exec(self.connection()?, archive, dest_dir).await
     }
 
     async fn checksum(&self, path: &RemotePath, algo: ChecksumAlgo) -> CoreResult<String> {
-        checksum_exec(&self.conn, path, algo).await
+        if self.conn.is_none() && algo == ChecksumAlgo::Sha256 {
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            let mut offset = 0;
+            loop {
+                let chunk = self.read_range(path, offset, 1024 * 1024).await?;
+                if chunk.is_empty() { break; }
+                offset += chunk.len() as u64;
+                digest.update(chunk);
+            }
+            return Ok(hex::encode(digest.finalize()));
+        }
+        checksum_exec(self.connection()?, path, algo).await
     }
 
     async fn find(&self, root: &RemotePath, query: &FindQuery) -> CoreResult<Vec<FileEntry>> {
         // Pure SFTP walk works universally (even on ForceCommand internal-sftp servers where exec is disabled)
         // and yields full FileEntry metadata directly.
         let _ = attrs_to_metadata; // ensure helper remains linked
-        find_sftp_walk(&self.raw, root, query, self.conn.config.follow_symlinks).await
+        find_sftp_walk(&self.raw, root, query, self.conn.as_ref().is_some_and(|c| c.config.follow_symlinks)).await
     }
 
     async fn exec_command(&self, cmd: &str) -> CoreResult<CommandOutput> {
-        self.conn.exec_command(cmd).await
+        self.connection()?.exec_command(cmd).await
     }
 
     fn open_terminal_args(&self, path: &RemotePath) -> Vec<String> {
-        let cfg = &self.conn.config;
+        let Some(conn) = &self.conn else { return vec![] };
+        let cfg = &conn.config;
         let remote_cmd = format!("cd {} && exec $SHELL -l", path.shell_quote());
         let mut args = vec![
             "-t".to_string(),

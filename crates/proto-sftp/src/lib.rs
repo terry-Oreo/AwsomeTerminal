@@ -1,3 +1,4 @@
+pub mod rclone;
 pub mod auth;
 pub mod error_map;
 pub mod key_loader;

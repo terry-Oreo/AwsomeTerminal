@@ -68,6 +68,18 @@ pub struct ProxyCommandStream {
     child: Child,
 }
 
+impl ProxyCommandStream {
+    pub(crate) fn stdio(mut cmd: Command) -> CoreResult<Self> {
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped())
+            .stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+        Ok(Self {
+            stdin: child.stdin.take().expect("piped stdin"),
+            stdout: child.stdout.take().expect("piped stdout"),
+            child,
+        })
+    }
+}
+
 impl AsyncRead for ProxyCommandStream {
     fn poll_read(
         mut self: Pin<&mut Self>,

@@ -40,6 +40,15 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$bundle/Contents/Info.plist"
+# Optional verified release directory. Do not download tools at build time.
+if [ -n "${OREOTERM_RCLONE_DIST:-}" ]; then
+    mkdir -p "$bundle/Contents/Helpers"
+    cp "$OREOTERM_RCLONE_DIST/rclone" "$bundle/Contents/Helpers/rclone"
+    cp "$OREOTERM_RCLONE_DIST/README.txt" "$bundle/Contents/Resources/rclone-README.txt"
+    codesign --force --sign - "$bundle/Contents/Helpers/rclone"
+else
+    rm -f "$bundle/Contents/Helpers/rclone" "$bundle/Contents/Resources/rclone-README.txt"
+fi
 codesign --force --sign - "$bundle"
 codesign --verify "$bundle"
 echo "$bundle"
