@@ -38,7 +38,10 @@ struct ContextMenuState {
     target: ContextTarget,
 }
 
+mod synchronize;
+
 enum ModalState {
+    Sync(synchronize::Review),
     HostKey {
         prompt: HostKeyPrompt,
         reply: Option<oneshot::Sender<HostKeyDecision>>,
@@ -2417,6 +2420,15 @@ impl MySftpApp {
         panel = panel.child(menu_item("download-default", tf!("设置默认下载目录…","Set Download Folder…"),
             None, cx.listener(|s, _, _, cx| s.choose_download(Vec::new(), cx)))).child(menu_divider());
 
+        let sync_dir = match &menu.target {
+            ContextTarget::CurrentDir => Some(self.browser.current_dir.clone()),
+            ContextTarget::Entry(e) if self.browser.selected.len() == 1 && e.kind == FileKind::Directory => Some(e.path.clone()),
+            _ => None,
+        };
+        if let Some(dir) = sync_dir {
+            panel = panel.child(menu_item("sync-folder", tf!("同步目录…","Synchronize Folder…"), None,
+                cx.listener(move |s, _, w, cx| s.sync_folder(dir.clone(), w, cx))));
+        }
         match &menu.target {
             ContextTarget::Entry(_) if self.browser.selected.len() > 1 => {
                 let count = self.browser.selected.len();
@@ -2813,6 +2825,7 @@ impl MySftpApp {
 
     fn render_modal(&self, modal: &ModalState, cx: &mut Context<Self>) -> impl IntoElement {
         let card = match modal {
+            ModalState::Sync(r) => r.render(cx),
             ModalState::HostKey { prompt, .. } => {
                 let is_changed = matches!(prompt.status, HostKeyStatus::Changed { .. });
                 let title = if is_changed {
