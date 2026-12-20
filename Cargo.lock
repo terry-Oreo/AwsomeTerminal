@@ -1104,6 +1104,7 @@ dependencies = [
  "core-model",
  "core-proto",
  "core-store",
+ "futures",
  "hex",
  "md-5 0.10.6",
  "notify",

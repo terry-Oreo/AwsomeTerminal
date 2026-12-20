@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+futures.workspace = true
 chrono.workspace = true
 core-model.workspace = true
 core-proto.workspace = true

@@ -56,6 +56,7 @@ pub enum GuiInteractionRequest {
 }
 
 pub struct GuiInteractionHandler {
+    conflict_lock: tokio::sync::Mutex<()>,
     tx: mpsc::UnboundedSender<GuiInteractionRequest>,
 }
 
@@ -117,6 +118,7 @@ impl InteractionHandler for GuiInteractionHandler {
     }
 
     async fn resolve_conflict(&self, ctx: ConflictContext) -> CoreResult<ConflictResolution> {
+        let _guard = self.conflict_lock.lock().await;
         let (upload, previous) = crate::conflicts::current().ok_or(CoreError::Cancelled)?;
         if let Some(choice) = previous {
             return Ok(choice);
@@ -125,7 +127,7 @@ impl InteractionHandler for GuiInteractionHandler {
         self.tx.send(GuiInteractionRequest::Conflict { ctx, upload, reply })
             .map_err(|_| CoreError::Cancelled)?;
         let (choice, all) = rx.await.map_err(|_| CoreError::Cancelled)?;
-        if all {
+        if all || choice == ConflictResolution::Cancel {
             crate::conflicts::remember(choice);
         }
         Ok(choice)
@@ -223,13 +225,20 @@ impl BackendBridge {
         let db_path = default_db_path();
         let store = Arc::new(AppStore::open(&db_path)?);
         let (tx, rx) = mpsc::unbounded_channel();
-        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { tx });
+        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { tx, conflict_lock: Default::default() });
         let pool = Arc::new(SftpPool::default());
         let manager = Arc::new(TransferManager::new(
             4,
             Some(Arc::clone(&store)),
             Arc::clone(&interaction),
         ));
+        if let Ok(data) = std::fs::read(default_db_path().with_file_name("transfers.json"))
+            && let Ok((concurrency, upload_bps, download_bps, verify)) = serde_json::from_slice(&data)
+        {
+            let _ = manager.configure(core_transfer::manager::TransferLimits {
+                concurrency, upload_bps, download_bps, verify,
+            });
+        }
         let editors = detect_local_editors();
 
         Ok(Arc::new(Self {
@@ -251,7 +260,7 @@ impl BackendBridge {
     /// Never retarget a session referenced by an in-flight file operation.
     pub fn new_connection(&self, label: &str, bookmark: Option<Uuid>) -> Arc<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { tx });
+        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { tx, conflict_lock: Default::default() });
         Arc::new(Self {
             rt: self.rt.clone(),
             store: self.store.clone(),

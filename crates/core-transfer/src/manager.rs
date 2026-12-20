@@ -26,10 +26,21 @@ struct ActiveTransfer {
     record: Mutex<TransferRecord>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferLimits {
+    pub concurrency: usize,
+    pub upload_bps: u64,
+    pub download_bps: u64,
+    pub verify: bool,
+}
+
 /// Manages concurrent transfers, atomic `.part` download resume, conflict resolution,
 /// local checksum verification, and optional SQLite journal persistence.
 pub struct TransferManager {
     concurrency: Arc<Semaphore>,
+    limits: Arc<Mutex<TransferLimits>>,
+    up: Arc<crate::TokenBucketLimiter>,
+    down: Arc<crate::TokenBucketLimiter>,
     active: Arc<Mutex<HashMap<TransferId, Arc<ActiveTransfer>>>>,
     bookmark: Option<Uuid>,
     source: Arc<str>,
@@ -45,6 +56,11 @@ impl TransferManager {
     ) -> Self {
         Self {
             concurrency: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            limits: Arc::new(Mutex::new(TransferLimits {
+                concurrency: max_concurrent.max(1), upload_bps: 0, download_bps: 0, verify: false,
+            })),
+            up: Arc::new(crate::TokenBucketLimiter::new(None)),
+            down: Arc::new(crate::TokenBucketLimiter::new(None)),
             active: Arc::default(),
             bookmark: None,
             source: Arc::from(""),
@@ -57,12 +73,36 @@ impl TransferManager {
     pub fn for_connection(&self, source: &str, interaction: Arc<dyn InteractionHandler>) -> Self {
         Self {
             concurrency: self.concurrency.clone(),
+            limits: self.limits.clone(),
+            up: self.up.clone(),
+            down: self.down.clone(),
             active: self.active.clone(),
             bookmark: None,
             store: self.store.clone(),
             source: Arc::from(source),
             interaction,
         }
+    }
+
+    pub fn limits(&self) -> TransferLimits {
+        *self.limits.lock().unwrap()
+    }
+
+    pub fn configure(&self, next: TransferLimits) -> CoreResult<()> {
+        if !(1..=32).contains(&next.concurrency) {
+            return Err(CoreError::Config("concurrency must be 1–32".into()));
+        }
+        let mut limits = self.limits.lock().unwrap();
+        if next.concurrency < limits.concurrency {
+            self.concurrency.try_acquire_many((limits.concurrency - next.concurrency) as u32)
+                .map_err(|_| CoreError::Other("too many active transfers".into()))?.forget();
+        } else if next.concurrency > limits.concurrency {
+            self.concurrency.add_permits(next.concurrency - limits.concurrency);
+        }
+        self.up.set_bytes_per_sec(Some(next.upload_bps));
+        self.down.set_bytes_per_sec(Some(next.download_bps));
+        *limits = next;
+        Ok(())
     }
 
     pub fn with_bookmark(mut self, bookmark: Option<Uuid>) -> Self {
@@ -154,6 +194,8 @@ impl TransferManager {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<TransferRecord> {
+        let limiter = limiter.or_else(|| Some(self.down.clone() as Arc<dyn RateLimiter>));
+        let verify = options.verify_checksum.or_else(|| self.limits().verify.then_some(ChecksumAlgo::Sha256));
         let _permit = Arc::clone(&self.concurrency)
             .acquire_owned()
             .await
@@ -260,7 +302,7 @@ impl TransferManager {
                     "incomplete download: expected {remote_size} bytes, transferred {transferred}"
                 )));
             }
-            if let Some(algo) = options.verify_checksum {
+            if let Some(algo) = verify {
                 let expected = session.checksum(remote, algo).await?;
                 let actual = compute_local_checksum(&active_part, algo)?;
                 if actual != expected {
@@ -314,6 +356,8 @@ impl TransferManager {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<TransferRecord> {
+        let limiter = limiter.or_else(|| Some(self.up.clone() as Arc<dyn RateLimiter>));
+        let verify = options.verify_checksum.or_else(|| self.limits().verify.then_some(ChecksumAlgo::Sha256));
         let _permit = Arc::clone(&self.concurrency)
             .acquire_owned()
             .await
@@ -443,7 +487,7 @@ impl TransferManager {
                     "incomplete upload: expected {local_size} bytes, transferred {transferred}"
                 )));
             }
-            if let Some(algo) = options.verify_checksum {
+            if let Some(algo) = verify {
                 let expected = compute_local_checksum(local, algo)?;
                 let actual = session.checksum(&target_remote, algo).await?;
                 if actual != expected {
@@ -499,27 +543,36 @@ impl TransferManager {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
+            let mut paths = Vec::new();
+            let mut names = std::collections::HashSet::new();
             let mut rx = session.list_stream(&r_dir, 128).await?;
             while let Some(batch) = rx.recv().await {
                 for entry in batch? {
-                    let l_child = l_dir.join(&entry.name);
+                    if Path::new(&entry.name).file_name().and_then(|n| n.to_str()) != Some(&entry.name)
+                        || !names.insert(entry.name.to_lowercase())
+                        || !names.insert(format!("{}.mysftp.part", entry.name.to_lowercase()))
+                    {
+                        return Err(CoreError::InvalidPath(entry.name));
+                    }
+                    let child = l_dir.join(&entry.name);
+                    if child.is_symlink() || part_file_path(&child).is_symlink() {
+                        return Err(CoreError::InvalidPath(child.display().to_string()));
+                    }
                     if entry.is_dir_or_link_to_dir() {
-                        tokio::fs::create_dir_all(&l_child).await?;
-                        stack.push((entry.path, l_child));
+                        tokio::fs::create_dir_all(&child).await?;
+                        stack.push((entry.path, child));
                     } else if entry.kind == FileKind::File || entry.kind == FileKind::Symlink {
-                        let rec = self
-                            .download_file(
-                                session,
-                                &entry.path,
-                                &l_child,
-                                options,
-                                limiter.clone(),
-                                cancel.clone(),
-                            )
-                            .await?;
-                        records.push(rec);
+                        paths.push((entry.path, child));
                     }
                 }
+            }
+            for group in paths.chunks(self.limits().concurrency) {
+                if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
+                // Drain every started transfer, even when a sibling fails.
+                let jobs = group.iter().map(|(remote, local)| self.download_file(
+                    session, remote, local, options, limiter.clone(), cancel.clone(),
+                ));
+                for result in futures::future::join_all(jobs).await { records.push(result?); }
             }
         }
 
@@ -543,6 +596,7 @@ impl TransferManager {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
+            let mut paths = Vec::new();
             for item in std::fs::read_dir(&l_dir)? {
                 let item = item?;
                 let name = item.file_name().to_string_lossy().into_owned();
@@ -553,18 +607,15 @@ impl TransferManager {
                     session.mkdir_all(&r_path, None).await?;
                     stack.push((l_path, r_path));
                 } else if ft.is_file() {
-                    let rec = self
-                        .upload_file(
-                            session,
-                            &l_path,
-                            &r_path,
-                            options,
-                            limiter.clone(),
-                            cancel.clone(),
-                        )
-                        .await?;
-                    records.push(rec);
+                    paths.push((l_path, r_path));
                 }
+            }
+            for group in paths.chunks(self.limits().concurrency) {
+                if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
+                let jobs = group.iter().map(|(local, remote)| self.upload_file(
+                    session, local, remote, options, limiter.clone(), cancel.clone(),
+                ));
+                for result in futures::future::join_all(jobs).await { records.push(result?); }
             }
         }
 
@@ -826,6 +877,23 @@ pub fn compute_local_checksum(path: &Path, algo: ChecksumAlgo) -> CoreResult<Str
 mod activity_tests {
     use super::*;
     use core_proto::NonInteractiveHandler;
+
+    #[test]
+    fn limits_apply_across_tabs_and_busy_reductions_are_atomic() {
+        let handler = Arc::new(NonInteractiveHandler::default());
+        let root = TransferManager::new(3, None, handler.clone());
+        let tab = root.for_connection("tab", handler);
+        let held = tab.concurrency.try_acquire_many(2).unwrap();
+        let next = TransferLimits { concurrency: 1, upload_bps: 4096, download_bps: 8192, verify: true };
+        assert!(root.configure(next).is_err());
+        assert_eq!(tab.up.bytes_per_sec(), None);
+        drop(held);
+        root.configure(next).unwrap();
+        assert_eq!(tab.limits(), next);
+        assert_eq!(tab.concurrency.available_permits(), 1);
+        assert_eq!(tab.down.bytes_per_sec(), Some(8192));
+        assert!(tab.configure(TransferLimits { concurrency: 0, ..next }).is_err());
+    }
 
     #[test]
     fn shared_activity_keeps_live_jobs_and_cancels_only_the_selected_transfer() {

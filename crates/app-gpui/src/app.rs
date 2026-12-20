@@ -40,8 +40,10 @@ struct ContextMenuState {
 
 mod synchronize;
 mod relay;
+mod limits;
 
 enum ModalState {
+    Limits(limits::Limits),
     Sync(synchronize::Review),
     HostKey {
         prompt: HostKeyPrompt,
@@ -2418,6 +2420,8 @@ impl MySftpApp {
                     s.choose_download(s.browser.selected_entries(), cx);
                 })));
         }
+        panel = panel.child(menu_item("limits", tf!("传输设置…","Transfer Settings…"), None,
+            cx.listener(|s, _, _, cx| limits::Limits::open(s, cx))));
         panel = panel.child(menu_item("download-default", tf!("设置默认下载目录…","Set Download Folder…"),
             None, cx.listener(|s, _, _, cx| s.choose_download(Vec::new(), cx)))).child(menu_divider());
 
@@ -2838,6 +2842,7 @@ impl MySftpApp {
 
     fn render_modal(&self, modal: &ModalState, cx: &mut Context<Self>) -> impl IntoElement {
         let card = match modal {
+            ModalState::Limits(l) => l.render(cx),
             ModalState::Sync(r) => r.render(cx),
             ModalState::HostKey { prompt, .. } => {
                 let is_changed = matches!(prompt.status, HostKeyStatus::Changed { .. });
