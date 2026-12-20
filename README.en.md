@@ -26,7 +26,9 @@ Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS setting
 - **MCP** lets you [share open local and SSH panes with AI](#share-terminals-over-mcp).
 - **Shortcuts** lets you customize eight commands using ⌘ or ⌘⇧ plus a letter.
 
-The **Background transparency** slider ranges from 0% (opaque) to 100% (clear). The default is 22%. Text, the cursor, and explicit ANSI background colors retain their opacity by default. **Native blur strength** enables macOS background blur with adjustable strength. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
+Select a preview in **Appearance** to apply iTerm2, Obsidian, Deep Sea, Warm Night, or Paper to the terminal and the surrounding interface. Each profile remembers its theme. On upgrade, OreoTerm keeps existing profiles and selects a new **iTerm2 Default** profile. Restored tabs keep their previous profiles.
+
+The default uses the iTerm2 palette, Hack Nerd Font Mono at 12 pt, and a blinking block cursor. If the font is missing, OreoTerm uses an available monospace font. The **Background transparency** slider ranges from 0% (opaque) to 100% (clear). The default is 5%. Text, the cursor, and explicit ANSI background colors retain their opacity by default. **Native blur strength** enables macOS background blur with adjustable strength. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
 
 | Default shortcut | Action |
 | --- | --- |

@@ -3,11 +3,12 @@ mod i18n;
 mod activity;
 mod app;
 mod bridge;
+mod browser_state;
 mod conflicts;
+mod debug;
 #[cfg(target_os = "macos")]
 mod finder;
-mod browser_state;
-mod debug;
+mod icons;
 mod sparkline;
 mod terminal;
 mod text_input;

@@ -4,7 +4,7 @@ use gpui::{Window, WindowBackgroundAppearance, rgba};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub(super) const SCHEMES: [&str; 4] = ["曜石", "深海", "暖夜", "纸白"];
+const ITERM_FONT: &str = "Hack Nerd Font Mono";
 pub(super) const CURSORS: [&str; 4] = ["跟随程序", "方块", "竖线", "下划线"];
 pub(super) const IMAGES: [&str; 3] = ["填满", "适应", "拉伸"];
 pub(super) const SCROLLBACK_STEPS: [usize; 7] = [1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 200_000];
@@ -46,19 +46,19 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             name: "本地".into(),
-            transparency: 22,
+            transparency: 5,
             blur: false,
             blur_strength: 80,
-            font_size: 15,
+            font_size: 12,
             opaque: false,
-            font: "Menlo".into(),
-            alternate: "PingFang SC".into(),
-            scheme: 0,
+            font: ITERM_FONT.into(),
+            alternate: ITERM_FONT.into(),
+            scheme: theme::ITERM,
             image: None,
             opacity: 35,
             fit: 0,
-            cursor: 0,
-            blink: false,
+            cursor: 1,
+            blink: true,
             solid_ansi: true,
             scrollback: default_scrollback(),
             match_host: String::new(),
@@ -80,19 +80,14 @@ impl Look {
             WindowBackgroundAppearance::Transparent
         }
     }
-    pub fn base(&self) -> u32 {
-        [0x0b0f17, 0x061c2c, 0x211a20, 0xf1f4fa][self.scheme]
-    }
-    pub fn foreground(&self) -> u32 {
-        [0xe6f1ff, 0xc7f5ff, 0xffe2b9, 0x182339][self.scheme]
-    }
-    pub fn accent(&self) -> u32 {
-        [0x22d3ee, 0x2dd4bf, 0xffb86c, 0x1565cb][self.scheme]
+    pub fn colors(&self) -> &'static theme::Scheme {
+        theme::scheme(self.scheme)
     }
     pub fn background(&self) -> gpui::Rgba {
-        rgba((self.base() << 8) | ((100 - self.percent() as u32) * 255 + 50) / 100)
+        rgba((self.colors().base << 8) | ((100 - self.percent() as u32) * 255 + 50) / 100)
     }
     pub fn apply(&self, w: &mut Window) {
+        theme::activate(self.scheme);
         w.set_background_appearance(self.appearance());
         #[cfg(target_os = "macos")]
         if self.appearance() == WindowBackgroundAppearance::Blurred {
@@ -135,7 +130,6 @@ fn default_profiles() -> Vec<Look> {
         },
         Look {
             name: "远端".into(),
-            scheme: 1,
             ..Default::default()
         },
         Look {
@@ -153,6 +147,7 @@ impl Default for Preferences {
         Self {
             language: crate::i18n::Language::default(),
             profiles: default_profiles(),
+            themed_profiles: true,
             selected: 0,
             shortcuts: Shortcuts::default(),
             ssh_sidebar_right: false,
@@ -216,28 +211,49 @@ impl Preferences {
             p.opacity = p.opacity.min(100);
             p.blur_strength = p.blur_strength.min(100);
             p.font_size = p.font_size.clamp(10, 32);
-            p.scheme = p.scheme.min(SCHEMES.len() - 1);
+            if p.scheme >= theme::SCHEMES.len() {
+                p.scheme = theme::ITERM;
+            }
             p.cursor = p.cursor.min(CURSORS.len() - 1);
             p.fit = p.fit.min(IMAGES.len() - 1);
             p.scrollback = p.scrollback.clamp(1_000, 200_000);
         }
         Ok(s)
     }
+    // Append once so saved tab indices and custom profiles keep their meaning.
+    fn upgrade_themes(mut self) -> Self {
+        if !self.themed_profiles {
+            self.themed_profiles = true;
+            self.selected = self.profiles.len();
+            self.profiles.push(Look {
+                name: "iTerm2 Default".into(),
+                ..Look::default()
+            });
+        }
+        self
+    }
+
     pub fn load() -> Self {
         std::fs::read(Self::path())
             .ok()
             .and_then(|d| Self::decode(&d).ok())
+            .map(Self::upgrade_themes)
             .unwrap_or_default()
     }
-    pub fn detect_default_font_if_fresh(&mut self, installed: &[String]) {
-        if Self::path().exists() {
-            return;
-        }
-        let preferred = theme::preferred_mono_font(installed);
-        for p in &mut self.profiles {
-            p.font = preferred.clone();
+    pub fn resolve_fonts(&mut self, installed: &[String]) {
+        if !installed.iter().any(|font| font == ITERM_FONT) {
+            let fallback = theme::preferred_mono_font(installed);
+            for profile in &mut self.profiles {
+                if profile.font == ITERM_FONT {
+                    profile.font.clone_from(&fallback);
+                }
+                if profile.alternate == ITERM_FONT {
+                    profile.alternate.clone_from(&fallback);
+                }
+            }
         }
     }
+
     pub fn add_profile(&mut self) -> usize {
         let mut n = self.profiles.len() + 1;
         let name = loop {
@@ -377,6 +393,24 @@ pub(super) fn write_json(path: PathBuf, value: &impl Serialize) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn iterm_upgrade_keeps_existing_profiles_and_respects_later_choices() {
+        let legacy = br#"{"profiles":[{"scheme":3,"font":"Menlo","font_size":16}]}"#;
+        let mut p = Preferences::decode(legacy).unwrap().upgrade_themes();
+        assert_eq!(p.profiles.len(), 2);
+        assert_eq!(p.profiles[0].scheme, 3);
+        assert_eq!(p.selected, 1);
+        assert_eq!(p.scheme, theme::ITERM);
+        assert_eq!((p.font_size, p.percent(), p.cursor, p.blink), (12, 5, 1, true));
+        p.resolve_fonts(&["Menlo".into()]);
+        assert_eq!(p.font, "Menlo");
+        assert_eq!(p.alternate, "Menlo");
+        p.selected = 0;
+        let p = Preferences::decode(&serde_json::to_vec(&p).unwrap()).unwrap().upgrade_themes();
+        assert_eq!((p.profiles.len(), p.selected, p.font_size), (2, 0, 16));
+        assert_eq!(Preferences::default().upgrade_themes().profiles.len(), 3);
+    }
+
     #[test]
     fn old_settings_migrate_and_profiles_are_independent() {
         let mut p = Preferences::decode(

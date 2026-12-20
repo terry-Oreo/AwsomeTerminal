@@ -571,7 +571,7 @@ impl Workspace {
                                     .items_center()
                                     .cursor_pointer()
                                     .bg(theme::accent_blue())
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(theme::bg_base())
                                     .text_size(px(12.))
                                     .child(tr("粘贴到终端 (⌘↵)"))
                                     .on_mouse_down(

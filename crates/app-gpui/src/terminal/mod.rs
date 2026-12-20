@@ -36,7 +36,7 @@ use gpui::{
     Bounds, Context, ElementInputHandler, Entity, FocusHandle, Focusable, MouseButton, Pixels,
     StyledImage, Window, canvas, div, prelude::*, px, rgb, rgba,
 };
-use paint::MINT;
+use crate::icons::Icon;
 use serde::{Deserialize, Serialize};
 use session::Session;
 use std::{path::PathBuf, sync::Arc};
@@ -46,6 +46,8 @@ use std::{path::PathBuf, sync::Arc};
 pub struct Preferences {
     pub language: crate::i18n::Language,
     profiles: Vec<Look>,
+    #[serde(default)]
+    themed_profiles: bool,
     selected: usize,
     shortcuts: Shortcuts,
     ssh_sidebar_right: bool,
@@ -134,7 +136,7 @@ enum Action {
     NewProfile,
     DeleteProfile(usize),
     Scrollback(i8),
-    Scheme,
+    Scheme(usize),
     Font(bool),
     Face(bool, String),
     Cursor,
@@ -179,7 +181,7 @@ impl Workspace {
     ) -> Self {
         let fonts = window.text_system().all_font_names();
         theme::init_mono_font(&fonts);
-        prefs.detect_default_font_if_fresh(&fonts);
+        prefs.resolve_fonts(&fonts);
         let mut this = Self {
             bridge,
             prefs,
@@ -466,6 +468,8 @@ impl Workspace {
                         if tab_idx == s.active {
                             s.commit_settings_field();
                             s.prefs.selected = next_prof;
+                            let _ = s.main_window.update(cx, |_, w, _| s.prefs.apply(w));
+                            cx.notify();
                         }
                     }
                     if let Some((cmd, code, dur)) = notify_done {
@@ -784,7 +788,7 @@ impl Workspace {
                 | Action::NewProfile
                 | Action::DeleteProfile(_)
                 | Action::Scrollback(_)
-                | Action::Scheme
+                | Action::Scheme(_)
                 | Action::Face(..)
                 | Action::Cursor
                 | Action::Blink
@@ -838,9 +842,7 @@ impl Workspace {
                     }
                 }
             }
-            Action::Scheme => {
-                self.prefs.scheme = (self.prefs.scheme + 1) % appearance::SCHEMES.len()
-            }
+            Action::Scheme(index) => self.prefs.scheme = index,
             Action::Font(alt) => {
                 if self.mono_fonts.is_none() {
                     let fonts = window.text_system();
@@ -1104,7 +1106,7 @@ impl Workspace {
             }
             Action::Toggle => {
                 if self.prefs.transparency == 0 {
-                    self.prefs.transparency = 22;
+                    self.prefs.transparency = if self.prefs.scheme == theme::ITERM { 5 } else { 22 };
                     self.prefs.opaque = false;
                 } else {
                     self.prefs.opaque = !self.prefs.opaque;
@@ -1119,7 +1121,7 @@ impl Workspace {
             Action::Zoom(d) => {
                 self.prefs.font_size = self.prefs.font_size.saturating_add_signed(d).clamp(10, 32)
             }
-            Action::ResetZoom => self.prefs.font_size = 15,
+            Action::ResetZoom => self.prefs.font_size = if self.prefs.scheme == theme::ITERM { 12 } else { 15 },
         }
         if let Some(tab) = self.tabs.get(self.active) {
             self.prefs.selected = tab.profile
@@ -1156,7 +1158,7 @@ impl Workspace {
             .rounded(px(6.))
             .cursor_pointer()
             .text_color(rgb(if active || id == "files" {
-                MINT
+                0x22d3ee
             } else {
                 0xc4ccdc
             }))
@@ -1231,7 +1233,7 @@ impl Workspace {
                     })
                     .child(
                         div()
-                            .text_color(rgb(if active { MINT } else { 0x8792a7 }))
+                            .text_color(if active { theme::accent_cyan() } else { theme::text_muted() })
                             .child(format!("{}", i + 1)),
                     )
                     .child(div().max_w(px(150.)).truncate().child(title))
@@ -1318,6 +1320,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::activate(self.prefs.scheme);
         if std::mem::take(&mut self.cwd_changed) {
             self.checkpoint(window);
         }
@@ -1359,7 +1362,7 @@ impl Render for Workspace {
             .flex_col()
             .track_focus(&self.focus)
             .font_family(".SystemUIFont")
-            .text_color(rgb(0xe5ebf7))
+            .text_color(theme::text_primary())
             .capture_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &gpui::MouseMoveEvent, _, cx| {
                 if let Some(divider) = &s.divider {
@@ -1841,6 +1844,8 @@ mod tests {
     fn transparent_window_and_opaque_toggle() {
         let mut p = Preferences::default();
         assert_eq!(p.appearance(), WindowBackgroundAppearance::Transparent);
+        assert!((p.background().a - 0.95).abs() < 0.005);
+        p.transparency = 22;
         assert!((p.background().a - 0.78).abs() < 0.005);
         p.blur = true;
         assert_eq!(p.appearance(), WindowBackgroundAppearance::Blurred);

@@ -179,7 +179,9 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .child(div().flex_1().child("SSH   ⌥⌘S"))
+                    .child(Icon::Server.view(15.).text_color(theme::accent_cyan()))
+                    .child(div().flex_1().child("SSH"))
+                    .child(theme::kbd_chip("⌥⌘S"))
                     .child(tiny_btn(
                         "ssh-manage",
                         tr("管理连接"),

@@ -10,43 +10,29 @@ use gpui::{
     fill, font, point, px, rgb, size,
 };
 
-pub const BASE: u32 = 0x0b0f17;
-pub const MINT: u32 = 0x22d3ee;
-const ANSI: [u32; 16] = [
-    0x232938, 0xff768b, 0x87dc9c, 0xfacb83, 0x80b5ff, 0xc49aff, 0x67dada, 0xd8dee9, 0x737d94,
-    0xff9aa7, 0xa4efad, 0xffde99, 0x9ecaff, 0xd7b6ff, 0x92e9e7, 0xffffff,
-];
-
-pub fn palette(i: usize) -> u32 {
+pub fn palette_for(i: usize, look: &Look) -> u32 {
+    let scheme = look.colors();
     match i {
-        0..=15 => ANSI[i],
+        0..=15 => scheme.ansi[i],
         16..=231 => {
             let level = |k: usize| [0u32, 95, 135, 175, 215, 255][k % 6];
             let n = i - 16;
             level(n / 36) << 16 | level(n / 6) << 8 | level(n)
         }
         232..=255 => (8 + 10 * (i as u32 - 232)) * 0x010101,
-        257 => BASE,
-        258 => MINT,
-        259..=266 => (ANSI[i - 259] & 0xfefefe) >> 1,
-        _ => 0xe7ecf5,
+        257 => scheme.base,
+        258 => scheme.cursor,
+        259..=266 => (scheme.ansi[i - 259] & 0xfefefe) >> 1,
+        267 if scheme.bright_bold => scheme.ansi[15],
+        _ => scheme.foreground,
     }
 }
 
-pub fn palette_for(i: usize, look: &Look) -> u32 {
-    match i {
-        256 => look.foreground(),
-        257 => look.base(),
-        258 => look.accent(),
-        0..=15 if look.scheme == 3 => [
-            0x202124, 0xb91c1c, 0x047857, 0x914b12, 0x185bc4, 0x782faf, 0x007483, 0x606770,
-            0x505866, 0xda3838, 0x078a58, 0x9c6600, 0x265eff, 0x9327cc, 0x008798, 0x454759,
-        ][i],
-        0..=15 if look.scheme == 2 => [
-            0x19141a, 0xff776d, 0xb8cf76, 0xffc675, 0x84b6d8, 0xe0a0cf, 0x71d4c0, 0xeadbc2,
-            0xa28878, 0xff9c95, 0xd5e88a, 0xffd997, 0x9fcbe7, 0xf2b2e0, 0x8aedda, 0xfff2db,
-        ][i],
-        _ => palette(i),
+fn bright(color: Color) -> Color {
+    match color {
+        Color::Named(name) => Color::Named(name.to_bright()),
+        Color::Indexed(i @ 0..=7) => Color::Indexed(i + 8),
+        _ => color,
     }
 }
 
@@ -56,7 +42,9 @@ fn resolve(color: Color, colors: &Colors, look: &Look) -> u32 {
         Color::Named(n) => n as usize,
         Color::Indexed(n) => n as usize,
     };
-    colors[index].map(packed).unwrap_or_else(|| palette_for(index, look))
+    colors[index]
+        .map(packed)
+        .unwrap_or_else(|| palette_for(index, look))
 }
 
 fn packed(c: Rgb) -> u32 {
@@ -149,7 +137,12 @@ impl Pane {
         let term = self.session.term.lock();
         let screen = term.renderable_content();
         let vi_mode = screen.mode.contains(TermMode::VI);
-        let cursor_accent = if vi_mode { 0xf59e0b } else { look.accent() };
+        let scheme = look.colors();
+        let cursor_accent = if vi_mode {
+            0xf59e0b
+        } else {
+            resolve(Color::Named(NamedColor::Cursor), screen.colors, look)
+        };
         let mut runs: Vec<Run> = Vec::new();
         let mut backgrounds = Vec::new();
         let mut cursor = None;
@@ -169,7 +162,12 @@ impl Pane {
                 cell.width
             };
             let rect = Bounds::new(origin, size(width, cell.height));
-            let mut fg = resolve(item.fg, screen.colors, look);
+            let ink = if scheme.bright_bold && flags.contains(Flags::BOLD) {
+                bright(item.fg)
+            } else {
+                item.fg
+            };
+            let mut fg = resolve(ink, screen.colors, look);
             let mut bg = resolve(item.bg, screen.colors, look);
             let mut draw_bg = item.bg != Color::Named(NamedColor::Background);
             if flags.contains(Flags::INVERSE) {
@@ -180,7 +178,8 @@ impl Pane {
                 fg = ((fg & 0xfefefe) >> 1) + 0x222222;
             }
             if screen.selection.is_some_and(|s| s.contains(item.point)) {
-                bg = 0x355580;
+                bg = scheme.selection;
+                fg = scheme.selected_text;
                 draw_bg = true;
             }
             if item.point == screen.cursor.point {
@@ -210,7 +209,11 @@ impl Pane {
                         }
                         _ => {
                             bg = cursor_accent;
-                            fg = look.base();
+                            fg = if vi_mode {
+                                0x15191f
+                            } else {
+                                scheme.cursor_text
+                            };
                             draw_bg = true;
                         }
                     }
@@ -242,8 +245,11 @@ impl Pane {
                 && item.point <= le
             {
                 backgrounds.push((
-                    Bounds::new(point(origin.x, rect.bottom() - px(2.)), size(width, px(1.5))),
-                    rgb(look.accent()),
+                    Bounds::new(
+                        point(origin.x, rect.bottom() - px(2.)),
+                        size(width, px(1.5)),
+                    ),
+                    rgb(scheme.link),
                 ));
             }
             if flags.contains(Flags::HIDDEN) || item.c.is_control() || item.c == ' ' {
@@ -293,12 +299,12 @@ impl Pane {
                     self.cursor.origin,
                     size(cell.width * marked.len() as f32, cell.height),
                 ),
-                rgb(BASE),
+                rgb(scheme.base),
             ));
             Run {
                 origin: self.cursor.origin,
                 text: marked.to_string(),
-                color: MINT,
+                color: scheme.accent,
                 flags: Flags::empty(),
             }
             .paint(look, px(font_size), cell, window, cx);
@@ -309,6 +315,30 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iterm_colors_match_the_default_profile() {
+        let look = Look::default();
+        assert_eq!(palette_for(257, &look), 0x15191f);
+        assert_eq!(palette_for(256, &look), 0xdcdcdc);
+        assert_eq!(palette_for(258, &look), 0xffffff);
+        assert_eq!(look.colors().selection, 0xb3d7ff);
+        assert_eq!(look.colors().selected_text, 0);
+        assert_eq!(palette_for(4, &look), 0x2744c7);
+        assert_eq!(
+            resolve(bright(Color::Indexed(4)), &Colors::default(), &look),
+            0xa7abf2
+        );
+        assert_eq!(
+            resolve(
+                bright(Color::Named(NamedColor::Foreground)),
+                &Colors::default(),
+                &look
+            ),
+            0xffffff
+        );
+        assert_eq!(palette_for(196, &look), 0xff0000);
+    }
 
     #[test]
     fn palette_for_reflects_active_color_scheme() {

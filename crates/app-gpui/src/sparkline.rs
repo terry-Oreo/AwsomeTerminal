@@ -6,8 +6,8 @@ pub fn speed_sparkline(samples: Vec<f64>) -> impl IntoElement {
     metric_sparkline(
         samples,
         theme::accent_cyan(),
-        gpui::rgba(0x22d3ee30),
-        gpui::rgba(0x22d3ee00),
+        theme::tint(theme::accent_cyan(), 0.19),
+        theme::tint(theme::accent_cyan(), 0.),
         1024.0,
         px(140.),
         px(20.),

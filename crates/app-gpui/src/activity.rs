@@ -414,6 +414,7 @@ impl Render for Activity {
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .child(crate::icons::Icon::Transfer.view(15.).text_color(theme::accent_cyan()))
                     .child(tab_btn(
                         "tab-xfer",
                         tf!("传输队列 ({running})", "Transfers ({running})"),

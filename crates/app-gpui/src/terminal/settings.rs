@@ -1,6 +1,6 @@
 use crate::i18n::tr;
-use super::{Action, MINT, Workspace, appearance::*, tools::Tool};
-use crate::theme;
+use super::{Action, Workspace, appearance::*, tools::Tool};
+use crate::{icons::Icon, theme};
 use gpui::{
     App, Bounds, Context, KeyBinding, Keystroke, Menu, MenuItem, MouseButton, Window, canvas, div,
     prelude::*, px, rgb, rgba,
@@ -158,6 +158,7 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         let Ok(view) = self.owner.update(cx, |s, cx| {
+            theme::activate(s.prefs.scheme);
             let state = s.settings.as_ref().expect("settings window state");
             let owner = cx.weak_entity();
             let input_focus = focus.clone();
@@ -166,7 +167,7 @@ impl Render for SettingsWindow {
                 .relative()
                 .track_focus(&focus)
                 .font_family(".SystemUIFont")
-                .text_color(rgb(0xe5ebf7))
+                .text_color(theme::text_primary())
                 .text_size(px(13.))
                 .on_action(cx.listener(|_, _: &ShowSettings, w, _| w.activate_window()))
                 .on_action(
@@ -276,7 +277,7 @@ impl Workspace {
         self.error = None;
         let owner = cx.weak_entity();
         let main_id = self.main_window.window_id();
-        let bounds = Bounds::centered(None, gpui::size(px(736.), px(650.)), cx);
+        let bounds = Bounds::centered(None, gpui::size(px(736.), px(670.)), cx);
         let task = cx.open_window(
             gpui::WindowOptions {
                 titlebar: Some(gpui::TitlebarOptions {
@@ -493,14 +494,14 @@ impl Workspace {
                                 .corner_radii(px(2.)),
                             );
                         }
-                        for (r, color) in [(6., MINT), (4., 0xffffff)] {
+                        for (r, color) in [(6., theme::accent_cyan()), (4., theme::bg_elevated())] {
                             w.paint_quad(
                                 gpui::fill(
                                     Bounds::new(
                                         gpui::point(b.left() + width - px(r), y - px(r)),
                                         gpui::size(px(2. * r), px(2. * r)),
                                     ),
-                                    rgb(color),
+                                    color,
                                 )
                                 .corner_radii(px(r)),
                             );
@@ -548,9 +549,9 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(rgb(0x1a2538))
-                        .text_color(rgb(if recording { MINT } else { 0xe5ebf7 }))
-                        .hover(|d| d.bg(rgb(0x3a485d)))
+                        .bg(theme::bg_elevated())
+                        .text_color(if recording { theme::accent_cyan() } else { theme::text_primary() })
+                        .hover(|d| d.bg(theme::bg_hover()))
                         .child(label)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -568,13 +569,13 @@ impl Workspace {
             div()
                 .mt(px(10.))
                 .text_size(px(12.))
-                .text_color(rgb(0x94a3b8))
+                .text_color(theme::text_secondary())
                 .child(tr("⌘1–9 选择标签　⌘[ / ] 切换分屏　⌘+ / − / 0 调整字号")),
         )
         .child(
             div()
                 .text_size(px(12.))
-                .text_color(rgb(0x94a3b8))
+                .text_color(theme::text_secondary())
                 .child(tr("⌘A / C / V 全选、复制、粘贴　⌘K 清屏　⌘, 打开设置")),
         )
         .child(
@@ -712,8 +713,8 @@ impl Workspace {
         for (lang, label) in [(Language::Chinese, "简体中文"), (Language::English, "English")] {
             options = options.child(
                 div().id(label).px(px(12.)).py(px(5.)).rounded(px(6.)).cursor_pointer()
-                    .when(self.prefs.language == lang, |d| d.bg(rgba(0x22d3ee24)).text_color(rgb(MINT)))
-                    .hover(|d| d.bg(rgba(0xffffff15))).child(label)
+                    .when(self.prefs.language == lang, |d| d.bg(theme::bg_selected()).text_color(theme::accent_cyan()))
+                    .hover(|d| d.bg(theme::bg_hover())).child(label)
                     .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, w, cx| {
                         if s.prefs.language == lang { return; }
                         s.commit_settings_field();
@@ -730,6 +731,44 @@ impl Workspace {
         row(tr("语言")).child(options)
     }
 
+    fn scheme_picker(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut cards = div().flex().gap(px(8.)).w_full().flex_none();
+        // Display the default first without changing persisted scheme IDs.
+        for i in [theme::ITERM, 0, 1, 2, 3] {
+            let colors = theme::scheme(i);
+            let selected = self.prefs.scheme == i;
+            cards = cards.child(
+                div()
+                    .id(("scheme", i))
+                    .flex_1().min_w_0().flex().flex_col().gap(px(8.))
+                    .p(px(9.)).rounded(px(9.))
+                    .bg(rgb(colors.base)).border_2()
+                    .border_color(if selected { theme::accent_cyan() } else { theme::border() })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme::accent_cyan()))
+                    .child(div().flex().items_center().justify_between()
+                        .text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(colors.foreground))
+                        .child(tr(colors.name))
+                        .when(selected, |d| d.child(Icon::Check.view(15.).text_color(rgb(colors.accent)))))
+                    .child(div().flex().items_center().gap(px(4.))
+                        .font_family(theme::mono_font()).text_size(px(12.))
+                        .text_color(rgb(colors.foreground))
+                        .child(div().text_color(rgb(colors.accent)).child("❯"))
+                        .child("ls -a")
+                        .child(div().w(px(6.)).h(px(12.)).bg(rgb(colors.cursor))))
+                    .child(div().flex().gap(px(3.)).children(
+                        colors.ansi[9..15].iter().map(|&c| div().flex_1().h(px(5.)).rounded(px(2.)).bg(rgb(c)))
+                    ))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.action(Action::Scheme(i), w, cx);
+                    })),
+            );
+        }
+        cards
+    }
+
     fn appearance_controls(
         &self,
         settings: &Settings,
@@ -744,7 +783,7 @@ impl Workspace {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| tr("选择图片…").into());
-        let mut profile_chips = div().flex().items_center().gap(px(4.)).flex_wrap();
+        let mut profile_chips = div().flex().min_w_0().items_center().justify_end().gap(px(4.)).flex_wrap();
         for (i, prof) in p.profiles.iter().enumerate() {
             let label = profile_label(&prof.name).to_owned();
             profile_chips = profile_chips.child(
@@ -759,16 +798,16 @@ impl Workspace {
                     .cursor_pointer()
                     .text_size(px(12.))
                     .when(selected == i, |d| {
-                        d.bg(rgba(0x22d3ee18))
+                        d.bg(theme::bg_selected())
                             .border_1()
-                            .border_color(rgba(0x22d3ee66))
-                            .text_color(rgb(MINT))
+                            .border_color(theme::border_glow())
+                            .text_color(theme::accent_cyan())
                     })
                     .when(selected != i, |d| {
-                        d.text_color(rgb(0xc4ccdc))
-                            .hover(|s| s.bg(rgba(0x213048ff)))
+                        d.text_color(theme::text_secondary())
+                            .hover(|s| s.bg(theme::bg_hover()))
                     })
-                    .child(label)
+                    .child(div().max_w(px(155.)).truncate().child(label))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, _, w, cx| {
@@ -789,12 +828,18 @@ impl Workspace {
                     cx,
                 ))
             });
-        div().flex().flex_col().gap(px(8.))
+        div().flex().flex_col().gap(px(6.))
             .when(settings.page == Page::Appearance, |d| d.child(self.language_row(cx)).child(rule()))
             .when(settings.page != Page::Sessions, |d| d
                 .child(row(tr("当前标签配置")).child(profile_chips))
                 .child(rule()))
             .when(settings.page == Page::Appearance, |d| d
+            .child(div().flex().items_center().justify_between().text_size(px(12.)).text_color(theme::text_secondary())
+                .child(tr("配色方案"))
+                .child(div().font_family(theme::mono_font()).text_color(theme::accent_cyan())
+                    .child(format!("{}   #{:06X}", tr(p.colors().name), p.colors().base))))
+            .child(self.scheme_picker(cx))
+            .child(rule())
             .child(row(tr("配置名称")).child(self.rule_chip(
                 "rule-name",
                 RuleKind::Name,
@@ -829,7 +874,6 @@ impl Workspace {
                 .child(self.button("weaker","−",false,Action::Strength(-10),cx))
                 .child(format!("{}%",p.blur_strength))
                 .child(self.button("stronger","＋",false,Action::Strength(10),cx)))
-            .child(row(tr("配色方案")).child(self.button("scheme",format!("{}  ›",tr(SCHEMES[p.scheme])),true,Action::Scheme,cx)))
             .child(row(tr("保持 ANSI 底色不透明")).child(self.button("ansi",state(p.solid_ansi),p.solid_ansi,Action::SolidAnsi,cx)))
             .child(row(tr("背景图片")).child(div().max_w(px(260.)).truncate().child(self.button("pick",image,true,Action::Image,cx)))
                 .when(p.image.is_some(),|d|d.child(self.button("remove",tr("移除"),false,Action::RemoveImage,cx))))
@@ -883,7 +927,7 @@ impl Workspace {
                 .bg(theme::bg_elevated())
                 .text_color(theme::accent_cyan())
                 .cursor_pointer()
-                .hover(|d| d.bg(rgba(0x213048ff)))
+                .hover(|d| d.bg(theme::bg_hover()))
                 .child(if settings.mcp_copied == Some(kind) { tr("已复制") } else { label })
                 .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| {
                     match kind.copy_text(s.mcp_http.as_ref()) {
@@ -919,7 +963,7 @@ impl Workspace {
                 .child(div().id("mcp-http").cursor_pointer().px(px(9.)).py(px(5.))
                     .rounded(px(6.)).bg(theme::bg_elevated())
                     .text_color(if enabled { theme::accent_amber() } else { theme::accent_cyan() })
-                    .hover(|d| d.bg(rgba(0x213048ff)))
+                    .hover(|d| d.bg(theme::bg_hover()))
                     .child(if enabled { tr("停止服务") } else { tr("开启本机服务") })
                     .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                         s.error = s.toggle_mcp_http(cx).err().map(|e| format!("MCP · {e}"));
@@ -1001,10 +1045,10 @@ impl Workspace {
                                 if access == Access::ReadWrite {
                                     d.bg(rgba(0xf59e0b22)).text_color(theme::accent_amber())
                                 } else {
-                                    d.bg(rgba(0x22d3ee18)).text_color(theme::accent_cyan())
+                                    d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
                                 }
                             })
-                            .hover(|d| d.bg(rgba(0xffffff14)))
+                            .hover(|d| d.bg(theme::bg_hover()))
                             .child(label)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1097,10 +1141,10 @@ impl Workspace {
                                 .cursor_pointer()
                                 .text_size(px(12.))
                                 .when(settings.font_mono_only, |d| {
-                                    d.bg(rgba(0x22d3ee18))
+                                    d.bg(theme::bg_selected())
                                         .border_1()
-                                        .border_color(rgba(0x22d3ee66))
-                                        .text_color(rgb(MINT))
+                                        .border_color(theme::border_glow())
+                                        .text_color(theme::accent_cyan())
                                 })
                                 .when(!settings.font_mono_only, |d| {
                                     d.bg(theme::bg_elevated())
@@ -1171,26 +1215,30 @@ impl Workspace {
             .bg(theme::bg_base())
             .p(px(4.))
             .rounded(px(10.));
-        for (page, label) in [
-            (Page::Appearance, tr("配置与外观")),
-            (Page::Text, tr("字体与光标")),
-            (Page::Sessions, tr("分屏与会话")),
-            (Page::Shortcuts, tr("快捷键")),
-            (Page::Mcp, "MCP"),
+        for (page, icon, label) in [
+            (Page::Appearance, Icon::Palette, tr("配置与外观")),
+            (Page::Text, Icon::Text, tr("字体与光标")),
+            (Page::Sessions, Icon::Split, tr("分屏与会话")),
+            (Page::Shortcuts, Icon::Keyboard, tr("快捷键")),
+            (Page::Mcp, Icon::Network, "MCP"),
         ] {
             header = header.child(
                 div()
                     .id(label)
                     .flex_1()
-                    .text_center()
-                    .px(px(12.))
-                    .py(px(5.))
+                    .flex().items_center().justify_center().gap(px(6.))
+                    .text_size(px(12.))
+                    .px(px(4.))
+                    .py(px(7.))
+                    .child(icon.view(15.).text_color(if settings.page == page {
+                        theme::accent_cyan()
+                    } else { theme::text_secondary() }))
                     .cursor_pointer()
                     .rounded(px(7.))
                     .when(settings.page == page, |d| {
-                        d.bg(rgba(0x22d3ee24)).text_color(rgb(MINT))
+                        d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
                     })
-                    .hover(|d| d.bg(rgba(0xffffff15)))
+                    .hover(|d| d.bg(theme::bg_hover()))
                     .child(label)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1224,7 +1272,7 @@ impl Workspace {
             .size_full()
             .px(px(24.))
             .py(px(18.))
-            .bg(rgb(0x0f1623))
+            .bg(theme::bg_sidebar())
             .flex()
             .flex_col()
             .gap(px(12.))
@@ -1255,13 +1303,11 @@ impl Workspace {
                             .flex_1()
                             .truncate()
                             .text_size(px(11.))
-                            .text_color(rgb(
-                                if settings.warning.is_some() || self.error.is_some() {
-                                    0xffbb88
-                                } else {
-                                    0x94a3b8
-                                },
-                            ))
+                            .text_color(if settings.warning.is_some() || self.error.is_some() {
+                                theme::accent_amber()
+                            } else {
+                                theme::text_secondary()
+                            })
                             .child(hint),
                     )
                     .when(keys, |d| {
@@ -1269,7 +1315,7 @@ impl Workspace {
                             div()
                                 .id("reset-keys")
                                 .cursor_pointer()
-                                .text_color(rgb(0xb7c7de))
+                                .text_color(theme::text_secondary())
                                 .child(tr("恢复默认"))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1298,7 +1344,7 @@ fn profile_label(name: &str) -> &str {
 }
 
 fn rule() -> gpui::Div {
-    div().h(px(1.)).flex_none().bg(theme::border()).my(px(5.))
+    div().h(px(1.)).flex_none().bg(theme::border()).my(px(4.))
 }
 
 fn row(name: &'static str) -> gpui::Div {
@@ -1306,9 +1352,9 @@ fn row(name: &'static str) -> gpui::Div {
         .flex()
         .flex_none()
         .items_center()
-        .min_h(px(36.))
+        .min_h(px(32.))
         .gap(px(10.))
-        .child(name)
+        .child(div().flex_none().child(name))
         .child(div().flex_1())
 }
 
