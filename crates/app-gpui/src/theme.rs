@@ -285,22 +285,6 @@ pub fn dot(active: bool) -> gpui::Div {
         .bg(if active { accent_green() } else { text_muted() })
 }
 
-pub fn kbd_chip(label: impl Into<gpui::SharedString>) -> gpui::Div {
-    use gpui::{FontWeight, div, prelude::*, px};
-    div()
-        .flex_none()
-        .px(px(5.))
-        .py(px(1.))
-        .text_size(px(10.))
-        .font_weight(FontWeight::BOLD)
-        .bg(bg_elevated())
-        .rounded(px(4.))
-        .border_1()
-        .border_color(border_strong())
-        .text_color(text_primary())
-        .child(label.into())
-}
-
 pub fn ghost_danger_btn(
     id: impl Into<gpui::ElementId>,
     label: impl Into<gpui::SharedString>,

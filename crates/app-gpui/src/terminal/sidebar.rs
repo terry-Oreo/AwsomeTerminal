@@ -68,6 +68,10 @@ impl Hosts {
         self.0[start] = Row::Section(format!("{section}  ·  {}", self.0.len() - start - 1).into());
     }
 
+    fn is_empty(&self) -> bool {
+        !self.0.iter().any(|row| matches!(row, Row::Host { .. }))
+    }
+
     fn profile(&self, index: usize) -> Option<&SftpProfile> {
         match self.0.get(index)? {
             Row::Host { profile, .. } => Some(profile),
@@ -228,40 +232,75 @@ impl Workspace {
         )
         .flex_1()
         .min_h_0();
+        let toolbar_icon = |id: &'static str, icon: Icon, tip: &'static str| {
+            div()
+                .id(id)
+                .size(px(26.))
+                .flex_none()
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .tooltip(hint(tip.to_string()))
+                .text_color(theme::text_secondary())
+                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::accent_cyan()))
+                .active(|d| d.bg(theme::bg_selected()))
+                .child(icon.view(15.))
+        };
+        let empty = hosts.is_empty();
+        let (icon, target) = if self.show_files {
+            (Icon::Folder, tr("双击打开 SFTP"))
+        } else {
+            (Icon::Terminal, tr("双击打开 SSH"))
+        };
         div()
-            .w(px(WIDTH))
-            .flex_none()
-            .flex()
-            .flex_col()
+            .w(px(WIDTH)).flex_none().flex().flex_col()
             .bg(theme::bg_sidebar())
-            .p(px(8.))
-            .gap(px(6.))
+            .when(self.prefs.ssh_sidebar_right, |d|d.border_l_1())
+            .when(!self.prefs.ssh_sidebar_right, |d|d.border_r_1())
+            .border_color(theme::border())
             .text_size(px(13.))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
+                div().flex().items_center().gap(px(4.)).h(px(40.)).flex_none()
+                    .px(px(10.)).border_b_1().border_color(theme::border())
                     .child(Icon::Server.view(15.).text_color(theme::accent_cyan()))
-                    .child(div().flex_1().child("SSH"))
-                    .child(theme::kbd_chip("⌥⌘S"))
-                    .child(tiny_btn(
-                        "ssh-manage",
-                        tr("管理连接"),
-                        cx.listener(|s, _, w, cx| s.open_files(None, w, cx)),
-                    ))
-                    .child(tiny_btn(
-                        "ssh-refresh",
-                        "↻",
-                        cx.listener(|s, _, _, cx| s.load_hosts(cx)),
-                    ))
-                    .child(tiny_btn(
-                        "ssh-close",
-                        "×",
-                        cx.listener(|s, _, w, cx| s.action(Action::Sidebar, w, cx)),
-                    )),
+                    .child(div().flex_1().ml(px(3.)).font_weight(gpui::FontWeight::SEMIBOLD).child("SSH"))
+                    .child(div().id("ssh-manage").flex().items_center().gap(px(5.)).h(px(26.)).px(px(7.))
+                        .rounded(px(6.)).text_size(px(12.)).text_color(theme::accent_cyan())
+                        .cursor_pointer().hover(|d| d.bg(theme::bg_selected())).active(|d| d.opacity(0.8))
+                        .child(Icon::Bookmark.view(14.).text_color(theme::accent_cyan())).child(tr("管理连接"))
+                        .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|s.open_files(None,w,cx))))
+                    .child(toolbar_icon("ssh-refresh",Icon::Refresh,tr("刷新"))
+                        .on_mouse_down(MouseButton::Left,cx.listener(|s,_,_,cx|s.load_hosts(cx))))
+                    .child(toolbar_icon("ssh-close",Icon::Close,tr("关闭 SSH 侧栏 · ⌥⌘S"))
+                        .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|s.action(Action::Sidebar,w,cx))))
             )
-            .child(items)
+            .when(empty, |d|d.child(
+                div().mx(px(12.)).mt(px(16.)).p(px(14.)).rounded(px(10.))
+                    .border_1().border_color(theme::border()).bg(theme::bg_surface())
+                    .flex().flex_col().gap(px(10.))
+                    .child(div().flex().items_center().gap(px(8.))
+                        .child(Icon::Terminal.view(17.).text_color(theme::accent_cyan()))
+                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(tr("添加第一台主机"))))
+                    .child(div().text_size(px(12.)).line_height(px(18.)).text_color(theme::text_secondary())
+                        .child(tr("一个书签可用于 SSH 和 SFTP。也可以在 ~/.ssh/config 添加别名后刷新。")))
+                    .child(div().id("ssh-first-bookmark").flex().items_center().justify_center().h(px(30.))
+                        .rounded(px(6.)).gap(px(5.)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::bg_base()).bg(theme::accent_cyan()).cursor_pointer()
+                        .hover(|b|b.opacity(0.9)).active(|b|b.opacity(0.75))
+                        .child(Icon::Plus.view(15.).text_color(theme::bg_base())).child(tr("新建主机书签"))
+                        .on_click(cx.listener(|s,_,w,cx|{
+                            s.open_files(None,w,cx);
+                            if let Some(tab)=s.files.get(s.file_index) {
+                                tab.file.update(cx,|app,cx|app.new_ssh_bookmark(w,cx));
+                            }
+                        })))
+            ))
+            .when(!empty, |d|d.child(div().flex().flex_col().flex_1().min_h_0().px(px(6.)).child(items))
+                .child(div().h(px(28.)).flex_none().px(px(12.)).flex().items_center().gap(px(6.))
+                    .border_t_1().border_color(theme::border()).text_size(px(11.5)).text_color(theme::text_secondary())
+                    .child(icon.view(14.).text_color(theme::accent_cyan())).child(target)))
     }
 }
 
@@ -282,11 +321,13 @@ mod tests {
     #[test]
     fn virtual_rows_keep_section_offsets_and_connection_details() {
         let mut hosts = Hosts(Vec::new());
+        assert!(hosts.is_empty());
         hosts.extend(
             "SFTP",
             (0..1000).map(|i| SftpProfile::new(format!("host-{i}"))),
         );
         hosts.extend("config", std::iter::once(SftpProfile::new("alias")));
+        assert!(!hosts.is_empty());
         assert!(hosts.profile(0).is_none());
         assert_eq!(hosts.profile(1000).unwrap().host, "host-999");
         assert!(hosts.profile(1001).is_none());

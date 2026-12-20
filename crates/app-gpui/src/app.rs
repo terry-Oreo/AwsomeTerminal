@@ -284,6 +284,12 @@ impl MySftpApp {
             .unwrap_or_else(|| tr("新连接").into())
     }
 
+    pub(crate) fn new_ssh_bookmark(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.bookmarks_open && self.modal.is_none() && !self.connecting {
+            self.open_bookmark_modal(w, ProtocolKind::Sftp, None, None, cx);
+        }
+    }
+
     pub(crate) fn manage_ssh(&mut self, cx: &mut Context<Self>) {
         self.bookmark_category = BookmarkCategory::Sftp;
         if !self.bookmarks_open {
