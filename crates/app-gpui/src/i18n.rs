@@ -465,6 +465,8 @@ fn english_label(label: &str) -> &str {
         "拉伸" => "Stretch",
         "本地终端" => "Local terminal",
         "字号与编码" => "Font size and encoding",
+        "系统盘容量未知" => "Root disk capacity unknown",
+        "未知" => "Unknown",
         "处理器使用率" => "CPU usage",
         "内存使用率" => "Memory usage",
         "交换空间使用率" => "Swap usage",

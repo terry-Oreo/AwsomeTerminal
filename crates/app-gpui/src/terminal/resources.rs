@@ -37,6 +37,34 @@ struct Sample {
     swap: f64,
     rx: f64,
     tx: f64,
+    disk: Option<Disk>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Disk {
+    total: u64,
+    available: u64,
+}
+
+impl Disk {
+    fn parse(total: &str, available: &str) -> Option<Self> {
+        let total = total.parse().ok()?;
+        let available = available.parse().ok()?;
+        (total > 0 && available <= total).then_some(Self { total, available })
+    }
+
+    fn percentage(self) -> f64 {
+        100. * self.used() as f64 / self.total as f64
+    }
+
+    fn detail(self) -> String {
+        tf!("系统盘 /   已用 {}   可用 {}   共 {}", "Root /   Used {}   Available {}   Total {}",
+            theme::format_bytes(self.used()), theme::format_bytes(self.available), theme::format_bytes(self.total))
+    }
+
+    fn used(self) -> u64 {
+        self.total - self.available
+    }
 }
 
 impl Sample {
@@ -63,6 +91,7 @@ impl Sample {
             next()?,
             next()?,
         );
+        let disk = fields.next().zip(fields.next()).and_then(|(total, free)| Disk::parse(total, free));
         if fields.next().is_some()
             || mem == 0.
             || used > mem
@@ -83,6 +112,7 @@ impl Sample {
             },
             rx,
             tx,
+            disk,
         })
     }
 
@@ -290,6 +320,18 @@ impl Workspace {
             .border_color(theme::border())
             .text_size(px(11.))
             .text_color(theme::text_secondary());
+        let disk = series.and_then(|s| s.last?.disk);
+        let disk_color = match disk.map(Disk::percentage) {
+            Some(v) if v >= 95. => theme::accent_red(),
+            Some(v) if v >= 85. => theme::accent_amber(),
+            Some(_) => theme::accent_cyan(),
+            None => theme::text_secondary(),
+        };
+        bar = bar.child(div().id("status-disk").flex().items_center().gap(px(5.))
+            .tooltip(tabs::hint(disk.map(Disk::detail).unwrap_or_else(|| tr("系统盘容量未知").into())))
+            .child(Icon::Drive.view(14.).text_color(disk_color))
+            .child(div().font_family(theme::mono_font()).text_color(theme::text_primary())
+                .child(disk.map(|d|format!("{:.0}%",d.percentage())).unwrap_or_else(||tr("未知").into()))));
         let Some((series, values)) = series.and_then(|s| Some((s, s.values.back()?))) else {
             return bar.child(if series.is_some_and(|s| s.failed) {
                 tr("资源不可用")
@@ -389,6 +431,17 @@ mod tests {
         assert!(s.values.is_empty() && s.failed);
     }
     #[test]
+    fn disk_capacity_is_optional_and_never_a_fake_zero() {
+        for (suffix, expected) in [
+            (" 100 22", Some(78)), (" 100 0", Some(100)), (" 100 100", Some(0)),
+            (" 0 0", None), (" 100 110", None), (" 100 -1", None), ("", None),
+        ] {
+            let s = Sample::parse(&format!("oreo 20 100 50 100 0 0 200 400{suffix}")).unwrap();
+            assert_eq!(s.disk.map(Disk::used), expected);
+        }
+    }
+
+    #[test]
     fn linux_probe_excludes_loopback_and_guest_ticks() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         std::fs::create_dir_all(dir.join("net")).unwrap();
@@ -401,14 +454,14 @@ mod tests {
         std::fs::write(dir.join("net/dev"), "lo: 111 0 0 0 0 0 0 0 222 0 0 0 0 0 0 0\neth0: 40000000001 0 0 0 0 0 0 0 100 0 0 0 0 0 0 0\n").unwrap();
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(PROBE.replace("/proc/", "./"))
+            .arg(PROBE.replace("/proc/", "./").replace("df -Pk /", "printf 'header\\n/dev/root 1000 100 895 11%% /\\n'"))
             .current_dir(&dir)
             .output()
             .unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(
             String::from_utf8(out.stdout).unwrap().trim(),
-            "oreo 65 100 81920 102400 0 0 40000000001 100"
+            "oreo 65 100 81920 102400 0 0 40000000001 100 1024000 916480"
         );
     }
 
@@ -425,5 +478,8 @@ mod tests {
             second.total
         );
         assert!(second.ram > 0.);
+        let disk = second.disk.unwrap();
+        assert!(disk.used() > 0);
+        eprintln!("root disk: {disk:?}");
     }
 }
