@@ -132,18 +132,19 @@ impl SshConnection {
         let mut jump_chain: Vec<SshConnection> = Vec::new();
 
         // 1. Establish hop-by-hop ProxyJump chain if configured.
-        for hop in &cfg.proxy_jump {
-            let hop_cfg = cfg.for_jump_hop(hop)?;
+        // A target password must never be tried against an intermediate host.
+        let hop_creds = AuthCredentials::default();
+        for hop_cfg in cfg.jump_chain()? {
             let next = if let Some(prev) = jump_chain.last() {
                 let channel = prev
                     .handle
                     .channel_open_direct_tcpip(&hop_cfg.hostname, hop_cfg.port as u32, "127.0.0.1", 0)
                     .await
                     .map_err(map_russh_error)?;
-                connect_over_stream(hop_cfg, channel.into_stream(), creds, &interaction, Vec::new())
+                connect_over_stream(hop_cfg, channel.into_stream(), &hop_creds, &interaction, Vec::new())
                     .await?
             } else {
-                connect_direct_or_proxy_cmd(hop_cfg, creds, &interaction).await?
+                connect_direct_or_proxy_cmd(hop_cfg, &hop_creds, &interaction).await?
             };
             jump_chain.push(next);
         }
@@ -272,7 +273,7 @@ async fn connect_direct_or_proxy_cmd(
         connect_over_stream(cfg, stream, creds, interaction, Vec::new()).await
     } else {
         let addr = format!("{}:{}", cfg.hostname, cfg.port);
-        let tcp = tokio::time::timeout(cfg.connect_timeout, TcpStream::connect(&addr))
+        let tcp = tokio::time::timeout(cfg.connect_timeout, TcpStream::connect((cfg.hostname.as_str(), cfg.port)))
             .await
             .map_err(|_| CoreError::Timeout(format!("TCP connect to {addr} timed out")))?
             .map_err(|e| CoreError::Disconnected(format!("TCP connect to {addr}: {e}")))?;

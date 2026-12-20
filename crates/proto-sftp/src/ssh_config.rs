@@ -14,38 +14,57 @@ pub struct JumpHop {
 }
 
 impl JumpHop {
-    pub fn parse(raw: &str) -> CoreResult<Self> {
-        let s = raw.trim();
-        if s.is_empty() {
-            return Err(CoreError::Config("empty ProxyJump hop".into()));
+    pub fn parse_list(raw: &str) -> CoreResult<Vec<Self>> {
+        if raw.eq_ignore_ascii_case("none") {
+            return Ok(Vec::new());
         }
-        let (user, host_port) = match s.split_once('@') {
+        raw.split(',').map(Self::parse).collect()
+    }
+
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        let invalid = || CoreError::Config(format!("invalid ProxyJump hop: {raw:?}"));
+        let s = raw.strip_prefix("ssh://").unwrap_or(raw);
+        let (user, address) = match s.split_once('@') {
+            Some(("", _)) => return Err(invalid()),
             Some((u, hp)) => (Some(u.to_string()), hp),
             None => (None, s),
         };
-        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
-            let (h, p_part) = rest
-                .split_once(']')
-                .ok_or_else(|| CoreError::Config(format!("invalid IPv6 hop: {raw}")))?;
-            let port = if let Some(p_str) = p_part.strip_prefix(':') {
-                Some(
-                    p_str
-                        .parse::<u16>()
-                        .map_err(|_| CoreError::Config(format!("invalid jump port: {raw}")))?,
-                )
-            } else {
-                None
-            };
-            (h.to_string(), port)
-        } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-            let port = p_str
-                .parse::<u16>()
-                .map_err(|_| CoreError::Config(format!("invalid jump port: {raw}")))?;
-            (h.to_string(), Some(port))
+        let (host, suffix) = if let Some(rest) = address.strip_prefix('[') {
+            let (h, suffix) = rest.split_once(']').ok_or_else(invalid)?;
+            h.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+            (h, suffix)
         } else {
-            (host_port.to_string(), None)
+            address.split_at(address.find(':').unwrap_or(address.len()))
         };
-        Ok(Self { user, host, port })
+        if host.is_empty()
+            || host.starts_with('-')
+            || host.eq_ignore_ascii_case("none")
+            || host.contains(['[', ']', '@'])
+            || s.contains([',', '/', '\0'])
+            || s.chars().any(char::is_whitespace)
+        {
+            return Err(invalid());
+        }
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            let digits = suffix.strip_prefix(':').ok_or_else(invalid)?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            Some(
+                digits
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or_else(invalid)?,
+            )
+        };
+        Ok(Self {
+            user,
+            host: host.into(),
+            port,
+        })
     }
 }
 
@@ -76,6 +95,7 @@ pub struct ResolvedSftpConfig {
     pub bandwidth_limit_down_bps: Option<u64>,
     pub follow_symlinks: bool,
     pub ssh_config_path: Option<PathBuf>,
+    pub use_ssh_config: bool,
 }
 
 impl ResolvedSftpConfig {
@@ -147,30 +167,39 @@ impl ResolvedSftpConfig {
         let use_ssh_agent = profile.use_ssh_agent
             && !matches!(identity_agent.as_deref(), Some("none") | Some("NONE"));
 
-        let mut proxy_jump = Vec::new();
-        if let Some(pj) = &profile.proxy_jump {
-            for item in pj.split(',') {
-                let trimmed = item.trim();
-                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
-                    proxy_jump.push(JumpHop::parse(trimmed)?);
-                }
+        let configured_jump = params
+            .as_ref()
+            .and_then(|p| p.proxy_jump.as_ref())
+            .map(|v| v.join(","));
+        let jump = profile.proxy_jump.as_ref().or_else(|| {
+            if profile.proxy_command.is_none() {
+                configured_jump.as_ref()
+            } else {
+                None
             }
-        } else if let Some(cfg_pj) = params.as_ref().and_then(|p| p.proxy_jump.as_ref()) {
-            for entry in cfg_pj {
-                for item in entry.split(',') {
-                    let trimmed = item.trim();
-                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
-                        proxy_jump.push(JumpHop::parse(trimmed)?);
-                    }
-                }
-            }
-        }
-
+        });
+        let proxy_jump = jump
+            .map(|value| JumpHop::parse_list(value))
+            .transpose()?
+            .unwrap_or_default();
         let proxy_command = profile
             .proxy_command
             .clone()
-            .or_else(|| params.as_ref().and_then(|p| p.proxy_command.clone()))
-            .filter(|c| !c.eq_ignore_ascii_case("none") && !c.trim().is_empty());
+            .or_else(|| {
+                if profile.proxy_jump.is_none() {
+                    params.as_ref().and_then(|p| p.proxy_command.clone())
+                } else {
+                    None
+                }
+            })
+            .filter(|c| !c.eq_ignore_ascii_case("none"));
+        if let Some(cmd) = &proxy_command
+            && (cmd.trim().is_empty() || !proxy_jump.is_empty())
+        {
+            return Err(CoreError::Config(
+                "empty ProxyCommand or conflicting ProxyJump and ProxyCommand".into(),
+            ));
+        }
 
         let preferred_auths = if !profile.preferred_auths.is_empty() {
             profile.preferred_auths.clone()
@@ -221,10 +250,7 @@ impl ResolvedSftpConfig {
             .and_then(|p| p.server_alive_count_max)
             .unwrap_or(3);
 
-        let compression = params
-            .as_ref()
-            .and_then(|p| p.compression)
-            .unwrap_or(false);
+        let compression = params.as_ref().and_then(|p| p.compression).unwrap_or(false);
 
         Ok(Self {
             original_host: profile.host.clone(),
@@ -251,7 +277,35 @@ impl ResolvedSftpConfig {
             bandwidth_limit_down_bps: profile.bandwidth_limit_down_bps,
             follow_symlinks: profile.follow_symlinks,
             ssh_config_path: profile.ssh_config_path.clone(),
+            use_ssh_config: profile.use_ssh_config,
         })
+    }
+
+    /// Like OpenSSH -J a,b, the explicit path to b wins. The first hop
+    /// can itself be an alias behind a further bastion. Resolve before dialing.
+    pub(crate) fn jump_chain(&self) -> CoreResult<Vec<Self>> {
+        let mut chain = Vec::new();
+        let mut pending = self.proxy_jump.clone();
+        while let Some(hop) = pending.pop() {
+            let cfg = self.for_jump_hop(&hop)?;
+            if chain.len() >= 32
+                || std::iter::once(self).chain(chain.iter()).any(|prev| {
+                    prev.original_host.eq_ignore_ascii_case(&cfg.original_host)
+                        && prev.port == cfg.port
+                        && prev.username == cfg.username
+                })
+            {
+                return Err(CoreError::Config(
+                    "cyclic or excessive ProxyJump chain".into(),
+                ));
+            }
+            if pending.is_empty() {
+                pending.clone_from(&cfg.proxy_jump);
+            }
+            chain.push(cfg);
+        }
+        chain.reverse();
+        Ok(chain)
     }
 
     /// Creates a `ResolvedSftpConfig` for an intermediate `ProxyJump` hop, respecting `~/.ssh/config`.
@@ -260,6 +314,7 @@ impl ResolvedSftpConfig {
         hop_profile.port = hop.port;
         hop_profile.username = hop.user.clone();
         hop_profile.known_hosts_path = Some(self.known_hosts_path.clone());
+        hop_profile.use_ssh_config = self.use_ssh_config;
         hop_profile.ssh_config_path = self.ssh_config_path.clone();
         hop_profile.use_ssh_agent = self.use_ssh_agent;
         hop_profile.connect_timeout_secs = self.connect_timeout.as_secs().max(1);
@@ -328,6 +383,49 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn jump_list_rejects_broken_routes() {
+        for value in [
+            "", ",", "x,", ",x", "a,,b", "none,b", "@host", "u@", "h:0", "h:65536", "[::1]bad",
+            "[::1]:0", "user@a@b", "a b", "a:-1",
+        ] {
+            assert!(JumpHop::parse_list(value).is_err(), "{value}");
+        }
+        let hops = JumpHop::parse_list("a,dev@[::1]:2022").unwrap();
+        assert_eq!(hops[1].host, "::1");
+        assert_eq!(hops[1].port, Some(2022));
+        assert!(JumpHop::parse_list("none").unwrap().is_empty());
+    }
+
+    #[test]
+    fn nested_jump_and_cycle_are_resolved_before_dialing() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "Host end\n ProxyJump inner\nHost inner\n ProxyJump bob@outer:2233\nHost outer\n Port 2200").unwrap();
+        let mut p = SftpProfile::new("end");
+        p.ssh_config_path = Some(file.path().into());
+        let chain = ResolvedSftpConfig::from_profile(&p)
+            .unwrap()
+            .jump_chain()
+            .unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].port, 2233);
+        assert_eq!(chain[0].username, "bob");
+        writeln!(file, " ProxyJump inner").unwrap();
+        assert!(
+            ResolvedSftpConfig::from_profile(&p)
+                .unwrap()
+                .jump_chain()
+                .is_err()
+        );
+        p.use_ssh_config = false;
+        p.proxy_jump = Some("outer".into());
+        let chain = ResolvedSftpConfig::from_profile(&p)
+            .unwrap()
+            .jump_chain()
+            .unwrap();
+        assert_eq!(chain[0].port, 22);
+    }
 
     #[test]
     fn resolves_ssh_config_alias_and_jump() {

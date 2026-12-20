@@ -215,6 +215,9 @@ async fn proxy_jump_and_proxy_command_and_ssh_config() {
     bastion_cfg.password = None;
     bastion_cfg.authorized_keys = vec![key.public_key().clone()];
     bastion_cfg.host_seed = [31u8; 32];
+    let mut edge_cfg = bastion_cfg.clone();
+    edge_cfg.host_seed = [33u8; 32];
+    let edge = RunningMockServer::start(edge_cfg).await;
     let bastion = RunningMockServer::start(bastion_cfg).await;
 
     let mut target_cfg = MockServerConfig::default();
@@ -257,6 +260,34 @@ async fn proxy_jump_and_proxy_command_and_ssh_config() {
     let home = sess.home_dir().await.unwrap();
     sess.touch(&home.join("via_jump.txt")).await.unwrap();
     assert!(target.root().join("via_jump.txt").exists());
+
+    // Two different randomized ports, explicit user and alias on both hops.
+    let path = profile.ssh_config_path.as_ref().unwrap();
+    let config = std::fs::read_to_string(path).unwrap();
+    let config = format!(
+        "Host edge\n HostName {}\n IdentityFile {}\n IdentitiesOnly yes\n{}",
+        edge.host(), key_path.display(),
+        config.replace("ProxyJump jump-box", &format!(
+            "ProxyJump bastion@edge:{},jump-box:{}", edge.port(), bastion.port()
+        ))
+    );
+    std::fs::write(path, &config).unwrap();
+    let double = connect_sftp(&profile, &AuthCredentials::default(), Arc::new(NonInteractiveHandler::tofu()))
+        .await.expect("two hops");
+    assert!(double.exists(&home.join("via_jump.txt")).await.unwrap());
+
+    // The target is directly reachable. Breaking either hop must fail the operation.
+    for port in [edge.port(), bastion.port()] {
+        let guard = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed = guard.local_addr().unwrap().port();
+        drop(guard);
+        std::fs::write(path, config.replace(&format!(":{port}"), &format!(":{closed}"))).unwrap();
+        assert!(connect_sftp(&profile, &AuthCredentials::default(), Arc::new(NonInteractiveHandler::tofu()))
+            .await.is_err());
+    }
+    std::fs::write(path, config.replace(",jump-box", ",,jump-box")).unwrap();
+    assert!(connect_sftp(&profile, &AuthCredentials::default(), Arc::new(NonInteractiveHandler::tofu()))
+        .await.is_err());
 
     // Also test ProxyCommand using /usr/bin/nc
     let mut pc_profile = base_profile(&target, &tmp);
