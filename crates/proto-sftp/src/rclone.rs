@@ -50,6 +50,10 @@ pub async fn mounted(path: &Path) -> CoreResult<SftpSessionHandle> {
 }
 
 async fn start(bin: &Path, target: &str, config: Option<&Path>) -> CoreResult<SftpSessionHandle> {
+    SftpSessionHandle::stdio(command(bin, target, config)).await
+}
+
+fn command(bin: &Path, target: &str, config: Option<&Path>) -> Command {
     let mut cmd = Command::new(bin);
     cmd.args([
         "serve",
@@ -70,7 +74,7 @@ async fn start(bin: &Path, target: &str, config: Option<&Path>) -> CoreResult<Sf
         cmd.arg("--config").arg(config);
     }
     cmd.arg("--").arg(target);
-    SftpSessionHandle::stdio(cmd).await
+    cmd
 }
 
 #[test]
@@ -147,6 +151,23 @@ async fn roundtrip_through_private_stdio() {
 #[tokio::test]
 #[ignore = "requires rclone and loopback sockets"]
 async fn webdav_via_stdio_roundtrip() {
+    loopback_roundtrip("webdav", false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires rclone and loopback sockets"]
+async fn ftp_via_stdio_roundtrip() {
+    loopback_roundtrip("ftp", false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires rclone, OpenSSL, pyftpdlib with pyOpenSSL and loopback sockets"]
+async fn explicit_ftps_via_stdio_roundtrip() {
+    loopback_roundtrip("ftp", true).await;
+}
+
+#[cfg(test)]
+async fn loopback_roundtrip(protocol: &str, tls: bool) {
     use core_model::RemotePath;
     use core_proto::{ProtocolSession, TransferMetrics};
     use std::{sync::Arc, time::Duration};
@@ -159,25 +180,106 @@ async fn webdav_via_stdio_roundtrip() {
         .local_addr()
         .unwrap();
     let cfg = tmp.path().join("test.conf");
-    std::fs::write(
-        &cfg,
-        format!("[localdav]\ntype = webdav\nurl = http://{addr}/\nvendor = other\n"),
-    )
-    .unwrap();
     let bin = executable().unwrap();
-    let mut server = Command::new(&bin)
-        .args([
-            "serve",
-            "webdav",
-            "--config",
-            "/dev/null",
-            "--addr",
-            &addr.to_string(),
-        ])
-        .arg(&root)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut serve = Command::new(&bin);
+    serve.args([
+        "serve",
+        protocol,
+        "--config",
+        "/dev/null",
+        "--addr",
+        &addr.to_string(),
+    ]);
+    let mut client = command(&bin, "trial:", Some(&cfg));
+    let fixture = "OreoTerm-loopback-only";
+    let settings = if protocol == "ftp" {
+        serve.args([
+            "--user",
+            "test",
+            "--pass",
+            fixture,
+            "--public-ip",
+            "127.0.0.1",
+        ]);
+        let encoded = Command::new(&bin)
+            .args(["obscure", fixture, "--config", "/dev/null"])
+            .output()
+            .await
+            .unwrap();
+        assert!(encoded.status.success());
+        let pass = String::from_utf8(encoded.stdout).unwrap();
+        format!(
+            "host = 127.0.0.1\nport = {}\nuser = test\npass = {}\nexplicit_tls = {tls}",
+            addr.port(),
+            pass.trim()
+        )
+    } else {
+        format!("url = http://{addr}/\nvendor = other")
+    };
+    std::fs::write(&cfg, format!("[trial]\ntype = {protocol}\n{settings}\n")).unwrap();
+    if tls {
+        let cert = tmp.path().join("localhost.pem");
+        let key = tmp.path().join("localhost.key");
+        let config = tmp.path().join("openssl.cnf");
+        std::fs::write(&config, "[req]\ndistinguished_name = dn\nx509_extensions = ext\n[dn]\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n").unwrap();
+        let issued = Command::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-config",
+            ])
+            .arg(config)
+            .arg("-keyout")
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            issued.status.success(),
+            "{}",
+            String::from_utf8_lossy(&issued.stderr)
+        );
+        let python = std::env::var_os("OREOTERM_TEST_PYTHON").unwrap_or_else(|| "python3".into());
+        serve = Command::new(python);
+        serve
+            .args([
+                "-m",
+                "pyftpdlib",
+                "--tls",
+                "--tls-control-required",
+                "--tls-data-required",
+                "-i",
+                "127.0.0.1",
+                "-p",
+                &addr.port().to_string(),
+                "-u",
+                "test",
+                "-P",
+                fixture,
+                "-w",
+            ])
+            .arg("--certfile")
+            .arg(&cert)
+            .arg("--keyfile")
+            .arg(&key)
+            .arg("-d");
+        // Trust this fixture only in the test client. Keep certificate verification enabled.
+        client.env("RCLONE_CA_CERT", &cert);
+        client
+            .env("RCLONE_CONTIMEOUT", "3s")
+            .env("RCLONE_TIMEOUT", "5s")
+            .env("RCLONE_LOW_LEVEL_RETRIES", "1");
+    }
+    let mut server = serve.arg(&root).kill_on_drop(true).spawn().unwrap();
     tokio::time::timeout(Duration::from_secs(8), async {
         while tokio::net::TcpStream::connect(addr).await.is_err() {
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -185,7 +287,7 @@ async fn webdav_via_stdio_roundtrip() {
     })
     .await
     .unwrap();
-    let session = start(&bin, "localdav:", Some(&cfg)).await.unwrap();
+    let session = SftpSessionHandle::stdio(client).await.unwrap();
     let path = RemotePath::new("/trial.txt");
     let src = tmp.path().join("input");
     let data = vec![77; 131077];
@@ -215,5 +317,20 @@ async fn webdav_via_stdio_roundtrip() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(dst).unwrap(), data);
-    server.kill().await.unwrap();
+    drop(session);
+    if tls {
+        // Let pyftpdlib release its multiprocessing semaphores before exit.
+        let pid = server.id().unwrap();
+        Command::new("/bin/kill")
+            .args(["-INT", &pid.to_string()])
+            .status()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server.wait())
+            .await
+            .unwrap()
+            .unwrap();
+    } else {
+        server.kill().await.unwrap();
+    }
 }
