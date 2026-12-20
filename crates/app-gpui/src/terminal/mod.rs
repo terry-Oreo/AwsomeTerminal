@@ -1,4 +1,5 @@
 mod appearance;
+mod blink;
 pub(crate) mod host;
 mod layout;
 mod links;
@@ -124,7 +125,7 @@ pub struct Workspace {
     sliding: bool,
     divider: Option<Divider>,
     maximized: bool,
-    blink_on: bool,
+    blink: blink::Blink,
     hits: Vec<tools::Hit>,
     tool: Option<tools::Tool>,
     tool_query: String,
@@ -238,7 +239,7 @@ impl Workspace {
             sliding: false,
             divider: None,
             maximized: false,
-            blink_on: true,
+            blink: blink::Blink::default(),
             hits: vec![],
             tool: None,
             tool_query: String::new(),
@@ -276,27 +277,8 @@ impl Workspace {
             cx.notify();
         })
         .detach();
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(550))
-                    .await;
-                if this
-                    .update(cx, |s, cx| {
-                        if !s.show_files && s.prefs.blink {
-                            s.blink_on = !s.blink_on;
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+        cx.observe_window_activation(window, |s, _, cx| s.reset_blink(cx)).detach();
+        cx.observe_window_visibility(window, |s, _, _, cx| s.reset_blink(cx)).detach();
         this
     }
 
@@ -1024,7 +1006,7 @@ impl Workspace {
             }
             Action::Cursor => self.prefs.cursor = (self.prefs.cursor + 1) % 4,
             Action::Blink => {
-                self.blink_on = true;
+                self.reset_blink(cx);
                 self.prefs.blink = !self.prefs.blink;
             }
             Action::SolidAnsi => self.prefs.solid_ansi = !self.prefs.solid_ansi,
@@ -1360,6 +1342,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::activate(self.prefs.scheme);
+        self.sync_blink(window, cx);
         if std::mem::take(&mut self.cwd_changed) {
             self.checkpoint(window);
         }
@@ -1595,17 +1578,13 @@ impl Workspace {
                                         .as_ref()
                                         .filter(|(pid, _)| *pid == s.tabs[s.active].panes[i].id)
                                         .map(|(_, l)| (l.start, l.end));
+                                    let input_focus = focused && s.terminal_focused(w, cx);
                                     let pane = &mut s.tabs[s.active].panes[i];
                                     pane.draw(
                                         bounds,
                                         &s.prefs,
-                                        s.blink_on,
-                                        focused
-                                            && !pane.exited
-                                            && w.is_window_active()
-                                            && s.tool.is_none()
-                                            && s.rename.is_none()
-                                            && !debug_search,
+                                        !s.blink.off,
+                                        input_focus && !pane.exited,
                                         if s.search.is_some() || s.tool.is_some() || s.rename.is_some() {
                                             ""
                                         } else {

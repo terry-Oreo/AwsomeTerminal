@@ -382,7 +382,7 @@ impl Workspace {
             }
             return;
         }
-        self.blink_on = true;
+        self.reset_blink(cx);
         if self.tool.is_some() {
             if self.marked.is_empty() && self.tool_key(ks, w, cx) {
                 cx.stop_propagation();
@@ -591,6 +591,7 @@ impl Workspace {
             self.marked.clear();
         }
         tab.active = i;
+        self.blink = Default::default();
         w.focus(&self.focus, cx);
         if e.button == MouseButton::Left && e.modifiers.platform {
             let p = &tab.panes[i];
@@ -782,6 +783,7 @@ impl EntityInputHandler for Workspace {
             cx.notify();
             return;
         }
+        self.reset_blink(cx);
         self.marked.clear();
         if self.rename.is_some() {
             self.rename_input(text);

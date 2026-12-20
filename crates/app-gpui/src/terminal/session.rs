@@ -130,6 +130,17 @@ fn advance_and_track_scroll(
     }
 }
 
+fn terminal_config(scrollback: usize) -> Config {
+    let mut config = Config {
+        scrolling_history: scrollback.clamp(1_000, 200_000),
+        ..Default::default()
+    };
+    // The UI preference gates blinking separately. An explicit DECSCUSR or
+    // DEC mode 12 can still request a steady cursor until the program resets it.
+    config.default_cursor_style.blinking = true;
+    config
+}
+
 impl Session {
     pub fn start(
         launch: Launch,
@@ -173,10 +184,7 @@ impl Session {
         let replaying = Arc::new(AtomicBool::new(true));
         let scrolled = Arc::new(AtomicI64::new(0));
         let listener = Listener(send.clone(), replaying.clone(), editor.clone());
-        let config = Config {
-            scrolling_history: scrollback.clamp(1_000, 200_000),
-            ..Default::default()
-        };
+        let config = terminal_config(scrollback);
         let term = Arc::new(FairMutex::new(Term::new(config, &GridSize(size), listener)));
         let (tx, messages) = std::sync::mpsc::channel::<Vec<u8>>();
         let mut writer = stream.try_clone()?;
@@ -245,10 +253,7 @@ impl Session {
     }
 
     pub fn set_scrollback(&self, lines: usize) {
-        self.term.lock().set_options(Config {
-            scrolling_history: lines.clamp(1_000, 200_000),
-            ..Default::default()
-        });
+        self.term.lock().set_options(terminal_config(lines));
     }
 
     pub fn persist(&self, keep: bool) {

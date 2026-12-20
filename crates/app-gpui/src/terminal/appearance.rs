@@ -224,9 +224,11 @@ impl Preferences {
     fn upgrade_themes(mut self) -> Self {
         if !self.themed_profiles {
             self.themed_profiles = true;
+            let blink = self.blink;
             self.selected = self.profiles.len();
             self.profiles.push(Look {
                 name: "iTerm2 Default".into(),
+                blink,
                 ..Look::default()
             });
         }
@@ -409,6 +411,19 @@ mod tests {
         let p = Preferences::decode(&serde_json::to_vec(&p).unwrap()).unwrap().upgrade_themes();
         assert_eq!((p.profiles.len(), p.selected, p.font_size), (2, 0, 16));
         assert_eq!(Preferences::default().upgrade_themes().profiles.len(), 3);
+    }
+
+    #[test]
+    fn explicit_steady_cursor_survives_theme_upgrade() {
+        for data in [
+            r#"{"blink":false}"#,
+            r#"{"profiles":[{},{"blink":false}],"selected":1}"#,
+            r#"{"profiles":[{"blink":false}],"themed_profiles":true}"#,
+        ] {
+            let p = Preferences::decode(data.as_bytes()).unwrap().upgrade_themes();
+            assert!(!p.blink);
+        }
+        assert!(Preferences::default().blink);
     }
 
     #[test]

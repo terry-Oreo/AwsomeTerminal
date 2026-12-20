@@ -194,7 +194,7 @@ impl Pane {
                 }
                 if screen.cursor.shape != CursorShape::Hidden
                     && focused
-                    && (!look.blink || blink_on)
+                    && (!look.blink || !term.cursor_style().blinking || blink_on)
                 {
                     let shape = match look.cursor {
                         1 => CursorShape::Block,
@@ -211,6 +211,11 @@ impl Pane {
                                 point(origin.x, rect.bottom() - px(2.)),
                                 size(width, px(2.)),
                             ))
+                        }
+                        // A block over a one-cell Shift selection would completely
+                        // obscure the highlight. Keep its outline on the selected cell.
+                        _ if screen.selection.is_some_and(|s| s.contains(item.point)) => {
+                            hollow = Some(rect);
                         }
                         _ => {
                             bg = cursor_accent;
@@ -302,7 +307,7 @@ impl Pane {
             window.paint_quad(fill(
                 Bounds::new(
                     self.cursor.origin,
-                    size(cell.width * marked.len() as f32, cell.height),
+                    size(cell.width * unicode_width::UnicodeWidthStr::width(marked) as f32, cell.height),
                 ),
                 rgb(scheme.base),
             ));
