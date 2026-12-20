@@ -9,6 +9,25 @@ pub enum ProtocolKind {
     #[default]
     Sftp,
     S3,
+    Ftp,
+    Ftps,
+    FtpsImplicit,
+}
+
+impl ProtocolKind {
+    pub fn is_ftp(self) -> bool {
+        matches!(self, Self::Ftp | Self::Ftps | Self::FtpsImplicit)
+    }
+
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Self::Sftp => "sftp",
+            Self::S3 => "s3",
+            Self::Ftp => "ftp",
+            Self::Ftps => "ftps",
+            Self::FtpsImplicit => "ftps-implicit",
+        }
+    }
 }
 
 /// S3 request signing algorithm (modern SigV4 vs legacy SigV2 vs unsigned anonymous).
@@ -223,6 +242,8 @@ impl SftpProfile {
     pub fn effective_port(&self) -> u16 {
         match self.protocol {
             ProtocolKind::Sftp => self.port.unwrap_or(22),
+            ProtocolKind::Ftp | ProtocolKind::Ftps => self.port.unwrap_or(21),
+            ProtocolKind::FtpsImplicit => self.port.unwrap_or(990),
             ProtocolKind::S3 => self.port.unwrap_or_else(|| {
                 if self.s3_options().use_tls { 443 } else { 80 }
             }),

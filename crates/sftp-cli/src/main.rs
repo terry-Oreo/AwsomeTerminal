@@ -630,6 +630,9 @@ async fn main() -> Result<()> {
     }
 
     let (profile, default_remote, mut s3_creds) = resolve_profile(&cli, &store)?;
+    if profile.protocol.is_ftp() {
+        anyhow::bail!("Open FTP and FTPS bookmarks in OreoTerm File Transfer");
+    }
     let cred_store = default_credential_store();
 
     let interaction: Arc<dyn InteractionHandler> = Arc::new(CliInteractionHandler {
@@ -1140,10 +1143,7 @@ fn handle_bookmark_cmd(store: &AppStore, action: &BookmarkCmd) -> Result<()> {
     match action {
         BookmarkCmd::List => {
             for b in store.list_bookmarks()? {
-                let proto = match b.protocol {
-                    ProtocolKind::Sftp => "sftp",
-                    ProtocolKind::S3 => "s3",
-                };
+                let proto = b.protocol.scheme();
                 println!(
                     "[{proto}]\t{}\t{}@{}:{}",
                     b.nickname,
@@ -1173,6 +1173,7 @@ fn handle_bookmark_cmd(store: &AppStore, action: &BookmarkCmd) -> Result<()> {
             let proto: ProtocolKind = (*protocol).into();
             let mut p = match proto {
                 ProtocolKind::Sftp => SftpProfile::new(host),
+                ProtocolKind::Ftp | ProtocolKind::Ftps | ProtocolKind::FtpsImplicit => anyhow::bail!("Use OreoTerm File Transfer"),
                 ProtocolKind::S3 => SftpProfile::new_s3(host),
             };
             p.nickname = nickname.clone();

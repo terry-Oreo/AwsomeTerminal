@@ -327,6 +327,7 @@ impl Form {
                 (host, port)
             };
         let mut p = match self.protocol {
+            kind @ (ProtocolKind::Ftp | ProtocolKind::Ftps | ProtocolKind::FtpsImplicit) => SftpProfile { protocol: kind, ..SftpProfile::new(&host) },
             ProtocolKind::Sftp => SftpProfile::new(&host),
             ProtocolKind::S3 => SftpProfile::new_s3(&host),
         };
@@ -345,7 +346,7 @@ impl Form {
         p.port = port;
         p.username = value(&self.user);
         p.default_path = value(&self.path);
-        if !p.is_s3() {
+        if p.protocol == ProtocolKind::Sftp {
             p.proxy_jump = value(&self.jump);
             if let Some(jump) = &p.proxy_jump {
                 proto_sftp::JumpHop::parse_list(jump).map_err(|e| e.to_string())?;

@@ -58,6 +58,7 @@ enum ModalState {
         reply: Option<oneshot::Sender<HostKeyDecision>>,
     },
     Password {
+        protocol: ProtocolKind,
         username: String,
         host: String,
         input: Entity<TextInput>,
@@ -343,6 +344,14 @@ impl MySftpApp {
         cx.notify();
     }
 
+    fn finish_password(&mut self, accept: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ModalState::Password { input, reply: Some(tx), .. }) = self.modal.take() {
+            let _ = tx.send(accept.then(|| input.read(cx).value().to_string()));
+        }
+        w.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     fn handle_interaction_request(&mut self, req: GuiInteractionRequest, cx: &mut Context<Self>) {
         self.modal = Some(match req {
             GuiInteractionRequest::VerifyHostKey { prompt, reply } => ModalState::HostKey {
@@ -350,12 +359,19 @@ impl MySftpApp {
                 reply: Some(reply),
             },
             GuiInteractionRequest::Password {
+                protocol,
                 username,
                 host,
                 reply,
             } => {
-                let input = cx.new(|cx| TextInput::new("输入 SSH 密码...", cx).masked(true));
+                let input = cx.new(|cx| TextInput::new("密码", cx).masked(true));
+                let window = self.window;
+                let focus = input.clone();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, w, cx| w.focus(&focus.focus_handle(cx), cx));
+                });
                 ModalState::Password {
+                    protocol,
                     username,
                     host,
                     input,
@@ -627,12 +643,13 @@ impl MySftpApp {
                 .map(|u| format!("{u}@"))
                 .unwrap_or_default();
             format!(
-                "sftp://{user}{host}:{port}{}",
+                "{}://{user}{host}:{port}{}", profile.protocol.scheme(),
                 profile.default_path.as_deref().unwrap_or("")
             )
         };
+        let protocol = profile.protocol;
         let s3_target = connection_error::S3Failure::new(&profile);
-        let connection = self.bridge.new_connection(&label, Some(profile.id));
+        let connection = self.bridge.new_connection(&label, Some(&profile));
         Self::spawn_interaction_listener(label.clone(), connection.take_interaction_rx().unwrap(), cx);
         cx.spawn(async move |this, cx| {
             let bridge = Arc::clone(&connection);
@@ -682,6 +699,13 @@ impl MySftpApp {
                             };
                             app.set_status(status, true, cx);
                             app.s3_failure = Some(failure);
+                        } else if protocol.is_ftp() {
+                            let hint = if protocol == ProtocolKind::Ftp {
+                                tr("FTP 连接失败，请检查地址、端口、账号密码和目录权限。")
+                            } else {
+                                tr("FTPS 连接失败，请检查 TLS 模式、证书、端口和账号密码。未尝试明文连接。")
+                            };
+                            app.set_status(format!("{hint} · {err}"), true, cx);
                         } else {
                             app.set_status(tf!("连接失败: {err}", "Connection failed: {err}"), true, cx);
                         }
@@ -2900,33 +2924,20 @@ impl MySftpApp {
                     )
             }
             ModalState::Password {
+                protocol,
                 username,
                 host,
                 input,
                 ..
             } => modal_card(
                 tf!("输入密码 ({username}@{host})", "Password for {username}@{host}"),
-                field(Icon::Lock, tr("密码"), input),
+                div().flex().flex_col().gap(px(10.))
+                    .when(protocol.is_ftp(), |d| d.child(ftp_notice(*protocol)))
+                    .child(field(Icon::Lock, tr("密码"), input)),
                 tr("取消"),
                 tr("确认"),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::Password {
-                        reply: Some(tx), ..
-                    }) = this.modal.take()
-                    {
-                        let _ = tx.send(None);
-                    }
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::Password { input, reply, .. }) = this.modal.take() {
-                        let val = input.read(cx).value().to_string();
-                        if let Some(tx) = reply {
-                            let _ = tx.send(Some(val));
-                        }
-                    }
-                    cx.notify();
-                }),
+                cx.listener(|this, _, w, cx| this.finish_password(false, w, cx)),
+                cx.listener(|this, _, w, cx| this.finish_password(true, w, cx)),
             ),
             ModalState::Passphrase {
                 key_path, input, ..
@@ -3395,6 +3406,11 @@ impl Render for MySftpApp {
             .text_color(theme::text_primary())
             .font_family(".SystemUIFont")
             .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, window, cx| {
+                if matches!(s.modal, Some(ModalState::Password { .. })) && matches!(e.keystroke.key.as_str(), "escape" | "enter") {
+                    s.finish_password(e.keystroke.key == "enter", window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(ModalState::SaveBookmark(form)) = &s.modal {
                     match e.keystroke.key.as_str() {
                         "escape" => s.dismiss_bookmark(window, cx),
@@ -3541,6 +3557,20 @@ impl Render for MySftpApp {
                 el.child(self.render_modal(modal, window, cx))
             })
     }
+}
+
+fn ftp_notice(protocol: ProtocolKind) -> gpui::Div {
+    let plain = protocol == ProtocolKind::Ftp;
+    let color = if plain { theme::accent_amber() } else { theme::accent_green() };
+    let message = match protocol {
+        ProtocolKind::Ftp => tr("FTP 不加密，用户名、密码和文件均明文传输。建议使用 FTPS。"),
+        ProtocolKind::FtpsImplicit => tr("隐式 FTPS · 从连接开始使用 TLS，校验证书。默认端口 990。"),
+        _ => tr("显式 FTPS · 登录前要求 TLS，校验证书。默认端口 21。"),
+    };
+    div().flex().gap(px(8.)).items_center().p(px(9.)).rounded(px(6.))
+        .text_size(px(12.)).text_color(color).bg(theme::tint(color, 0.08))
+        .child(if plain { Icon::Globe } else { Icon::Lock }.view(15.).text_color(color))
+        .child(div().flex_1().child(message))
 }
 
 fn selection_bar() -> gpui::Div {
@@ -3817,7 +3847,7 @@ fn modal_card(
 }
 
 fn same_endpoint(current: &SftpProfile, target: &SftpProfile) -> bool {
-    !current.is_s3() && !target.is_s3()
+    current.protocol == ProtocolKind::Sftp && target.protocol == ProtocolKind::Sftp
         && current.host.eq_ignore_ascii_case(&target.host)
         && current.port == target.port
         && current.username == target.username

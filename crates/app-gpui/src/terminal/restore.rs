@@ -56,7 +56,7 @@ impl Remote {
             .into_iter()
             .find(|p| {
                 p.id == self.id
-                    && !p.is_s3()
+                    && p.protocol == core_model::ProtocolKind::Sftp
                     && p.host == self.host
                     && p.port == self.port
                     && p.username == self.username

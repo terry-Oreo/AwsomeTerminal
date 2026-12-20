@@ -220,6 +220,9 @@ pub fn export_duck_plist(profile: &SftpProfile) -> CoreResult<String> {
 
     let proto_str = match profile.protocol {
         ProtocolKind::Sftp => "sftp",
+        ProtocolKind::Ftp | ProtocolKind::Ftps | ProtocolKind::FtpsImplicit => {
+            return Err(CoreError::Unsupported("FTP .duck export is unavailable".into()));
+        }
         ProtocolKind::S3 => {
             if profile.s3_options().use_tls {
                 "s3"

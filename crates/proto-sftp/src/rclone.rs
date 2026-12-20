@@ -1,5 +1,6 @@
 //! A single rclone process serves a named remote through private stdio, with no
 //! listening socket, shell command line, SSH login or virtual write-back cache.
+pub mod ftp;
 use super::SftpSessionHandle;
 use core_model::{CoreError, CoreResult};
 use std::path::{Path, PathBuf};
@@ -190,33 +191,20 @@ async fn loopback_roundtrip(protocol: &str, tls: bool) {
         "--addr",
         &addr.to_string(),
     ]);
-    let mut client = command(&bin, "trial:", Some(&cfg));
     let fixture = "OreoTerm-loopback-only";
-    let settings = if protocol == "ftp" {
-        serve.args([
-            "--user",
-            "test",
-            "--pass",
-            fixture,
-            "--public-ip",
-            "127.0.0.1",
-        ]);
-        let encoded = Command::new(&bin)
-            .args(["obscure", fixture, "--config", "/dev/null"])
-            .output()
-            .await
-            .unwrap();
-        assert!(encoded.status.success());
-        let pass = String::from_utf8(encoded.stdout).unwrap();
-        format!(
-            "host = 127.0.0.1\nport = {}\nuser = test\npass = {}\nexplicit_tls = {tls}",
-            addr.port(),
-            pass.trim()
-        )
+    let mut profile = core_model::SftpProfile::new("127.0.0.1");
+    profile.port = Some(addr.port());
+    profile.username = Some("test".into());
+    profile.protocol = if tls { core_model::ProtocolKind::Ftps } else { core_model::ProtocolKind::Ftp };
+    let mut client = if protocol == "ftp" {
+        serve.args(["--user", "test", "--pass", fixture, "--public-ip", "127.0.0.1"]);
+        let client = ftp::client(&bin, &profile, fixture).await.unwrap();
+        assert!(!client.as_std().get_args().any(|s| s.to_string_lossy().contains(fixture)));
+        client
     } else {
-        format!("url = http://{addr}/\nvendor = other")
+        std::fs::write(&cfg, format!("[trial]\ntype = webdav\nurl = http://{addr}/\nvendor = other\n")).unwrap();
+        command(&bin, "trial:", Some(&cfg))
     };
-    std::fs::write(&cfg, format!("[trial]\ntype = {protocol}\n{settings}\n")).unwrap();
     if tls {
         let cert = tmp.path().join("localhost.pem");
         let key = tmp.path().join("localhost.key");
@@ -287,6 +275,17 @@ async fn loopback_roundtrip(protocol: &str, tls: bool) {
     })
     .await
     .unwrap();
+    if protocol == "ftp" {
+        let mut required = profile.clone();
+        required.protocol = core_model::ProtocolKind::Ftps;
+        let attempt = ftp::client(&bin, &required, fixture).await.unwrap();
+        // Neither a plain server nor a self-signed certificate is acceptable.
+        let rejected = tokio::time::timeout(Duration::from_secs(15), async {
+            let session = SftpSessionHandle::stdio(attempt).await?;
+            session.list(&RemotePath::root()).await
+        }).await.unwrap();
+        assert!(rejected.is_err(), "FTPS must not downgrade or skip certificate checks");
+    }
     let session = SftpSessionHandle::stdio(client).await.unwrap();
     let path = RemotePath::new("/trial.txt");
     let src = tmp.path().join("input");
@@ -304,6 +303,7 @@ async fn loopback_roundtrip(protocol: &str, tls: bool) {
         )
         .await
         .unwrap();
+    assert!(session.list(&RemotePath::root()).await.unwrap().iter().any(|f| f.path == path));
     let dst = tmp.path().join("output");
     session
         .download_to_file(

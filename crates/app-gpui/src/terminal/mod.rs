@@ -1806,7 +1806,7 @@ fn resolve_ssh_remote(parsed: &shell::ParsedSsh, bridge: Option<&BackendBridge>)
     if let Some(b) = bridge {
         let bookmarks = b.list_bookmarks();
         if let Some(bm) = bookmarks.iter().find(|p| {
-            !p.is_s3()
+            p.protocol == core_model::ProtocolKind::Sftp
                 && p.host.eq_ignore_ascii_case(&parsed.host)
                 && p.port == parsed.port
                 && p.username == parsed.user

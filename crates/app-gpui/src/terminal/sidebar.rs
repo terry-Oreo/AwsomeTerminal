@@ -24,7 +24,7 @@ impl Hosts {
     fn read(bridge: &BackendBridge) -> Self {
         let catalog = bridge.store.bookmark_groups().unwrap_or_default();
         let mut saved = std::collections::HashMap::<_, Vec<_>>::new();
-        for profile in bridge.list_bookmarks().into_iter().filter(|p| !p.is_s3()) {
+        for profile in bridge.list_bookmarks().into_iter().filter(|p| p.protocol == core_model::ProtocolKind::Sftp) {
             saved.entry(catalog.members.get(&profile.id).copied()).or_default().push(profile);
         }
         let aliases = bridge.discover_ssh_config_hosts().into_iter().map(|host| {

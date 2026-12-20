@@ -2,7 +2,7 @@ use crate::i18n::tr;
 use async_trait::async_trait;
 use core_model::{
     ArchiveFormat, Capabilities, ChecksumAlgo, CoreError, CoreResult, FileEntry, QuotaInfo,
-    RemotePath, S3SignatureVersion, SftpProfile, TransferOptions,
+    ProtocolKind, RemotePath, S3SignatureVersion, SftpProfile, TransferOptions,
 };
 use core_pool::SftpPool;
 use core_proto::{
@@ -35,6 +35,7 @@ pub enum GuiInteractionRequest {
         reply: oneshot::Sender<HostKeyDecision>,
     },
     Password {
+        protocol: ProtocolKind,
         username: String,
         host: String,
         reply: oneshot::Sender<Option<String>>,
@@ -57,6 +58,7 @@ pub enum GuiInteractionRequest {
 }
 
 pub struct GuiInteractionHandler {
+    protocol: ProtocolKind,
     conflict_lock: tokio::sync::Mutex<()>,
     tx: mpsc::UnboundedSender<GuiInteractionRequest>,
 }
@@ -75,6 +77,7 @@ impl InteractionHandler for GuiInteractionHandler {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(GuiInteractionRequest::Password {
+                protocol: self.protocol,
                 username: username.to_string(),
                 host: host.to_string(),
                 reply,
@@ -82,7 +85,7 @@ impl InteractionHandler for GuiInteractionHandler {
             .map_err(|_| CoreError::Cancelled)?;
         rx.await
             .map_err(|_| CoreError::Cancelled)?
-            .ok_or_else(|| CoreError::AuthFailed("cancelled by user".into()))
+            .ok_or(CoreError::Cancelled)
     }
 
     async fn prompt_passphrase(&self, key_path: &str) -> CoreResult<String> {
@@ -280,7 +283,7 @@ impl BackendBridge {
         let db_path = default_db_path();
         let store = Arc::new(AppStore::open(&db_path)?);
         let (tx, rx) = mpsc::unbounded_channel();
-        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { tx, conflict_lock: Default::default() });
+        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { protocol: ProtocolKind::Sftp, tx, conflict_lock: Default::default() });
         let pool = Arc::new(SftpPool::default());
         let manager = Arc::new(TransferManager::new(
             4,
@@ -315,14 +318,15 @@ impl BackendBridge {
     }
 
     /// Never retarget a session referenced by an in-flight file operation.
-    pub fn new_connection(&self, label: &str, bookmark: Option<Uuid>) -> Arc<Self> {
+    pub fn new_connection(&self, label: &str, profile: Option<&SftpProfile>) -> Arc<Self> {
+        let protocol = profile.map(|p| p.protocol).unwrap_or_default();
         let (tx, rx) = mpsc::unbounded_channel();
-        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { tx, conflict_lock: Default::default() });
+        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { protocol, tx, conflict_lock: Default::default() });
         Arc::new(Self {
             rt: self.rt.clone(),
             store: self.store.clone(),
             _pool: self._pool.clone(),
-            manager: Arc::new(self.manager.for_connection(label, interaction.clone()).with_bookmark(bookmark)),
+            manager: Arc::new(self.manager.for_connection(label, interaction.clone()).with_bookmark(profile.map(|p|p.id))),
             interaction,
             interaction_rx: Mutex::new(Some(rx)),
             editors: self.editors.clone(),
@@ -504,6 +508,12 @@ impl BackendBridge {
             let session = Arc::new(connect_s3(&profile, &creds).await?);
             let _ = self.s3.set(session.clone());
             session
+        } else if profile.protocol.is_ftp() {
+            proto_sftp::rclone::ftp::validate(&profile)?;
+            let user = profile.username.as_deref().unwrap_or_default();
+            let server = format!("{}:{}", profile.host, profile.effective_port());
+            let password = self.interaction.prompt_password(user, &server).await?;
+            Arc::new(proto_sftp::rclone::ftp::connect(&profile, &password).await?)
         } else {
             let creds = resolve_keychain_creds(&profile);
             Arc::new(connect_sftp(&profile, &creds, Arc::clone(&self.interaction)).await?)
