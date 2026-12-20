@@ -158,29 +158,24 @@ pub struct EditorWatchInfo {
     pub status: String,
 }
 
-// GUI downloads all share one local folder, including temporary files.
+// Track final and partial paths across tabs, including enclosing directory jobs.
 #[derive(Default)]
-struct Downloads(Mutex<HashSet<String>>);
+struct Downloads(Mutex<HashSet<PathBuf>>);
 
 struct Reservation<'a> {
     downloads: &'a Downloads,
-    keys: [String; 2],
+    keys: [PathBuf; 2],
 }
 
 impl Downloads {
-    fn reserve(&self, name: &str) -> CoreResult<Reservation<'_>> {
-        if std::path::Path::new(name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            != Some(name)
-        {
-            return Err(CoreError::InvalidPath(name.into()));
-        }
-        let key = name.to_lowercase();
-        let temp = core_transfer::part_file_path(std::path::Path::new(&key));
-        let keys = [key, temp.to_string_lossy().into_owned()];
+    fn reserve(&self, dest: &std::path::Path) -> CoreResult<Reservation<'_>> {
+        let name = dest.display();
+        let parent = dest.parent().ok_or_else(|| CoreError::InvalidPath(name.to_string()))?;
+        let file = dest.file_name().ok_or_else(|| CoreError::InvalidPath(name.to_string()))?;
+        let key = PathBuf::from(parent.canonicalize()?.join(file).to_string_lossy().to_lowercase());
+        let keys = [core_transfer::part_file_path(&key), key];
         let mut held = self.0.lock().unwrap();
-        if keys.iter().any(|k| held.contains(k)) {
+        if keys.iter().any(|k| held.iter().any(|v| v.starts_with(k) || k.starts_with(v))) {
             return Err(CoreError::Other(tf!("另一个任务正在下载同名文件或目录 {name}", "A download is already using the name {name}"
             )));
         }
@@ -544,13 +539,27 @@ impl BackendBridge {
         Ok(String::from_utf8_lossy(&data).into_owned())
     }
 
-    pub async fn download_to_downloads(&self, entry: &FileEntry) -> CoreResult<PathBuf> {
+    pub fn download_folder() -> PathBuf {
+        std::fs::read_to_string(default_db_path().with_file_name("downloads.txt"))
+            .map(PathBuf::from).ok().filter(|path| path.is_absolute())
+            .or_else(dirs::download_dir).unwrap_or_else(std::env::temp_dir)
+    }
+
+    pub fn set_download_folder(path: &std::path::Path) -> CoreResult<()> {
+        let value = path.to_str().filter(|_| path.is_absolute() && path.is_dir())
+            .ok_or_else(|| CoreError::InvalidPath(path.display().to_string()))?;
+        std::fs::write(default_db_path().with_file_name("downloads.txt"), value)?;
+        Ok(())
+    }
+
+    pub async fn download_to(&self, entry: &FileEntry, dest: PathBuf) -> CoreResult<PathBuf> {
         let sess = self
             .current_session()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
-        let dl_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
-        let _reservation = self.downloads.reserve(&entry.name)?;
-        let dest = dl_dir.join(&entry.name);
+        if std::path::Path::new(&entry.name).file_name().and_then(|n| n.to_str()) != Some(&entry.name) {
+            return Err(CoreError::InvalidPath(entry.name.clone()));
+        }
+        let _reservation = self.downloads.reserve(&dest)?;
         let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
         let cancel = CancellationToken::new();
         if entry.is_dir_or_link_to_dir() {
@@ -826,12 +835,13 @@ mod tests {
     #[test]
     fn simultaneous_downloads_cannot_share_a_destination_or_partial_file() {
         let downloads = Downloads::default();
-        let first = downloads.reserve("Export.csv").unwrap();
-        assert!(downloads.reserve("export.csv").is_err());
-        assert!(downloads.reserve("Export.csv.mysftp.part").is_err());
-        assert!(downloads.reserve("other.csv").is_ok());
-        assert!(downloads.reserve("../Export.csv").is_err());
+        let base = std::env::temp_dir();
+        let first = downloads.reserve(&base.join("Export.csv")).unwrap();
+        assert!(downloads.reserve(&base.join("export.csv")).is_err());
+        assert!(downloads.reserve(&base.join("Export.csv.mysftp.part")).is_err());
+        assert!(downloads.reserve(&base.join("other.csv")).is_ok());
+        assert!(downloads.reserve(&std::env::current_dir().unwrap().join("export.csv")).is_ok());
         drop(first);
-        assert!(downloads.reserve("Export.csv").is_ok());
+        assert!(downloads.reserve(&base.join("Export.csv")).is_ok());
     }
 }

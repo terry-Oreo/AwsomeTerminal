@@ -140,6 +140,11 @@ impl Activity {
                             .child(format!("{direction}   {source}   {}", rec.remote_path)),
                     )
                     .child(div().text_color(color).child(status))
+                    .when(rec.direction == TransferDirection::Download && rec.state == TransferState::Completed, |d| {
+                        let path = rec.local_path.clone();
+                        d.child(tiny_btn(SharedString::from(format!("reveal-{id}")), "Finder",
+                            move |_, _, cx| cx.reveal_path(&path)))
+                    })
                     .when(
                         matches!(rec.state, TransferState::Running | TransferState::Paused),
                         |d| {

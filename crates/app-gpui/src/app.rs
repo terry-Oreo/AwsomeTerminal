@@ -708,10 +708,43 @@ impl MySftpApp {
     }
 
     fn download_entry(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
-        self.download_entries(vec![entry], cx);
+        self.download_entries(vec![entry], None, cx);
     }
 
-    fn download_entries(&mut self, entries: Vec<FileEntry>, cx: &mut Context<Self>) {
+    fn choose_download(&mut self, entries: Vec<FileEntry>, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let bridge = self.bridge.clone();
+        if entries.len() == 1 && !entries[0].is_dir_or_link_to_dir() {
+            let picker = cx.prompt_for_new_path(&BackendBridge::download_folder(), Some(&entries[0].name));
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(path))) = picker.await {
+                    let _ = this.update(cx, |s, cx| {
+                        if Arc::ptr_eq(&bridge, &s.bridge) { s.download_entries(entries, Some(path), cx); }
+                    });
+                }
+            }).detach();
+            return;
+        }
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false, directories: true, multiple: false, prompt: Some(tf!("选择下载目录", "Select download folder").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = picker.await && let Some(folder) = paths.pop() {
+                let _ = this.update(cx, |s, cx| {
+                    if entries.is_empty() {
+                        match BackendBridge::set_download_folder(&folder) {
+                            Ok(()) => s.set_status(tf!("下载目录 {}", "Download folder {}", folder.display()), false, cx),
+                            Err(e) => s.set_status(e.to_string(), true, cx),
+                        }
+                    } else if Arc::ptr_eq(&bridge, &s.bridge) {
+                        s.download_entries(entries, Some(folder), cx);
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    fn download_entries(&mut self, entries: Vec<FileEntry>, destination: Option<PathBuf>, cx: &mut Context<Self>) {
         self.context_menu = None;
         let bridge = self.bridge.clone();
         let count = entries.len();
@@ -720,8 +753,11 @@ impl MySftpApp {
             let rt = bridge.rt.clone();
             let res = rt.spawn(crate::conflicts::batch(false, async move {
                 let mut last = None;
+                let save_as = count == 1 && !entries[0].is_dir_or_link_to_dir() && destination.is_some();
+                let base = destination.unwrap_or_else(BackendBridge::download_folder);
                 for entry in entries {
-                    last = Some(bridge.download_to_downloads(&entry).await?);
+                    let dest = if save_as { base.clone() } else { base.join(&entry.name) };
+                    last = Some(bridge.download_to(&entry, dest).await?);
                 }
                 Ok::<_, core_model::CoreError>(last)
             })).await;
@@ -2363,12 +2399,22 @@ impl MySftpApp {
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
+        if let ContextTarget::Entry(entry) = &menu.target {
+            let save_as = self.browser.selected.len() == 1 && !entry.is_dir_or_link_to_dir();
+            panel = panel.child(menu_item("save-as", if save_as { tf!("另存为…", "Save As…") }
+                else { tf!("下载到…","Download to…") }, None, cx.listener(|s, _, _, cx| {
+                    s.choose_download(s.browser.selected_entries(), cx);
+                })));
+        }
+        panel = panel.child(menu_item("download-default", tf!("设置默认下载目录…","Set Download Folder…"),
+            None, cx.listener(|s, _, _, cx| s.choose_download(Vec::new(), cx)))).child(menu_divider());
+
         match &menu.target {
             ContextTarget::Entry(_) if self.browser.selected.len() > 1 => {
                 let count = self.browser.selected.len();
                 panel = panel.child(menu_section_title(tf!("已选 {count} 项", "{count} selected")))
                     .child(menu_item("batch-download", tf!("下载","Download"), None, cx.listener(|s, _, _, cx| {
-                        s.download_entries(s.browser.selected_entries(), cx);
+                        s.download_entries(s.browser.selected_entries(), None, cx);
                     })))
                     .child(menu_item("batch-move", tf!("移动到…", "Move to…"), None, cx.listener(|s, _, _, cx| {
                         s.context_menu = None;
@@ -2432,7 +2478,7 @@ impl MySftpApp {
                     ))
                     .child(menu_item(
                         "ctx-dl-dir",
-                        tr("下载整个文件夹到 ~/Downloads"),
+                        tf!("下载整个文件夹","Download Folder"),
                         None,
                         cx.listener(move |this, _, _, cx| {
                             this.download_entry(entry_dl.clone(), cx);
@@ -2567,7 +2613,7 @@ impl MySftpApp {
                     ))
                     .child(menu_item(
                         "ctx-dl-file",
-                        tr("下载到 ~/Downloads"),
+                        tf!("下载","Download"),
                         None,
                         cx.listener(move |this, _, _, cx| {
                             this.download_entry(entry_dl.clone(), cx);
