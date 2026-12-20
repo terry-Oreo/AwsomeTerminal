@@ -64,6 +64,15 @@ impl Hosts {
     }
 }
 
+// Explicit buttons act on the first press. The row acts on a double-click only.
+fn launch_target(clicks: usize, button: Option<bool>, showing_files: bool) -> Option<bool> {
+    match (clicks, button) {
+        (1, Some(files)) => Some(files),
+        (2, None) => Some(showing_files),
+        _ => None,
+    }
+}
+
 fn terminal_args(p: &SftpProfile) -> Vec<String> {
     let mut args = vec!["-t".to_string()];
     if !p.use_ssh_config {
@@ -124,7 +133,17 @@ impl Workspace {
         self.focus_page(w, cx);
     }
 
-    fn launch_host(&mut self, index: usize, files: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn launch_host(
+        &mut self,
+        index: usize,
+        clicks: usize,
+        button: Option<bool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(files) = launch_target(clicks, button, self.show_files) else {
+            return;
+        };
         let Some(profile) = self
             .ssh_sidebar
             .as_ref()
@@ -167,6 +186,13 @@ impl Workspace {
                 .child(label.clone()),
             Row::Host { title, address, .. } => line
                 .rounded(px(6.))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
+                        s.launch_host(index, e.click_count, None, w, cx)
+                    }),
+                )
                 .hover(|s| s.bg(theme::bg_hover()))
                 .child(
                     div()
@@ -177,12 +203,16 @@ impl Workspace {
                         .child(tiny_btn(
                             ("term", index),
                             "SSH",
-                            cx.listener(move |s, _, w, cx| s.launch_host(index, false, w, cx)),
+                            cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
+                                s.launch_host(index, e.click_count, Some(false), w, cx)
+                            }),
                         ))
                         .child(tiny_btn(
                             ("files", index),
                             "SFTP",
-                            cx.listener(move |s, _, w, cx| s.launch_host(index, true, w, cx)),
+                            cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
+                                s.launch_host(index, e.click_count, Some(true), w, cx)
+                            }),
                         )),
                 )
                 .child(
@@ -254,6 +284,17 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn double_click_follows_page_and_buttons_launch_once() {
+        for files in [false, true] {
+            assert_eq!(launch_target(1, None, files), None);
+            assert_eq!(launch_target(2, None, files), Some(files));
+            assert_eq!(launch_target(3, None, files), None);
+            assert_eq!(launch_target(1, Some(!files), files), Some(!files));
+            assert_eq!(launch_target(2, Some(!files), files), None);
+        }
+    }
+
     #[test]
     fn virtual_rows_keep_section_offsets_and_connection_details() {
         let mut hosts = Hosts(Vec::new());
