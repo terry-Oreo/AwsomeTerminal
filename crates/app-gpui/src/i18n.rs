@@ -137,6 +137,8 @@ fn english_label(label: &str) -> &str {
         "确认 SSH 拖拽上传目标" => "Confirm SSH upload destination",
         "取消" => "Cancel",
         "上传" => "Upload",
+        "下载临时副本" => "Download temporary copy",
+        "跨连接复制" => "Copy between connections",
         "没有更早的提示符" => "No earlier prompt",
         "没有更晚的提示符" => "No later prompt",
         "当前尚无可用的命令输出标记" => "No command output markers yet",

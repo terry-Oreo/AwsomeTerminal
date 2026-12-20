@@ -39,6 +39,7 @@ struct ContextMenuState {
 }
 
 mod synchronize;
+mod relay;
 
 enum ModalState {
     Sync(synchronize::Review),
@@ -2420,6 +2421,18 @@ impl MySftpApp {
         panel = panel.child(menu_item("download-default", tf!("设置默认下载目录…","Set Download Folder…"),
             None, cx.listener(|s, _, _, cx| s.choose_download(Vec::new(), cx)))).child(menu_divider());
 
+        if let ContextTarget::Entry(entry) = &menu.target {
+            if entry.is_file() && self.browser.selected.len() == 1 {
+                panel = panel.child(menu_item("quick-look", tf!("快速查看    空格","Quick Look    Space"), None,
+                    cx.listener(|s, _, _, cx| s.quick_look(cx))));
+            }
+            panel = panel.child(menu_item("copy-across", tf!("复制到其他标签    ⌘C","Copy to Other Tab    ⌘C"), None,
+                cx.listener(|s, _, _, cx| s.copy_selection(cx))));
+        }
+        if cx.try_global::<relay::Clipboard>().is_some() {
+            panel = panel.child(menu_item("paste-across", tf!("粘贴到当前目录    ⌘V","Paste in Current Folder    ⌘V"), None,
+                cx.listener(|s, _, w, cx| s.paste_selection(w, cx))));
+        }
         let sync_dir = match &menu.target {
             ContextTarget::CurrentDir => Some(self.browser.current_dir.clone()),
             ContextTarget::Entry(e) if self.browser.selected.len() == 1 && e.kind == FileKind::Directory => Some(e.path.clone()),
@@ -3789,6 +3802,12 @@ impl Render for MySftpApp {
                 if !s.has_overlay() && s.focus_handle.is_focused(window) {
                     if e.keystroke.modifiers.platform && e.keystroke.key == "a" {
                         s.browser.select_all();
+                    } else if e.keystroke.modifiers.platform && e.keystroke.key == "c" {
+                        s.copy_selection(cx);
+                    } else if e.keystroke.modifiers.platform && e.keystroke.key == "v" {
+                        s.paste_selection(window, cx);
+                    } else if e.keystroke.key == "space" {
+                        s.quick_look(cx);
                     } else if e.keystroke.key == "escape" {
                         s.browser.clear_selection();
                         s.context_menu = None;
