@@ -39,6 +39,7 @@ struct ContextMenuState {
 }
 
 mod bookmark;
+mod connection_error;
 mod groups;
 mod synchronize;
 mod relay;
@@ -162,6 +163,7 @@ pub struct MySftpApp {
     navigation: usize,
     status_message: String,
     status_is_error: bool,
+    s3_failure: Option<connection_error::S3Failure>,
     connecting: bool,
     connected_label: Option<String>,
     context_menu: Option<ContextMenuState>,
@@ -231,6 +233,7 @@ impl MySftpApp {
             navigation: 0,
             status_message: "选择书签或输入 SFTP / S3 地址连接".into(),
             status_is_error: false,
+            s3_failure: None,
             connecting: false,
             connected_label: None,
             context_menu: None,
@@ -383,6 +386,7 @@ impl MySftpApp {
         } else {
             tracing::debug!(target: "app_gpui::sftp", "{msg}");
         }
+        self.s3_failure = None;
         self.status_message = msg;
         self.status_is_error = is_error;
         cx.notify();
@@ -609,6 +613,7 @@ impl MySftpApp {
                 profile.default_path.as_deref().unwrap_or("")
             )
         };
+        let s3_target = connection_error::S3Failure::new(&profile);
         let connection = self.bridge.new_connection(&label, Some(profile.id));
         Self::spawn_interaction_listener(label.clone(), connection.take_interaction_rx().unwrap(), cx);
         cx.spawn(async move |this, cx| {
@@ -645,9 +650,23 @@ impl MySftpApp {
                             app.upload_to(uploads, dir, cx);
                         }
                     }
+                    Ok(Err(core_model::CoreError::Cancelled)) => {
+                        app.set_status(tr("已取消连接"), false, cx);
+                    }
                     Ok(Err(err)) => {
                         tracing::error!(target: "app_gpui::sftp", label = %label, "connection failed: {err}");
-                        app.set_status(tf!("连接失败: {err}", "Connection failed: {err}"), true, cx);
+                        if let Some(target) = s3_target {
+                            let failure = target.diagnose(&err);
+                            let status = if app.connected_label.is_some() {
+                                format!("{} · {err}", failure.hint())
+                            } else {
+                                format!("S3 · {err}")
+                            };
+                            app.set_status(status, true, cx);
+                            app.s3_failure = Some(failure);
+                        } else {
+                            app.set_status(tf!("连接失败: {err}", "Connection failed: {err}"), true, cx);
+                        }
                     }
                     Err(e) => {
                         tracing::error!(target: "app_gpui::sftp", label = %label, "connection task error: {e}");
@@ -2036,6 +2055,9 @@ impl MySftpApp {
                         }),
                     )
                     .when(!connected, |el| {
+                        if let Some(failure) = &self.s3_failure {
+                            return el.child(failure.panel(&self.bookmarks.s3, cx));
+                        }
                         el.child(
                             div()
                                 .size_full()
@@ -3526,6 +3548,7 @@ fn action_btn(
                 .border_1().border_color(theme::tint(bg, 0.5)).text_color(bg)
         })
         .when(id == "btn-connect", |d| d.child(Icon::Connect.view(15.).text_color(theme::bg_base())))
+        .when(id == "edit-failed-s3", |d| d.child(Icon::Edit.view(15.).text_color(theme::bg_base())))
         .when(id == "bookmark-save", |d| d.child(Icon::Check.view(15.).text_color(theme::bg_base())))
         .hover(|s| s.opacity(0.88))
         .active(|s| s.opacity(0.75))
