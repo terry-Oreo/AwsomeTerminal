@@ -48,6 +48,21 @@ impl S3SessionHandle {
         self
     }
 
+    pub async fn properties(&self, path: &RemotePath) -> CoreResult<crate::client::properties::Properties> {
+        let S3Target::Object { bucket, key } = self.resolve_target(path)? else {
+            return Err(CoreError::InvalidPath(path.to_string()));
+        };
+        self.client.properties(&bucket, &key).await
+    }
+
+    pub async fn update_object(&self, path: &RemotePath, old: &crate::client::properties::Properties,
+        storage: &str, metadata: &std::collections::BTreeMap<String, String>, version: Option<&str>) -> CoreResult<()> {
+        let S3Target::Object { bucket, key } = self.resolve_target(path)? else {
+            return Err(CoreError::InvalidPath(path.to_string()));
+        };
+        self.client.update_object(&bucket, &key, old, storage, metadata, version).await
+    }
+
     pub fn config(&self) -> &ResolvedS3Config {
         &self.client.cfg
     }

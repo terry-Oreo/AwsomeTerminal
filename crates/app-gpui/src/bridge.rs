@@ -208,6 +208,7 @@ pub struct BackendBridge {
     pub editors: Vec<LocalEditor>,
     downloads: Arc<Downloads>,
     connections: Arc<Mutex<HashMap<Uuid, std::sync::Weak<BackendBridge>>>>,
+    pub s3: std::sync::OnceLock<Arc<proto_s3::S3SessionHandle>>,
     active_session: Mutex<Option<(SftpProfile, Arc<dyn ProtocolSession>)>>,
     mounts: Arc<Mutex<HashMap<Uuid, LazyFolderMount>>>,
     editor_watches: Arc<Mutex<HashMap<Uuid, (EditorWatchInfo, CancellationToken)>>>,
@@ -251,6 +252,7 @@ impl BackendBridge {
             editors,
             downloads: Arc::default(),
             connections: Arc::default(),
+            s3: Default::default(),
             active_session: Mutex::new(None),
             mounts: Arc::default(),
             editor_watches: Arc::new(Mutex::new(HashMap::new())),
@@ -271,6 +273,7 @@ impl BackendBridge {
             editors: self.editors.clone(),
             downloads: self.downloads.clone(),
             connections: self.connections.clone(),
+            s3: Default::default(),
             active_session: Mutex::new(None),
             mounts: self.mounts.clone(),
             editor_watches: self.editor_watches.clone(),
@@ -408,7 +411,9 @@ impl BackendBridge {
                     creds.secret_access_key = Some(sk);
                 }
             }
-            Arc::new(connect_s3(&profile, &creds).await?)
+            let session = Arc::new(connect_s3(&profile, &creds).await?);
+            let _ = self.s3.set(session.clone());
+            session
         } else {
             let creds = resolve_keychain_creds(&profile);
             Arc::new(connect_sftp(&profile, &creds, Arc::clone(&self.interaction)).await?)

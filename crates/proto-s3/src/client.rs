@@ -1,3 +1,4 @@
+pub mod properties;
 use crate::config::{ResolvedS3Config, is_dns_compatible_bucket};
 use crate::signer::{EMPTY_PAYLOAD_SHA256, md5_base64, sha256_hex, sign_v2, sign_v4, uri_encode};
 use crate::xml::{

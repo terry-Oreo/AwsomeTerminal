@@ -41,9 +41,11 @@ struct ContextMenuState {
 mod synchronize;
 mod relay;
 mod limits;
+mod object;
 mod search;
 
 enum ModalState {
+    Object(Box<object::Object>),
     Search(Vec<FileEntry>),
     Limits(limits::Limits),
     Sync(synchronize::Review),
@@ -2461,6 +2463,9 @@ impl MySftpApp {
             if entry.is_file() && self.browser.selected.len() == 1 {
                 if self.bridge.active_profile().is_some_and(|p| p.is_s3()) {
                     let path = entry.path.clone();
+                    panel = panel.child(menu_item("object-s3", tf!("对象属性与版本…","Object Properties and Versions…"), None,
+                        cx.listener(move |s, _, _, cx| object::Object::open(s, path.clone(), cx))));
+                    let path = entry.path.clone();
                     panel = panel.child(menu_item("share-s3", tf!("复制限时下载链接…","Copy Temporary Download Link…"), None,
                         cx.listener(move |s, _, w, cx| s.share_link(path.clone(), w, cx))));
                 }
@@ -2881,6 +2886,7 @@ impl MySftpApp {
         let card = match modal {
             ModalState::Limits(l) => l.render(cx),
             ModalState::Search(entries) => Self::search_results(entries.len(), cx),
+            ModalState::Object(o) => o.render(cx),
             ModalState::Sync(r) => r.render(cx),
             ModalState::HostKey { prompt, .. } => {
                 let is_changed = matches!(prompt.status, HostKeyStatus::Changed { .. });
