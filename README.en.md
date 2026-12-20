@@ -127,6 +127,10 @@ Use **Transfers** or ⌘J to toggle the floating panel manually. Starting a tran
 | Tune transfers | Right-click **Transfer Settings…** to control parallel files across tabs (default 4, range 1–32), upload and download rates in KiB/s (0 for unlimited) and optional SHA-256 verification. Verification requires remote checksum support. |
 | Recover files | Reconnect using the original bookmark, press ⌘J, choose **Retry** and verify both paths. Queued and interrupted files can be recovered. Each folder is queued as it is scanned. Unscanned subfolders and unsaved quick connections cannot be restored after restarting. |
 
+Choose **+ Group** in Bookmarks and use **Edit** to assign a bookmark. Select a group to rename it or remove it. Removing a group moves its bookmarks to Ungrouped.
+
+**New S3 Connection** offers Custom, AWS S3 (US East), Alibaba OSS (Hangzhou S3 endpoint), CT Cloud OOS (Classic Type I, mainland China only), and Huawei OBS (Beijing 4, S3-compatible buckets only). Check both endpoint and signing region against the provider console. The first three providers start with SigV4. OBS uses automatic V4/V2 negotiation, without native OBS signing. Switching providers clears connection settings and keys. Presets do not access AWS shared files or environment credentials. Save the bookmark and select it to connect.
+
 In an SFTP directory, **Terminal** opens a new tab with the system OpenSSH client. It starts a separate SSH connection and may prompt for authentication. S3 has no remote shell.
 
 ### Additional connections and encrypted volumes

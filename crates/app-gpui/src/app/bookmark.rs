@@ -1,4 +1,71 @@
 use super::*;
+use proto_s3::S3Preset;
+
+fn preset_label(preset: Option<S3Preset>) -> &'static str {
+    match preset {
+        None => tr("自定义"),
+        Some(S3Preset::Aws) => "AWS S3",
+        Some(S3Preset::Aliyun) => tr("阿里云 OSS"),
+        Some(S3Preset::OosClassicI) => tr("天翼云 OOS"),
+        Some(S3Preset::Huawei) => tr("华为云 OBS"),
+    }
+}
+
+fn preset_hint(preset: Option<S3Preset>) -> &'static str {
+    tr(match preset {
+        None => "自定义 S3 兼容服务。切换预设会重置连接参数并清空密钥。",
+        Some(S3Preset::Aws) => {
+            "美国东部（弗吉尼亚北部）· 请按桶所在区域同时修改 Region 和 Endpoint。"
+        }
+        Some(S3Preset::Aliyun) => "杭州 · 使用 OSS 的 S3 兼容域名和该服务的密钥，非原生 OSS 接口。",
+        Some(S3Preset::OosClassicI) => {
+            "仅限经典版 I 型 · 中国大陆统一入口。独立资源池请按控制台填写，其他产品用自定义。"
+        }
+        Some(S3Preset::Huawei) => {
+            "北京四 · 仅限支持 S3 的桶。自动尝试 V4 / V2，不支持 OBS 原生签名。"
+        }
+    })
+}
+
+// The endpoint is stored separately from TLS, the port and the bucket. Never
+// silently substitute the AWS endpoint when a provider field was cleared.
+fn preset_endpoint(
+    raw: &str,
+    port: Option<u16>,
+    tls: bool,
+    region: &str,
+) -> Result<(String, Option<u16>), String> {
+    let invalid = || tr("请填写有效的服务域名，桶名和路径请单独填写。").to_string();
+    let scheme = if tls { "https" } else { "http" };
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    if region.trim().is_empty() || region.trim().chars().any(|c| c.is_whitespace() || c == '/') {
+        return Err(tr("请按服务商控制台填写签名区域。").into());
+    }
+    let url = if raw.contains("://") {
+        Url::parse(raw)
+    } else {
+        Url::parse(&format!("{scheme}://{raw}"))
+    }
+    .map_err(|_| invalid())?;
+    if url.scheme() != scheme
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port() == Some(0)
+        || matches!((port,url.port()), (Some(a),Some(b)) if a != b)
+    {
+        return Err(invalid());
+    }
+    Ok((
+        url.host_str().ok_or_else(invalid)?.to_owned(),
+        port.or(url.port()),
+    ))
+}
 
 pub(super) struct Form {
     original: Option<SftpProfile>,
@@ -15,6 +82,7 @@ pub(super) struct Form {
     bucket: Entity<TextInput>,
     secret: Entity<TextInput>,
     options: S3Options,
+    preset: Option<S3Preset>,
     error: Option<String>,
 }
 
@@ -38,7 +106,7 @@ impl MySftpApp {
         } else if let Some(mut p) = self
             .bridge
             .active_profile()
-            .filter(|p| p.protocol == protocol)
+            .filter(|p| p.protocol == protocol && protocol != ProtocolKind::S3)
         {
             p.default_path = Some(self.browser.current_dir.as_str().to_owned());
             p
@@ -94,6 +162,7 @@ impl MySftpApp {
                 .masked(true)
             }),
             options,
+            preset: None,
             error: None,
         };
         self.modal = Some(ModalState::SaveBookmark(form));
@@ -133,7 +202,8 @@ impl MySftpApp {
             Ok(p) => {
                 self.dismiss_bookmark(w, cx);
                 if self.groups.filter != groups::Filter::All {
-                    self.groups.filter = group.map_or(groups::Filter::Ungrouped, groups::Filter::Group);
+                    self.groups.filter =
+                        group.map_or(groups::Filter::Ungrouped, groups::Filter::Group);
                 }
                 self.reload_bookmarks();
                 cx.emit(BookmarksChanged);
@@ -177,12 +247,83 @@ fn endpoint(
 }
 
 impl Form {
+    fn select_preset(&mut self, preset: Option<S3Preset>, cx: &mut Context<MySftpApp>) {
+        if self.original.is_some() || self.preset == preset {
+            return;
+        }
+        self.preset = preset;
+        self.options = preset.map(S3Preset::options).unwrap_or(S3Options {
+            inherit_aws_defaults: false,
+            ..Default::default()
+        });
+        self.host = cx.new(|cx| {
+            TextInput::new("host.example.com", cx)
+                .with_value(preset.map(S3Preset::endpoint).unwrap_or_default())
+        });
+        self.region =
+            cx.new(|cx| TextInput::new("Region", cx).with_value(self.options.region.clone()));
+        for input in [
+            &self.port,
+            &self.user,
+            &self.secret,
+            &self.bucket,
+            &self.path,
+            &self.jump,
+        ] {
+            input.update(cx, |input, cx| input.clear(cx));
+        }
+        self.error = None;
+    }
+
+    fn preset_picker(&self, cx: &Context<MySftpApp>) -> gpui::Div {
+        let services = std::iter::once(None).chain(S3Preset::ALL.into_iter().map(Some));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .flex_none()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(5.))
+                    .children(services.enumerate().map(|(i, preset)| {
+                        toggle_pill(
+                            ("s3-preset", i),
+                            preset_label(preset),
+                            self.preset == preset,
+                            cx.listener(move |app, _, window, cx| {
+                                if let Some(ModalState::SaveBookmark(form)) = &mut app.modal {
+                                    form.select_preset(preset, cx);
+                                    cx.focus_view(&form.host, window);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::text_secondary())
+                    .child(preset_hint(self.preset)),
+            )
+    }
+
     fn profile(&self, cx: &App) -> Result<SftpProfile, String> {
-        let (host, port) = endpoint(
-            self.protocol,
-            self.host.read(cx).value(),
-            self.port.read(cx).value(),
-        )?;
+        let raw = self.host.read(cx).value();
+        let (host, port) = endpoint(self.protocol, raw, self.port.read(cx).value())?;
+        let (host, port) =
+            if self.protocol == ProtocolKind::S3 && !self.options.inherit_aws_defaults {
+                preset_endpoint(
+                    raw,
+                    port,
+                    self.options.use_tls,
+                    self.region.read(cx).value(),
+                )?
+            } else {
+                (host, port)
+            };
         let mut p = match self.protocol {
             ProtocolKind::Sftp => SftpProfile::new(&host),
             ProtocolKind::S3 => SftpProfile::new_s3(&host),
@@ -243,7 +384,7 @@ impl Form {
         let title = match (self.original.is_some(), s3) {
             (true, true) => tr("编辑 S3 书签"),
             (true, false) => tr("编辑 SFTP 书签"),
-            (false, true) => tr("保存 S3 书签"),
+            (false, true) => tr("新建 S3 连接"),
             (false, false) => tr("保存 SFTP 书签"),
         };
         let choice = |id: &'static str, label: &'static str, active, change: fn(&mut Form)| {
@@ -257,6 +398,9 @@ impl Form {
                         change(form);
                         form.error = None;
                         if old != form.protocol {
+                            if form.original.is_none() {
+                                form.select_preset(None, cx);
+                            }
                             cx.focus_view(&form.host, w);
                         }
                         cx.notify();
@@ -271,23 +415,53 @@ impl Form {
             .gap(px(12.))
             .px(px(20.))
             .py(px(14.))
+            .when(s3 && self.original.is_none(), |d| {
+                d.child(self.preset_picker(cx))
+            })
             .child(field(Icon::Bookmark, tr("书签名称"), &self.nickname))
             .when(!self.groups.is_empty(), |d| {
-                let items = std::iter::once((None, tr("未分组").to_string()))
-                    .chain(self.groups.iter().map(|(id, name)| (Some(*id), name.clone())));
-                d.child(div().flex().items_center().gap(px(8.))
-                    .child(Icon::Folder.view(14.).text_color(theme::accent_cyan()))
-                    .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(tr("分组")))
-                    .child(div().id("bm-group-picker").flex().flex_1().min_w_0().gap(px(4.)).overflow_x_scroll()
-                        .children(items.enumerate().map(|(i,(id,label))| {
-                            div().flex_none().whitespace_nowrap().child(toggle_pill(("assign-group",i),label,self.group==id,
-                                cx.listener(move |s,_,_,cx| {
-                                    if let Some(ModalState::SaveBookmark(form))=&mut s.modal {
-                                        form.group=id;
-                                        cx.notify();
-                                    }
-                                })))
-                        }))))
+                let items = std::iter::once((None, tr("未分组").to_string())).chain(
+                    self.groups
+                        .iter()
+                        .map(|(id, name)| (Some(*id), name.clone())),
+                );
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(Icon::Folder.view(14.).text_color(theme::accent_cyan()))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::text_secondary())
+                                .child(tr("分组")),
+                        )
+                        .child(
+                            div()
+                                .id("bm-group-picker")
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .overflow_x_scroll()
+                                .children(items.enumerate().map(|(i, (id, label))| {
+                                    div().flex_none().whitespace_nowrap().child(toggle_pill(
+                                        ("assign-group", i),
+                                        label,
+                                        self.group == id,
+                                        cx.listener(move |s, _, _, cx| {
+                                            if let Some(ModalState::SaveBookmark(form)) =
+                                                &mut s.modal
+                                            {
+                                                form.group = id;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                })),
+                        ),
+                )
             })
             .child(
                 pair()
@@ -322,7 +496,9 @@ impl Form {
                         .child(field(Icon::Drive, "Bucket", &self.bucket).flex_1()),
                 )
             })
-            .when(!s3, |d| d.child(field(Icon::Network, tr("跳板机 · ProxyJump"), &self.jump)))
+            .when(!s3, |d| {
+                d.child(field(Icon::Network, tr("跳板机 · ProxyJump"), &self.jump))
+            })
             .child(field(Icon::Folder, tr("默认远程目录"), &self.path))
             .when(s3, |d| {
                 d.child(
@@ -525,6 +701,35 @@ fn options(title: &'static str) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_form_accepts_edits_and_rejects_ambiguous_endpoints() {
+        for preset in S3Preset::ALL {
+            let options = preset.options();
+            assert!(!preset_label(Some(preset)).is_empty());
+            assert!(!preset_hint(Some(preset)).is_empty());
+            let (host, port) =
+                preset_endpoint(preset.endpoint(), None, true, &options.region).unwrap();
+            assert_eq!(host, preset.endpoint());
+            assert!(port.is_none());
+        }
+        assert_eq!(
+            preset_endpoint("https://custom.invalid:9443/", None, true, "lab").unwrap(),
+            ("custom.invalid".into(), Some(9443))
+        );
+        for input in [
+            "",
+            "https://user:secret@host",
+            "host/bucket",
+            "http://host",
+            "host:0",
+            "host?q=a",
+        ] {
+            assert!(preset_endpoint(input, None, true, "cn").is_err(), "{input}");
+        }
+        assert!(preset_endpoint("custom.invalid", None, true, " ").is_err());
+        assert!(preset_endpoint("custom.invalid:9443", Some(9000), true, "lab").is_err());
+    }
+
     #[test]
     fn bookmark_endpoint_defaults_and_errors() {
         assert!(endpoint(ProtocolKind::Sftp, "  ", "22").is_err());

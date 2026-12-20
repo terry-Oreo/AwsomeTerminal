@@ -127,6 +127,15 @@ cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignor
 | 速度与校验 | 右键「传输设置…」调整跨标签并发文件数（默认 4，范围 1–32）、上传和下载限速（KiB/s，0 不限），可启用传输后 SHA-256 校验。远端需要支持相应校验。 |
 | 恢复任务 | 通过原书签重新连接，按 ⌘J，点击「重试」并核对两端路径。已排队的文件和中断记录可恢复。目录逐层入队，尚未扫描的子目录和未保存的快速连接无法在重启后恢复。 |
 
+「书签」中可点击「+ 分组」，再通过「编辑」为已有书签选组。选中分组后可以重命名或删除，删除只会将成员移回「未分组」。
+
+「新建 S3 连接」可使用自定义参数或以下预设。切换厂商会清空连接参数和密钥，选择预设不会发出请求。保存后从书签连接。请按桶所在区域同时修改 Endpoint 和 Region，并使用对应服务的凭据。厂商预设不读取 AWS 环境或共享配置文件。
+
+- [AWS S3](https://docs.aws.amazon.com/general/latest/gr/s3.html) 默认美国东部，使用 SigV4。
+- [阿里云 OSS](https://help.aliyun.com/zh/oss/developer-reference/use-aws-sdks-to-access-oss) 默认杭州的 S3 兼容域名，使用 SigV4。
+- [天翼云 OOS](https://www.ctyun.cn/document/10066310/10716876) 仅预设经典版 I 型中国大陆统一入口，签名区域为 `cn`，使用 [V4](https://www.ctyun.cn/document/10026693/10027129)。其他产品用自定义。
+- [华为云 OBS](https://support.huaweicloud.com/intl/zh-cn/usermanual-obs/obs_41_0003.html) 默认北京四，仅支持 S3 兼容接口，以虚拟主机寻址，按现有客户端逻辑尝试 V4 和 V2。请核对[桶的兼容限制](https://support.huaweicloud.com/bestpractice-css/css_07_0001.html)。
+
 在 SFTP 目录点击「终端」会通过系统 OpenSSH 客户端建立独立连接，可能再次要求认证。S3 不提供远程 Shell。
 
 ### 扩展连接与加密卷

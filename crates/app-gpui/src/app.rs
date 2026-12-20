@@ -2064,12 +2064,20 @@ impl MySftpApp {
                                         ),
                                 )
                                 .child(
-                                    div().mt(px(4.)).child(small_btn(
+                                    div().mt(px(4.)).flex().gap(px(8.)).child(small_btn(
                                         "empty-open-bookmarks",
                                         tr("打开书签"),
                                         cx.listener(|this, _, window, cx| {
                                             window.focus(&this.focus_handle, cx);
                                             this.toggle_bookmarks(cx);
+                                        }),
+                                    )).child(small_btn(
+                                        "new-s3",
+                                        tr("新建 S3 连接"),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.bookmark_category = BookmarkCategory::S3;
+                                            this.toggle_bookmarks(cx);
+                                            this.open_bookmark_modal(window, ProtocolKind::S3, None, None, cx);
                                         }),
                                     )),
                                 ),
@@ -3542,11 +3550,12 @@ fn small_btn(
         "btn-mkdir" => Some(Icon::NewFolder),
         "btn-upload" => Some(Icon::Upload),
         "btn-term" => Some(Icon::Terminal),
+        "new-s3" => Some(Icon::Cloud),
         "btn-edit-cur-folder" => Some(Icon::Edit),
         _ => None,
     };
     let label = label.into();
-    let compact = icon.is_some() && id != "empty-open-bookmarks";
+    let compact = icon.is_some() && !matches!(id, "empty-open-bookmarks" | "new-s3");
     div()
         .id(id)
         .flex_none()

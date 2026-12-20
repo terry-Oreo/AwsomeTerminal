@@ -306,6 +306,18 @@ fn english_label(label: &str) -> &str {
         "保存到系统钥匙串" => "Save to Keychain",
         "请输入主机名或 IP 地址" => "Enter a hostname or IP address.",
         "端口应为 1 到 65535 的整数" => "Enter a port from 1 to 65535.",
+        "自定义" => "Custom",
+        "新建 S3 连接" => "New S3 Connection",
+        "阿里云 OSS" => "Alibaba OSS",
+        "天翼云 OOS" => "CT Cloud OOS",
+        "华为云 OBS" => "Huawei OBS",
+        "自定义 S3 兼容服务。切换预设会重置连接参数并清空密钥。" => "Custom S3 service. Switching presets resets connection fields and clears keys.",
+        "美国东部（弗吉尼亚北部）· 请按桶所在区域同时修改 Region 和 Endpoint。" => "US East (N. Virginia). Set both Region and Endpoint to match the bucket.",
+        "杭州 · 使用 OSS 的 S3 兼容域名和该服务的密钥，非原生 OSS 接口。" => "Hangzhou. Use the S3-compatible endpoint and OSS keys. Native OSS APIs are unavailable.",
+        "仅限经典版 I 型 · 中国大陆统一入口。独立资源池请按控制台填写，其他产品用自定义。" => "Classic Type I only. Mainland China endpoint. Check your console for dedicated pools. Use Custom for other products.",
+        "北京四 · 仅限支持 S3 的桶。自动尝试 V4 / V2，不支持 OBS 原生签名。" => "Beijing 4. S3-compatible buckets only. Auto tries V4 / V2. Native OBS signing is unavailable.",
+        "请填写有效的服务域名，桶名和路径请单独填写。" => "Enter the service hostname. Specify the bucket and path separately.",
+        "请按服务商控制台填写签名区域。" => "Enter the signing region from the provider console.",
         "保存 S3 书签" => "Save S3 Bookmark",
         "主机" => "Host",
         "端口" => "Port",
@@ -420,5 +432,16 @@ fn english_label(label: &str) -> &str {
         "Finder / 默认应用" => "Finder / Default App",
         "语言" => "Language",
         _ => label,
+    }
+}
+
+#[test]
+fn connection_and_status_labels_have_english_text() {
+    for label in [
+        "新建 S3 连接", "自定义", "阿里云 OSS", "天翼云 OOS", "华为云 OBS",
+        "所有分组", "未分组", "重命名", "分组名称", "网络接收速率", "内存使用率",
+        "处理器使用率", "字号与编码", "连接中…", "本地终端", "未连接",
+    ] {
+        assert_ne!(english_label(label), label);
     }
 }
