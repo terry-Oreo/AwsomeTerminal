@@ -111,17 +111,28 @@ enum BookmarkCategory {
     SshConfig,
 }
 
-fn partition_bookmarks(bookmarks: &[SftpProfile]) -> (Vec<SftpProfile>, Vec<SftpProfile>) {
-    let mut sftp = Vec::new();
-    let mut s3 = Vec::new();
-    for bm in bookmarks {
-        if bm.is_s3() {
-            s3.push(bm.clone());
-        } else {
-            sftp.push(bm.clone());
-        }
+#[derive(Default)]
+struct BookmarkGroups {
+    sftp: Vec<SftpProfile>,
+    s3: Vec<SftpProfile>,
+}
+
+impl From<Vec<SftpProfile>> for BookmarkGroups {
+    fn from(bookmarks: Vec<SftpProfile>) -> Self {
+        let (s3, sftp) = bookmarks.into_iter().partition(SftpProfile::is_s3);
+        Self { sftp, s3 }
     }
-    (sftp, s3)
+}
+
+// Each visible group contributes one header followed by its rows.
+fn bookmark_row(groups: &[(BookmarkCategory, usize)], mut row: usize) -> Option<(BookmarkCategory, usize, Option<usize>)> {
+    for &(category, count) in groups {
+        if row <= count {
+            return Some((category, count, row.checked_sub(1)));
+        }
+        row -= count + 1;
+    }
+    None
 }
 
 pub struct BookmarksChanged;
@@ -139,7 +150,7 @@ pub struct MySftpApp {
     drag_origin: Option<(Point<Pixels>, usize)>,
     quick_connect_input: Entity<TextInput>,
     filter_input: Entity<TextInput>,
-    bookmarks: Vec<SftpProfile>,
+    bookmarks: BookmarkGroups,
     ssh_hosts: Vec<SshConfigHost>,
     mounts: Vec<MountedFolderInfo>,
     editor_watches: Vec<EditorWatchInfo>,
@@ -207,7 +218,7 @@ impl MySftpApp {
             drag_origin: None,
             quick_connect_input,
             filter_input,
-            bookmarks: Vec::new(),
+            bookmarks: BookmarkGroups::default(),
             ssh_hosts: Vec::new(),
             mounts: Vec::new(),
             editor_watches: Vec::new(),
@@ -282,7 +293,7 @@ impl MySftpApp {
         self.context_menu = None;
         self.bookmarks_open = !self.bookmarks_open;
         if self.bookmarks_open {
-            self.bookmarks = self.bridge.list_bookmarks();
+            self.bookmarks = self.bridge.list_bookmarks().into();
             self.ssh_hosts = self.bridge.discover_ssh_config_hosts();
             self.mounts = self.bridge.mounted_folders_snapshot();
             self.editor_watches = self.bridge.editor_watches_snapshot();
@@ -866,7 +877,7 @@ impl MySftpApp {
             };
             let _ = this.update(cx, |app, cx| match app.bridge.import_duck_file(&path) {
                 Ok(p) => {
-                    app.bookmarks = app.bridge.list_bookmarks();
+                    app.bookmarks = app.bridge.list_bookmarks().into();
                     cx.emit(BookmarksChanged);
                     app.set_status(tf!("已导入 .duck 书签: {}", "Imported .duck bookmark: {}", p.nickname), false, cx);
                 }
@@ -1409,7 +1420,7 @@ impl MySftpApp {
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             let _ = this.bridge.delete_bookmark(bm_id);
-                            this.bookmarks = this.bridge.list_bookmarks();
+                            this.bookmarks = this.bridge.list_bookmarks().into();
                             cx.emit(BookmarksChanged);
                             cx.notify();
                         }),
@@ -1493,8 +1504,8 @@ impl MySftpApp {
     }
 
     fn render_bookmarks(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (sftp_bookmarks, s3_bookmarks) = partition_bookmarks(&self.bookmarks);
-        let ssh_hosts = self.ssh_hosts.clone();
+        let sftp_count = self.bookmarks.sftp.len();
+        let s3_count = self.bookmarks.s3.len();
         let mounts = self.mounts.clone();
         let watches = self.editor_watches.clone();
         let default_ed = self.default_folder_editor();
@@ -1504,7 +1515,7 @@ impl MySftpApp {
         let current_id = current.as_ref().map(|p| p.id);
         let current_host = current.as_ref().map(|p| p.host.clone());
         let category = self.bookmark_category;
-        let total_count = sftp_bookmarks.len() + s3_bookmarks.len() + ssh_hosts.len();
+        let total_count = sftp_count + s3_count + self.ssh_hosts.len();
         let add_default_proto = match category {
             BookmarkCategory::S3 => ProtocolKind::S3,
             BookmarkCategory::Sftp | BookmarkCategory::SshConfig => ProtocolKind::Sftp,
@@ -1514,192 +1525,100 @@ impl MySftpApp {
                 .unwrap_or(ProtocolKind::Sftp),
         };
 
-        let mut list = div()
-            .id("sidebar-hosts")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(4.));
-
-        match category {
-            BookmarkCategory::All => {
-                if total_count == 0 {
-                    list = list.child(
-                        div()
-                            .p(px(18.))
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .items_center()
-                            .gap(px(14.))
-                            .child(Icon::Bookmark.view(32.).text_color(theme::accent_cyan()))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(theme::text_secondary())
-                                    .child(tr("还没有书签。按协议添加连接，或导入 .duck 文件。")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child(small_btn(
-                                        "empty-add-sftp",
-                                        tr("+ 新建 SFTP 书签"),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.open_bookmark_modal(
-                                                window,
-                                                ProtocolKind::Sftp,
-                                                None,
-                                                None,
-                                                cx,
-                                            );
-                                        }),
-                                    ))
-                                    .child(small_btn(
-                                        "empty-add-s3",
-                                        tr("+ 新建 S3 书签"),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.open_bookmark_modal(
-                                                window,
-                                                ProtocolKind::S3,
-                                                None,
-                                                None,
-                                                cx,
-                                            );
-                                        }),
-                                    )),
-                            ),
-                    );
-                } else {
-                    if !sftp_bookmarks.is_empty() {
-                        list = list
-                            .child(self.render_protocol_header(
-                                "add-sftp-bm",
-                                tr("SFTP 书签"),
-                                sftp_bookmarks.len(),
-                                theme::badge_dir(),
-                                Some(ProtocolKind::Sftp),
-                                cx,
-                            ))
-                            .children(
-                                sftp_bookmarks
-                                    .into_iter()
-                                    .map(|bm| self.render_bookmark_row(bm, current_id, cx)),
-                            );
-                    }
-                    if !s3_bookmarks.is_empty() {
-                        list = list
-                            .child(self.render_protocol_header(
-                                "add-s3-bm",
-                                tr("S3 对象存储"),
-                                s3_bookmarks.len(),
-                                theme::accent_cyan(),
-                                Some(ProtocolKind::S3),
-                                cx,
-                            ))
-                            .children(
-                                s3_bookmarks
-                                    .into_iter()
-                                    .map(|bm| self.render_bookmark_row(bm, current_id, cx)),
-                            );
-                    }
-                    if !ssh_hosts.is_empty() {
-                        list = list
-                            .child(self.render_protocol_header(
-                                "ssh-config-hdr",
-                                "~/.ssh/config",
-                                ssh_hosts.len(),
-                                theme::accent_green(),
-                                None,
-                                cx,
-                            ))
-                            .children(ssh_hosts.into_iter().enumerate().map(|(i, h)| {
-                                let active = current_host.as_deref() == Some(h.alias.as_str());
-                                self.render_ssh_host_row(i, h, active, cx)
-                            }));
-                    }
-                }
-            }
-            BookmarkCategory::Sftp => {
-                list = list.child(self.render_protocol_header(
-                    "add-sftp-bm",
-                    tr("SFTP 书签"),
-                    sftp_bookmarks.len(),
-                    theme::badge_dir(),
-                    Some(ProtocolKind::Sftp),
-                    cx,
-                ));
-                if sftp_bookmarks.is_empty() {
-                    list = list.child(
-                        div()
-                            .p(px(14.))
-                            .text_size(px(12.5))
-                            .text_color(theme::text_secondary())
-                            .child(tr("暂无 SFTP 书签。点击右上角「+ 新建」添加，或从 SSH Config 收藏。")),
-                    );
-                } else {
-                    list = list.children(
-                        sftp_bookmarks
-                            .into_iter()
-                            .map(|bm| self.render_bookmark_row(bm, current_id, cx)),
-                    );
-                }
-            }
-            BookmarkCategory::S3 => {
-                list = list.child(self.render_protocol_header(
-                    "add-s3-bm",
-                    tr("S3 对象存储"),
-                    s3_bookmarks.len(),
-                    theme::accent_cyan(),
-                    Some(ProtocolKind::S3),
-                    cx,
-                ));
-                if s3_bookmarks.is_empty() {
-                    list = list.child(
-                        div()
-                            .p(px(14.))
-                            .text_size(px(12.5))
-                            .text_color(theme::text_secondary())
-                            .child(tr("暂无 S3 书签。点击右上角「+ 新建」配置 AWS S3 或兼容对象存储。")),
-                    );
-                } else {
-                    list = list.children(
-                        s3_bookmarks
-                            .into_iter()
-                            .map(|bm| self.render_bookmark_row(bm, current_id, cx)),
-                    );
-                }
-            }
-            BookmarkCategory::SshConfig => {
-                list = list.child(self.render_protocol_header(
-                    "ssh-config-hdr",
-                    "~/.ssh/config",
-                    ssh_hosts.len(),
-                    theme::accent_green(),
-                    None,
-                    cx,
-                ));
-                if ssh_hosts.is_empty() {
-                    list = list.child(
-                        div()
-                            .p(px(14.))
-                            .text_size(px(12.5))
-                            .text_color(theme::text_secondary())
-                            .child(tr("未在 ~/.ssh/config 中发现可用主机别名。")),
-                    );
-                } else {
-                    list = list.children(ssh_hosts.into_iter().enumerate().map(|(i, h)| {
-                        let active = current_host.as_deref() == Some(h.alias.as_str());
-                        self.render_ssh_host_row(i, h, active, cx)
-                    }));
-                }
-            }
-        }
+        let mut groups = vec![
+            (BookmarkCategory::Sftp, sftp_count),
+            (BookmarkCategory::S3, s3_count),
+            (BookmarkCategory::SshConfig, self.ssh_hosts.len()),
+        ];
+        groups.retain(|&(group, n)| group == category || (category == BookmarkCategory::All && n > 0));
+        let row_count = groups.iter().map(|(_, n)| n + 1).sum();
+        let list = if row_count == 0 {
+            div()
+                .p(px(18.))
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_center()
+                .gap(px(14.))
+                .child(Icon::Bookmark.view(32.).text_color(theme::accent_cyan()))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(theme::text_secondary())
+                        .child(tr("还没有书签。按协议添加连接，或导入 .duck 文件。")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(small_btn(
+                            "empty-add-sftp",
+                            tr("+ 新建 SFTP 书签"),
+                            cx.listener(|this, _, window, cx| {
+                                this.open_bookmark_modal(
+                                    window,
+                                    ProtocolKind::Sftp,
+                                    None,
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(small_btn(
+                            "empty-add-s3",
+                            tr("+ 新建 S3 书签"),
+                            cx.listener(|this, _, window, cx| {
+                                this.open_bookmark_modal(
+                                    window,
+                                    ProtocolKind::S3,
+                                    None,
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        )),
+                )
+                .into_any_element()
+        } else if groups.len() == 1 && groups[0].1 == 0 {
+            let message = match category {
+                BookmarkCategory::Sftp => tr("暂无 SFTP 书签。点击右上角「+ 新建」添加，或从 SSH Config 收藏。"),
+                BookmarkCategory::S3 => tr("暂无 S3 书签。点击右上角「+ 新建」配置 AWS S3 或兼容对象存储。"),
+                _ => tr("未在 ~/.ssh/config 中发现可用主机别名。"),
+            };
+            div().flex_1().p(px(14.)).text_size(px(12.5)).text_color(theme::text_secondary())
+                .child(message).into_any_element()
+        } else {
+            uniform_list(("sidebar-hosts", category as usize), row_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range.filter_map(|row| {
+                        let (group, count, item) = bookmark_row(&groups, row)?;
+                        let element = match (group, item) {
+                            (BookmarkCategory::Sftp, None) => this.render_protocol_header(
+                                "add-sftp-bm", tr("SFTP 书签"), count, theme::badge_dir(),
+                                Some(ProtocolKind::Sftp), cx).into_any_element(),
+                            (BookmarkCategory::S3, None) => this.render_protocol_header(
+                                "add-s3-bm", tr("S3 对象存储"), count, theme::accent_cyan(),
+                                Some(ProtocolKind::S3), cx).into_any_element(),
+                            (BookmarkCategory::SshConfig, None) => this.render_protocol_header(
+                                "ssh-config-hdr", "~/.ssh/config", count, theme::accent_green(),
+                                None, cx).into_any_element(),
+                            (BookmarkCategory::SshConfig, Some(i)) => {
+                                let host = this.ssh_hosts.get(i)?;
+                                let active = current_host.as_deref() == Some(host.alias.as_str());
+                                this.render_ssh_host_row(i, host.clone(), active, cx).into_any_element()
+                            }
+                            (BookmarkCategory::Sftp | BookmarkCategory::S3, Some(i)) => {
+                                let saved = if group == BookmarkCategory::S3 { &this.bookmarks.s3 } else { &this.bookmarks.sftp };
+                                this.render_bookmark_row(saved.get(i)?.clone(), current_id, cx).into_any_element()
+                            }
+                            (BookmarkCategory::All, _) => return None,
+                        };
+                        Some(div().h(px(56.)).px(px(10.)).flex().flex_col().justify_center().child(element))
+                    }).collect()
+                }),
+            ).flex_1().min_h_0().into_any_element()
+        };
 
         let card = div()
             .id("bookmarks-popup")
@@ -1780,7 +1699,7 @@ impl MySftpApp {
                     ))
                     .child(tab_btn(
                         "bm-cat-sftp",
-                        format!("SFTP ({})", self.bookmarks.iter().filter(|b| !b.is_s3()).count()),
+                        format!("SFTP ({})", sftp_count),
                         category == BookmarkCategory::Sftp,
                         cx.listener(|this, _, _, cx| {
                             this.bookmark_category = BookmarkCategory::Sftp;
@@ -1789,7 +1708,7 @@ impl MySftpApp {
                     ))
                     .child(tab_btn(
                         "bm-cat-s3",
-                        format!("S3 ({})", self.bookmarks.iter().filter(|b| b.is_s3()).count()),
+                        format!("S3 ({})", s3_count),
                         category == BookmarkCategory::S3,
                         cx.listener(|this, _, _, cx| {
                             this.bookmark_category = BookmarkCategory::S3;
@@ -3843,13 +3762,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bookmark_rows_follow_filtered_group_headers() {
+        use BookmarkCategory::*;
+        let groups = [(Sftp, 2), (S3, 1), (SshConfig, 3)];
+        assert_eq!(bookmark_row(&groups, 0), Some((Sftp, 2, None)));
+        assert_eq!(bookmark_row(&groups, 3), Some((S3, 1, None)));
+        assert_eq!(bookmark_row(&groups, 4), Some((S3, 1, Some(0))));
+        assert_eq!(bookmark_row(&groups, 8), Some((SshConfig, 3, Some(2))));
+        assert_eq!(bookmark_row(&groups, 9), None);
+        assert_eq!(bookmark_row(&groups[2..], 1), Some((SshConfig, 3, Some(0))));
+    }
+
+    #[test]
     fn partition_bookmarks_splits_sftp_and_s3() {
         let mut sftp = SftpProfile::new("web.example.com");
         sftp.nickname = "Web".into();
         let mut s3 = SftpProfile::new_s3("s3.amazonaws.com");
         s3.nickname = "Assets".into();
-        let (sftp_list, s3_list) = partition_bookmarks(&[sftp.clone(), s3.clone()]);
-        assert_eq!(sftp_list, vec![sftp]);
-        assert_eq!(s3_list, vec![s3]);
+        let groups = BookmarkGroups::from(vec![sftp.clone(), s3.clone()]);
+        assert_eq!(groups.sftp, vec![sftp]);
+        assert_eq!(groups.s3, vec![s3]);
     }
 }

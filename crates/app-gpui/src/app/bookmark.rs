@@ -119,7 +119,7 @@ impl MySftpApp {
             }
             Ok(p) => {
                 self.dismiss_bookmark(w, cx);
-                self.bookmarks = self.bridge.list_bookmarks();
+                self.bookmarks = self.bridge.list_bookmarks().into();
                 cx.emit(BookmarksChanged);
                 if self.bookmark_category != BookmarkCategory::All {
                     self.bookmark_category = if p.is_s3() {
