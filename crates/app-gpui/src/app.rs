@@ -135,6 +135,7 @@ impl gpui::EventEmitter<OpenSshTerminal> for MySftpApp {}
 
 pub struct MySftpApp {
     bridge: Arc<BackendBridge>,
+    window: gpui::AnyWindowHandle,
     focus_handle: FocusHandle,
     browser: BrowserState,
     quick_connect_input: Entity<TextInput>,
@@ -194,6 +195,7 @@ impl MySftpApp {
 
         Self {
             bridge,
+            window: window.window_handle(),
             focus_handle,
             browser: BrowserState::new(),
             quick_connect_input,
@@ -216,11 +218,17 @@ impl MySftpApp {
     }
 
     fn spawn_interaction_listener(
+        window: gpui::AnyWindowHandle,
+        host: String,
         mut rx: mpsc::UnboundedReceiver<GuiInteractionRequest>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
             while let Some(req) = rx.recv().await {
+                if let GuiInteractionRequest::Conflict { ctx, upload, reply } = req {
+                    let _ = reply.send(crate::conflicts::ask(window, &host, upload, ctx, cx).await);
+                    continue;
+                }
                 let ok = this
                     .update(cx, |app, cx| {
                         app.handle_interaction_request(req, cx);
@@ -341,15 +349,7 @@ impl MySftpApp {
                     reply: Some(reply),
                 }
             }
-            GuiInteractionRequest::Conflict { ctx, reply } => {
-                let _ = reply.send(core_proto::ConflictResolution::Overwrite);
-                self.set_status(
-                    tf!("检测到文件冲突，按默认策略覆盖: {}", "File conflict. Overwriting by default: {}", ctx.remote_path),
-                    false,
-                    cx,
-                );
-                return;
-            }
+            GuiInteractionRequest::Conflict { .. } => return,
         });
         cx.notify();
     }
@@ -446,17 +446,18 @@ impl MySftpApp {
         cx.spawn(async move |this, cx| {
             let rt = Arc::clone(&bridge.rt);
             let res = rt
-                .spawn(async move {
+                .spawn(crate::conflicts::batch(true, async move {
                     let mut uploaded = 0usize;
                     let mut last_err: Option<core_model::CoreError> = None;
                     for local in paths {
                         match bridge.upload_local_path(local, &target_dir).await {
                             Ok(()) => uploaded += 1,
+                            Err(e @ core_model::CoreError::Cancelled) => return (uploaded, Some(e)),
                             Err(e) => last_err = Some(e),
                         }
                     }
                     (uploaded, last_err)
-                })
+                }))
                 .await;
             let _ = this.update(cx, |app, cx| match res {
                 Ok((uploaded, None)) => {
@@ -542,7 +543,7 @@ impl MySftpApp {
             )
         };
         let connection = self.bridge.new_connection(&label);
-        Self::spawn_interaction_listener(connection.take_interaction_rx().unwrap(), cx);
+        Self::spawn_interaction_listener(self.window, label.clone(), connection.take_interaction_rx().unwrap(), cx);
         cx.spawn(async move |this, cx| {
             let bridge = Arc::clone(&connection);
             let join = connection
@@ -710,7 +711,7 @@ impl MySftpApp {
         cx.spawn(async move |this, cx| {
             let rt = Arc::clone(&bridge.rt);
             let res = rt
-                .spawn(async move { bridge.download_to_downloads(&entry).await })
+                .spawn(crate::conflicts::batch(false, async move { bridge.download_to_downloads(&entry).await }))
                 .await;
             let _ = this.update(cx, |app, cx| match res {
                 Ok(Ok(dest)) => app.set_status(tf!("下载完成: {}", "Downloaded: {}", dest.display()), false, cx),
@@ -752,7 +753,7 @@ impl MySftpApp {
             });
             let rt = Arc::clone(&bridge.rt);
             let res = rt
-                .spawn(async move { bridge.upload_local_path(local, &target_dir).await })
+                .spawn(crate::conflicts::batch(true, async move { bridge.upload_local_path(local, &target_dir).await }))
                 .await;
             let _ = this.update(cx, |app, cx| match res {
                 Ok(Ok(())) => {
@@ -802,26 +803,45 @@ impl MySftpApp {
         .detach();
     }
 
-    fn delete_entry(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
+    fn confirm_delete(&mut self, entries: Vec<FileEntry>, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
-        let bridge = Arc::clone(&self.bridge);
-        self.set_status(tf!("正在删除 {}...", "Deleting {}…", entry.name), false, cx);
+        cx.notify();
+        if entries.is_empty() || entries.iter().any(|e| e.path.is_root()) {
+            return;
+        }
+        let host = self.connected_label.as_deref().unwrap_or_default();
+        let count = entries.len();
+        let paths = entries.iter().take(8).map(|e| e.path.as_str()).collect::<Vec<_>>().join("\n");
+        let more = if count > 8 { "\n…" } else { "" };
+        let detail = tf!("{host}\n{paths}{more}\n将递归删除文件夹内的所有内容。此操作无法撤销。",
+                         "{host}\n{paths}{more}\nAll folder contents will be deleted recursively. This cannot be undone.");
+        let answer = window.prompt(gpui::PromptLevel::Warning,
+            &tf!("确认删除 {count} 个远端项目？", "Delete {count} remote items?"), Some(&detail),
+            &[gpui::PromptButton::cancel(tr("取消")), gpui::PromptButton::new(tr("删除"))], cx);
+        let bridge = self.bridge.clone();
         cx.spawn(async move |this, cx| {
-            let name = entry.name.clone();
-            let rt = Arc::clone(&bridge.rt);
-            let res = rt
-                .spawn(async move { bridge.delete_entry(&entry).await })
-                .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(())) => {
-                    app.set_status(tf!("已删除 {name}", "Deleted {name}"), false, cx);
-                    app.refresh_current(cx);
-                }
-                Ok(Err(e)) => app.set_status(tf!("删除失败: {e}", "Delete failed: {e}"), true, cx),
-                Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
+            if answer.await != Ok(1) { return; }
+            let rt = bridge.rt.clone();
+            let mut done = 0;
+            for entry in entries {
+                let connection = bridge.clone();
+                let result = rt.spawn(async move { connection.delete_entry(&entry).await }).await;
+                let error = match result {
+                    Ok(Ok(())) => { done += 1; continue; }
+                    Ok(Err(e)) => e.to_string(),
+                    Err(e) => e.to_string(),
+                };
+                let _ = this.update(cx, |app, cx| {
+                    if Arc::ptr_eq(&bridge, &app.bridge) {
+                        app.set_status(tf!("已删除 {done}/{count}，操作停止：{error}", "Deleted {done}/{count}, stopped: {error}"), true, cx);
+                    }
+                });
+                return;
+            }
+            let _ = this.update(cx, |app, cx| {
+                if Arc::ptr_eq(&bridge, &app.bridge) { app.refresh_current(cx); }
             });
-        })
-        .detach();
+        }).detach();
     }
 
     fn preview_file(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
@@ -2490,8 +2510,8 @@ impl MySftpApp {
                         "ctx-del-dir",
                         tr("删除文件夹"),
                         Some(theme::accent_red()),
-                        cx.listener(move |this, _, _, cx| {
-                            this.delete_entry(entry_del.clone(), cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.confirm_delete(vec![entry_del.clone()], window, cx);
                         }),
                     ));
             }
@@ -2642,8 +2662,8 @@ impl MySftpApp {
                         "ctx-del-file",
                         tr("删除文件"),
                         Some(theme::accent_red()),
-                        cx.listener(move |this, _, _, cx| {
-                            this.delete_entry(entry_del.clone(), cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.confirm_delete(vec![entry_del.clone()], window, cx);
                         }),
                     ));
             }

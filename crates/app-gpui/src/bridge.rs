@@ -50,7 +50,8 @@ pub enum GuiInteractionRequest {
     },
     Conflict {
         ctx: ConflictContext,
-        reply: oneshot::Sender<ConflictResolution>,
+        upload: bool,
+        reply: oneshot::Sender<(ConflictResolution, bool)>,
     },
 }
 
@@ -116,11 +117,18 @@ impl InteractionHandler for GuiInteractionHandler {
     }
 
     async fn resolve_conflict(&self, ctx: ConflictContext) -> CoreResult<ConflictResolution> {
+        let (upload, previous) = crate::conflicts::current().ok_or(CoreError::Cancelled)?;
+        if let Some(choice) = previous {
+            return Ok(choice);
+        }
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(GuiInteractionRequest::Conflict { ctx, reply })
+        self.tx.send(GuiInteractionRequest::Conflict { ctx, upload, reply })
             .map_err(|_| CoreError::Cancelled)?;
-        rx.await.map_err(|_| CoreError::Cancelled)
+        let (choice, all) = rx.await.map_err(|_| CoreError::Cancelled)?;
+        if all {
+            crate::conflicts::remember(choice);
+        }
+        Ok(choice)
     }
 }
 
@@ -522,16 +530,16 @@ impl BackendBridge {
         let dl_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
         let _reservation = self.downloads.reserve(&entry.name)?;
         let dest = dl_dir.join(&entry.name);
-        let opts = TransferOptions::default();
+        let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
         let cancel = CancellationToken::new();
         if entry.is_dir_or_link_to_dir() {
             self.manager
                 .download_dir(sess.as_ref(), &entry.path, &dest, &opts, None, cancel)
                 .await?;
         } else {
-            self.manager
+            return Ok(self.manager
                 .download_file(sess.as_ref(), &entry.path, &dest, &opts, None, cancel)
-                .await?;
+                .await?.local_path);
         }
         Ok(dest)
     }
@@ -549,7 +557,7 @@ impl BackendBridge {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "upload".into());
         let remote = remote_dir.join(name);
-        let opts = TransferOptions::default();
+        let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
         let cancel = CancellationToken::new();
         if local.is_dir() {
             self.manager

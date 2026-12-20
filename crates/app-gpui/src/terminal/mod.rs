@@ -654,7 +654,7 @@ impl Workspace {
             profile.default_path = cwd;
             let paths = paths.to_vec();
             if confirm {
-                let detail = tf!("目标主机 {}，用户 {}，端口 {}，目录 {}。同名文件会被覆盖。", "Host: {}   User: {}   Port: {}   Folder: {}. Files with matching names will be overwritten.",
+                let detail = tf!("目标主机 {}，用户 {}，端口 {}，目录 {}。遇到同名文件时会询问。", "Host: {}   User: {}   Port: {}   Folder: {}. You will be asked about existing files.",
                     profile.host, profile.username.as_deref().unwrap_or(tr("SSH 默认用户")),
                     profile.port.map(|p| p.to_string()).unwrap_or_else(|| tr("SSH 默认端口").into()),
                     profile.default_path.as_deref().unwrap_or(tr("远端主目录")));

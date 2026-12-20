@@ -3,6 +3,7 @@ mod i18n;
 mod activity;
 mod app;
 mod bridge;
+mod conflicts;
 mod browser_state;
 mod debug;
 mod sparkline;
