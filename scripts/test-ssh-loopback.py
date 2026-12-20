@@ -1,6 +1,7 @@
 """Exercise both app SSH launch paths against three temporary loopback-only sshd processes."""
 
 from pathlib import Path
+import socketserver, threading, json, sys, uuid
 import subprocess as sp, tempfile, socket, time, os, contextlib, pwd
 
 ip = "127.0.0.1"
@@ -100,14 +101,117 @@ LogLevel INFO
         )
         try:
             yield d, cfg, ports
-        except:
+        except Exception:
             for log in d.glob("log*"):
                 print(log.read_text()[-480:])
             raise
 
 
+@contextlib.contextmanager
+def terminal(cfg, alias):
+    """Use the shipped PTY protocol, including an explicit pane-close message."""
+    app = Path("target/OreoTerm.app/Contents/MacOS/OreoTerm").resolve()
+    session_id = str(uuid.uuid4())
+    path = f"/private/tmp/mysftp-pty-{os.getuid()}/{session_id}"
+    launch = dict(
+        program="/usr/bin/ssh",
+        args=["-t", "-F", str(cfg), "--", alias],
+        cwd=str(cfg.parent),
+        env={"LC_ALL": "C"},
+    )
+    with sp.Popen(
+        [app, "--pty-host", session_id], stdin=sp.PIPE, stdout=sp.PIPE
+    ) as process:
+        process.stdin.write(json.dumps(launch).encode())
+        process.stdin.close()
+        assert process.stdout.readline().strip() == b"ready"
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(10)
+            stream.connect(path)
+            assert stream.recv(1) == b"\x01"
+            replay = int.from_bytes(stream.recv(4, socket.MSG_WAITALL), "big")
+            output = stream.recv(replay, socket.MSG_WAITALL) if replay else b""
+            try:
+                yield stream, output
+            finally:
+                with contextlib.suppress(OSError):
+                    stream.sendall(b"\x00")
+                process.wait(timeout=6)
+                assert not Path(path).exists()
+
+
+def check_forward(port_number, dest, socks=False):
+    with socket.create_connection((ip, port_number), timeout=3) as client:
+        if socks:
+            client.sendall(b"\x05\x01\x00")
+            assert client.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
+            client.sendall(
+                b"\x05\x01\x00\x01" + socket.inet_aton(ip) + dest.to_bytes(2, "big")
+            )
+            assert client.recv(10, socket.MSG_WAITALL)[:2] == b"\x05\x00"
+        client.sendall(b"oreo")
+        assert client.recv(4, socket.MSG_WAITALL) == b"oreo"
+
+
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        data = self.request.recv(4, socket.MSG_WAITALL)
+        if data:
+            self.request.sendall(data)
+
+
+def tunnels(cfg):
+    original = cfg.read_text()
+    with socketserver.ThreadingTCPServer((ip, 0), Echo) as echo:
+        threading.Thread(target=echo.serve_forever, daemon=True).start()
+        dest = echo.server_address[1]
+        try:
+            for alias in ("edge", "target"):
+                local, remote, dynamic = port(), port(), port()
+                listeners = [local, remote, dynamic]
+                cfg.write_text(
+                    original
+                    + f"""
+Host {alias}
+ SessionType none
+ LocalForward {ip}:{local} {ip}:{dest}
+ RemoteForward {ip}:{remote} {ip}:{dest}
+ DynamicForward {ip}:{dynamic}
+"""
+                )
+                with terminal(cfg, alias):
+                    until(lambda: all(up(n) for n in listeners))
+                    for n in listeners:
+                        check_forward(n, dest, n == dynamic)
+                until(lambda: not any(up(n) for n in listeners))
+                print(alias, "local, remote, SOCKS5 and pane-close cleanup OK")
+            for kind in ("LocalForward", "RemoteForward", "DynamicForward"):
+                endpoint = "" if kind == "DynamicForward" else f" {ip}:{dest}"
+                cfg.write_text(
+                    original
+                    + f"""
+Host target
+ SessionType none
+ {kind} {ip}:{dest}{endpoint}
+"""
+                )
+                with terminal(cfg, "target") as (stream, output):
+                    while data := stream.recv(4096):
+                        output += data
+                    assert (
+                        b"forward" in output.lower() and str(dest).encode() in output
+                    ), output
+                print(kind, "occupied listener reported OK")
+        finally:
+            echo.shutdown()
+            cfg.write_text(original)
+
+
 if __name__ == "__main__":
     with lab() as (d, cfg, ports):
+        if "--tunnels" in sys.argv:
+            tunnels(cfg)
+            sys.exit(0)
         (d / "fixture.txt").write_text("only for this test")
         sp.run(
             [

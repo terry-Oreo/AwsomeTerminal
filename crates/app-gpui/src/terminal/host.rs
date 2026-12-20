@@ -100,6 +100,10 @@ pub fn main(id: Uuid) -> io::Result<()> {
     let control_path = control.to_string_lossy().into_owned();
     if opts.program == "/usr/bin/ssh" {
         opts.args.splice(0..0, [
+            // App-launched forwards belong to this PTY. Report bind failures
+            // in the terminal and never leave a forked master after tab close.
+            "-oExitOnForwardFailure=yes".into(),
+            "-oForkAfterAuthentication=no".into(),
             "-oControlMaster=yes".into(),
             "-oControlPersist=no".into(),
             "-S".into(),
