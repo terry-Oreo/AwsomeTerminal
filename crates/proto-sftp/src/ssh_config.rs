@@ -373,29 +373,28 @@ impl ResolvedSftpConfig {
 }
 
 fn load_ssh_config(override_path: Option<&Path>) -> CoreResult<Option<SshConfig>> {
-    let path = match override_path {
-        Some(p) => {
-            if !p.exists() {
-                return Err(CoreError::Config(format!(
-                    "ssh config not found: {}",
-                    p.display()
-                )));
-            }
-            p.to_path_buf()
-        }
-        None => {
-            let Some(home) = dirs::home_dir() else {
-                return Ok(None);
-            };
-            let p = home.join(".ssh").join("config");
-            if !p.exists() {
-                return Ok(None);
-            }
-            p
-        }
-    };
+    if let Some(path) = override_path {
+        return read_config(path, false);
+    }
+    let home = dirs::home_dir()
+        .ok_or_else(|| CoreError::Config("cannot locate SSH config directory".into()))?;
+    read_config(&home.join(".ssh/config"), true)
+}
 
-    let file = File::open(&path)?;
+// Only a genuinely absent default config is optional. A permission error or
+// broken symlink must not turn a configured jump into a direct connection.
+fn read_config(path: &Path, optional: bool) -> CoreResult<Option<SshConfig>> {
+    if optional && let Err(e) = path.symlink_metadata() {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(CoreError::Config(format!(
+            "cannot inspect {}: {e}",
+            path.display()
+        )));
+    }
+    let file = File::open(path)
+        .map_err(|e| CoreError::Config(format!("cannot open {}: {e}", path.display())))?;
     let mut reader = BufReader::new(file);
     let cfg = SshConfig::default()
         .parse(&mut reader, ParseRule::ALLOW_UNKNOWN_FIELDS)
@@ -433,6 +432,17 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    #[cfg(unix)]
+    fn only_absent_default_config_may_be_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        assert!(read_config(&path, true).unwrap().is_none());
+        assert!(load_ssh_config(Some(&path)).is_err());
+        std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
+        assert!(read_config(&path, true).is_err());
+    }
 
     #[test]
     fn jump_list_rejects_broken_routes() {
