@@ -905,6 +905,68 @@ impl ProtocolSession for S3SessionHandle {
             return Ok(0);
         }
 
+        // Commit ranges in order so interruption always leaves a contiguous prefix.
+        // Limit buffering to four 4 MiB parts and never combine object revisions.
+        const SEGMENT: u64 = 4 * 1024 * 1024;
+        let parallel = self.client.cfg.multipart_concurrency.clamp(1, 4);
+        if total_size > self.client.cfg.multipart_threshold && total_size - offset > SEGMENT
+            && parallel > 1 && let Some(etag) = head.etag.as_deref()
+        {
+            let ranges = (offset..total_size).step_by(SEGMENT as usize);
+            let mut parts = futures::stream::iter(ranges).map(|start| {
+                let end = (start.saturating_add(SEGMENT) - 1).min(total_size - 1);
+                let (bucket, key) = (&bucket, &key);
+                let (metrics, cancel, limiter) = (&metrics, &cancel, &limiter);
+                async move {
+                    metrics.wait_ready(cancel).await?;
+                    let response = self.client.get_object_response(bucket, key, Some((start, Some(end)))).await?;
+                    if response.status() == StatusCode::OK {
+                        return Ok::<_, CoreError>(None);
+                    }
+                    let header = |k: &str| response.headers().get(k).and_then(|v| v.to_str().ok());
+                    if response.status() != StatusCode::PARTIAL_CONTENT
+                        || header("content-range") != Some(format!("bytes {start}-{end}/{total_size}").as_str())
+                        || header("etag").map(|s| s.trim_matches('"')) != Some(etag)
+                    {
+                        return Err(CoreError::Protocol("S3 range or object revision changed".into()));
+                    }
+                    let expected = (end - start + 1) as usize;
+                    let mut data = Vec::with_capacity(expected);
+                    let mut stream = response.bytes_stream();
+                    while let Some(chunk) = stream.next().await {
+                        metrics.wait_ready(cancel).await?;
+                        let chunk = chunk.map_err(map_reqwest_error)?;
+                        if data.len() + chunk.len() > expected {
+                            return Err(CoreError::Protocol("oversized S3 range".into()));
+                        }
+                        if let Some(lim) = limiter { lim.acquire(chunk.len(), cancel).await?; }
+                        data.extend_from_slice(&chunk);
+                    }
+                    if data.len() != expected {
+                        return Err(CoreError::Protocol("truncated S3 range".into()));
+                    }
+                    Ok(Some(data))
+                }
+            }).buffered(parallel);
+            let mut written = 0;
+            while let Some(part) = parts.next().await {
+                let Some(data) = part? else {
+                    if written != 0 {
+                        return Err(CoreError::Protocol("inconsistent S3 range support".into()));
+                    }
+                    break; // The endpoint ignored Range. Fall back to the streaming GET.
+                };
+                metrics.wait_ready(&cancel).await?;
+                file.write_all(&data)?;
+                written += data.len() as u64;
+                metrics.add_bytes(data.len() as u64);
+            }
+            if written != 0 {
+                file.flush()?;
+                return Ok(written);
+            }
+        }
+
         let range = (offset > 0).then_some((offset, None));
         let resp = match self
             .client

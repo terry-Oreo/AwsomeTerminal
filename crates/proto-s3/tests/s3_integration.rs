@@ -963,6 +963,16 @@ async fn modern_s3_sigv4_v2_listing_multipart_batch_delete_and_transfer() {
     let big_stat = sess.stat(&big_remote).await.unwrap();
     assert_eq!(big_stat.metadata.size, Some(big_len as u64));
 
+    let range_count = || server._state.lock().unwrap().requests_log.iter()
+        .filter(|(method, target)| method == "GET" && target.starts_with("/test-bucket/big.bin")).count();
+    let before = range_count();
+    let segmented = tmp.path().join("segmented.bin");
+    let metrics = Arc::new(TransferMetrics::new(0));
+    sess.download_to_file(&big_remote, &segmented, 0, metrics.clone(), None, CancellationToken::new()).await.unwrap();
+    assert_eq!(range_count() - before, 2);
+    assert_eq!(metrics.snapshot().bytes_transferred, big_len as u64);
+    assert_eq!(std::fs::read(segmented).unwrap(), big_data);
+
     // Download via TransferManager with .part resume + checksum verification
     let dl_local = tmp.path().join("big_dl.bin");
     let part = part_file_path(&dl_local);
