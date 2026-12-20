@@ -8,6 +8,7 @@ mod shell;
 mod sidebar;
 mod tools;
 mod tabs;
+pub(crate) use tabs::hint;
 use tabs::{FileTab, MovedTab};
 use crate::i18n::tr;
 use crate::theme;

@@ -41,7 +41,7 @@ impl Render for Label {
     }
 }
 
-pub(super) fn hint(
+pub(crate) fn hint(
     text: impl Into<gpui::SharedString>,
 ) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView {
     let text = text.into();

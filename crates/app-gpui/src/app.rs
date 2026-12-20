@@ -1254,10 +1254,9 @@ impl MySftpApp {
                         })
                         .when_some(default_ed, |el, ed| {
                             let d = cur_dir.clone();
-                            el.child(action_btn(
+                            el.child(small_btn(
                                 "btn-edit-cur-folder",
-                                tf!("✦ 按需编辑文件夹 ({})", "✦ Edit Folder ({})", tr(&ed.name)),
-                                theme::accent_green(),
+                                tf!("按需编辑文件夹 ({})", "Edit Folder ({})", tr(&ed.name)),
                                 cx.listener(move |this, _, _, cx| {
                                     this.open_folder_in_editor(d.clone(), ed.clone(), cx);
                                 }),
@@ -3525,8 +3524,11 @@ fn small_btn(
         "btn-mkdir" => Some(Icon::NewFolder),
         "btn-upload" => Some(Icon::Upload),
         "btn-term" => Some(Icon::Terminal),
+        "btn-edit-cur-folder" => Some(Icon::Edit),
         _ => None,
     };
+    let label = label.into();
+    let compact = icon.is_some() && id != "empty-open-bookmarks";
     div()
         .id(id)
         .flex_none()
@@ -3547,8 +3549,11 @@ fn small_btn(
         .active(|s| s.opacity(0.85))
         .on_mouse_down(MouseButton::Left, on_click)
         .gap(px(5.))
-        .when_some(icon, |d, icon| d.child(icon.view(15.)))
-        .child(label.into())
+        .when_some(icon, |d, icon| d.child(icon.view(16.).when(id == "btn-edit-cur-folder", |i| i.text_color(theme::accent_green()))))
+        .when(compact, |d| {
+            d.w(px(32.)).px(px(0.)).tooltip(crate::terminal::hint(label.clone()))
+        })
+        .when(!compact, |d| d.child(label))
 }
 
 pub(crate) fn tiny_btn(
