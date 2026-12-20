@@ -23,6 +23,7 @@ pub enum Icon {
     Connect,
     Disconnect,
     Cloud,
+    Sliders,
     Palette,
     Text,
     Split,
@@ -71,6 +72,7 @@ impl Icon {
                 path!("M3 3L21 21M9 3V5M15 3V8M12 8H19M7 8V12Q7 17 12 17H15M17 8V12M12 17V21")
             }
             Self::Cloud => path!("M6 18A5 5 0 0 1 6 8A7 7 0 0 1 19 10A4 4 0 0 1 18 18Z"),
+            Self::Sliders => path!("M3 7H6M10 7H21M3 17H14M18 17H21M6 5H10V9H6ZM14 15H18V19H14Z"),
             Self::Palette => path!(
                 "M12 21A9 9 0 1 1 21 12Q21 15 17 15H15Q12 15 14 18Q16 21 12 21ZM7 11H7.5M10 7H10.5M15 8H15.5"
             ),

@@ -150,6 +150,7 @@ impl Default for Preferences {
             themed_profiles: true,
             selected: 0,
             shortcuts: Shortcuts::default(),
+            status: Default::default(),
             ssh_sidebar_right: false,
             restore: false,
             debug_mode: false,

@@ -1,5 +1,6 @@
 mod client_setup;
 mod mcp_panel;
+mod status_panel;
 use crate::i18n::tr;
 use super::{Action, Workspace, appearance::*, tools::Tool};
 use crate::{icons::Icon, theme};
@@ -9,7 +10,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
-gpui::actions!(oreoterm, [ShowSettings, ToggleDebugMode, Quit]);
+gpui::actions!(oreoterm, [ShowSettings, ShowStatusBar, ToggleDebugMode, Quit]);
 
 pub fn install_menu(cx: &mut App) {
     cx.bind_keys([
@@ -24,6 +25,7 @@ pub fn install_menu(cx: &mut App) {
 fn update_menu(cx: &mut App) {
     cx.set_menus([Menu::new("OreoTerm").items([
         MenuItem::action(tr("设置…"), ShowSettings),
+        MenuItem::action(tr("自定义状态栏…"), ShowStatusBar),
         MenuItem::action(tr("调试模式"), ToggleDebugMode),
         MenuItem::separator(),
         MenuItem::action(tr("退出 OreoTerm"), Quit),
@@ -97,6 +99,7 @@ enum Page {
     Sessions,
     Shortcuts,
     Mcp,
+    Status,
 }
 
 #[derive(Default)]
@@ -166,6 +169,7 @@ impl Render for SettingsWindow {
                 .font_family(".SystemUIFont")
                 .text_color(theme::text_primary())
                 .text_size(px(13.))
+                .on_action(cx.listener(|s, _: &ShowStatusBar, _, cx| s.open_status_settings(cx)))
                 .on_action(cx.listener(|_, _: &ShowSettings, w, _| w.activate_window()))
                 .on_action(
                     cx.listener(|s, _: &ToggleDebugMode, w, cx| s.action(Action::DebugMode, w, cx)),
@@ -262,11 +266,19 @@ impl Workspace {
     }
 
     pub(super) fn open_mcp_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_page(Page::Mcp, cx);
+    }
+
+    pub(super) fn open_status_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_page(Page::Status, cx);
+    }
+
+    fn open_settings_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.commit_settings_field(cx);
         self.finish_slider(cx);
         self.show_settings(cx);
         if let Some(settings) = &mut self.settings {
-            *settings = Settings { page: Page::Mcp, ..Default::default() };
+            *settings = Settings { page, ..Default::default() };
         }
         self.settings_marked.clear();
         cx.notify();
@@ -1057,6 +1069,8 @@ impl Workspace {
                         )
                 }))
                 .into_any_element()
+        } else if settings.page == Page::Status {
+            self.status_panel(cx).into_any_element()
         } else if settings.page == Page::Mcp {
             self.mcp_settings(settings, cx).into_any_element()
         } else if keys {
@@ -1075,6 +1089,7 @@ impl Workspace {
             (Page::Appearance, Icon::Palette, tr("配置与外观")),
             (Page::Text, Icon::Text, tr("字体与光标")),
             (Page::Sessions, Icon::Split, tr("分屏与会话")),
+            (Page::Status, Icon::Sliders, tr("状态栏")),
             (Page::Shortcuts, Icon::Keyboard, tr("快捷键")),
             (Page::Mcp, Icon::Network, "MCP"),
         ] {
@@ -1138,9 +1153,9 @@ impl Workspace {
                     .id((
                         "settings-body",
                         if let Some(guide) = settings.guide {
-                            6 + guide.index()
+                            7 + guide.index()
                         } else if settings.font.is_some() {
-                            5usize
+                            6usize
                         } else {
                             settings.page as usize
                         },

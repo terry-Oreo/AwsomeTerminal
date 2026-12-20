@@ -58,8 +58,13 @@ impl Disk {
     }
 
     fn detail(self) -> String {
-        tf!("系统盘 /   已用 {}   可用 {}   共 {}", "Root /   Used {}   Available {}   Total {}",
-            theme::format_bytes(self.used()), theme::format_bytes(self.available), theme::format_bytes(self.total))
+        tf!(
+            "系统盘 /   已用 {}   可用 {}   共 {}",
+            "Root /   Used {}   Available {}   Total {}",
+            theme::format_bytes(self.used()),
+            theme::format_bytes(self.available),
+            theme::format_bytes(self.total)
+        )
     }
 
     fn used(self) -> u64 {
@@ -91,7 +96,10 @@ impl Sample {
             next()?,
             next()?,
         );
-        let disk = fields.next().zip(fields.next()).and_then(|(total, free)| Disk::parse(total, free));
+        let disk = fields
+            .next()
+            .zip(fields.next())
+            .and_then(|(total, free)| Disk::parse(total, free));
         if fields.next().is_some()
             || mem == 0.
             || used > mem
@@ -251,11 +259,41 @@ pub(super) struct Monitor {
     runtime: OnceLock<std::io::Result<tokio::runtime::Runtime>>,
 }
 
-// Keep the host and working directory readable when the sidebar or search is open.
-fn metric_count(width: Pixels, priority_message: bool) -> usize {
-    if priority_message || width < px(820.) { 2 }
-    else if width < px(980.) { 4 }
-    else { 5 }
+struct Plan {
+    count: usize,
+    graphics: usize,
+}
+
+// Reserve space for connection details first, then values, then graphs.
+fn layout(opts: &status::Status, width: Pixels, priority: bool) -> Plan {
+    use status::{Capacity, Item};
+    let reserve = if priority {
+        465.
+    } else {
+        135. + if opts.shows(Item::Host) { 125. } else { 0. }
+            + if opts.shows(Item::Path) { 115. } else { 0. }
+    };
+    let mut budget = (width - px(reserve)).max(px(90.));
+    let mut count = 0;
+    for item in opts.metrics() {
+        let cost = match item {
+            Item::Disk if opts.disk == Capacity::Both => 166.,
+            Item::Disk if opts.disk == Capacity::Free => 130.,
+            Item::Download | Item::Upload => 105.,
+            _ => 79.,
+        };
+        if budget < px(cost) {
+            break;
+        }
+        budget -= px(cost);
+        count += 1;
+    }
+    let graphics = if count < opts.metrics().count() {
+        0
+    } else {
+        (f32::from(budget) / 40.) as usize
+    };
+    Plan { count, graphics }
 }
 
 impl Workspace {
@@ -271,10 +309,12 @@ impl Workspace {
         .detach();
     }
 
-    fn poll_machines(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn poll_machines(&mut self, cx: &mut Context<Self>) {
         let visible = self
             .current()
-            .filter(|p| !self.show_files && !p.exited)
+            .filter(|p| {
+                !self.show_files && !p.exited && self.prefs.status.metrics().next().is_some()
+            })
             .map(Pane::target);
         self.monitor
             .machines
@@ -309,94 +349,145 @@ impl Workspace {
     }
 
     pub(super) fn charts(&self, pane: &Pane, width: Pixels) -> gpui::Div {
+        use status::{Capacity, Item, Style};
+        let options = &self.prefs.status;
         let series = self.monitor.machines.get(&pane.target());
+        let last = series.and_then(|s| s.last);
+        let disk = last.and_then(|s| s.disk);
+        let values = series.and_then(|s| s.values.back());
         let mut bar = div()
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(if width >= px(980.) { 15. } else { 9. }))
+            .gap(px(if options.compact || width < px(980.) {
+                9.
+            } else {
+                14.
+            }))
             .pl(px(10.))
             .border_l_1()
             .border_color(theme::border())
             .text_size(px(11.))
             .text_color(theme::text_secondary());
-        let disk = series.and_then(|s| s.last?.disk);
-        let disk_color = match disk.map(Disk::percentage) {
-            Some(v) if v >= 95. => theme::accent_red(),
-            Some(v) if v >= 85. => theme::accent_amber(),
-            Some(_) => theme::accent_cyan(),
-            None => theme::text_secondary(),
-        };
-        bar = bar.child(div().id("status-disk").flex().items_center().gap(px(5.))
-            .tooltip(tabs::hint(disk.map(Disk::detail).unwrap_or_else(|| tr("系统盘容量未知").into())))
-            .child(Icon::Drive.view(14.).text_color(disk_color))
-            .child(div().font_family(theme::mono_font()).text_color(theme::text_primary())
-                .child(disk.map(|d|format!("{:.0}%",d.percentage())).unwrap_or_else(||tr("未知").into()))));
-        let Some((series, values)) = series.and_then(|s| Some((s, s.values.back()?))) else {
-            return bar.child(if series.is_some_and(|s| s.failed) {
-                tr("资源不可用")
+        let plan = layout(
+            options,
+            width,
+            self.search.is_some() || self.error.is_some(),
+        );
+        let mut overflow = Vec::new();
+        for (index, item) in options.metrics().enumerate() {
+            let (title, hint, color, channel) = match item {
+                Item::Cpu => ("CPU", tr("处理器使用率"), theme::accent_cyan(), Some(0)),
+                Item::Memory => ("RAM", tr("内存使用率"), theme::accent_green(), Some(1)),
+                Item::Swap => ("Swap", tr("交换空间使用率"), theme::accent_amber(), Some(2)),
+                Item::Download => ("↓", tr("网络接收速率"), theme::accent_blue(), Some(3)),
+                Item::Upload => ("↑", tr("网络发送速率"), theme::badge_link(), Some(4)),
+                Item::Disk => (
+                    "",
+                    tr("系统盘容量未知"),
+                    match disk.map(Disk::percentage) {
+                        Some(v) if v >= 95. => theme::accent_red(),
+                        Some(v) if v >= 85. => theme::accent_amber(),
+                        Some(_) => theme::accent_cyan(),
+                        None => theme::text_secondary(),
+                    },
+                    None,
+                ),
+                _ => continue,
+            };
+            let rate = match item {
+                Item::Disk => disk.map(Disk::percentage),
+                Item::Memory => last.map(|s| s.ram),
+                Item::Swap => last.map(|s| s.swap),
+                _ => channel.and_then(|i| values.map(|v| v[i])),
+            };
+            let percent = !matches!(item, Item::Download | Item::Upload);
+            let value = match rate {
+                None if series
+                    .is_none_or(|s| !s.failed && (s.last.is_none() || item != Item::Disk)) =>
+                {
+                    "…".into()
+                }
+                None => tr("未知").to_string(),
+                Some(v) if !percent => theme::format_speed(v).replace(' ', ""),
+                Some(v) => match (item, disk, options.disk) {
+                    (Item::Disk, Some(d), Capacity::Both) => format!(
+                        "{} / {}",
+                        theme::format_bytes(d.used()).replace(' ', ""),
+                        theme::format_bytes(d.available).replace(' ', "")
+                    ),
+                    (Item::Disk, Some(d), Capacity::Free) => tf!(
+                        "剩余 {}",
+                        "{} free",
+                        theme::format_bytes(d.available).replace(' ', "")
+                    ),
+                    _ => format!("{v:.0}%"),
+                },
+            };
+            let detail = if item == Item::Disk {
+                disk.map(Disk::detail).unwrap_or_else(|| hint.to_string())
             } else {
-                tr("正在采样…")
-            });
-        };
-        let count = metric_count(width, self.search.is_some() || self.error.is_some());
-        let chart_width = if width >= px(1150.) { 46. } else { 28. };
-        for (i, (title, color)) in [
-            ("CPU", theme::accent_cyan()),
-            ("RAM", theme::accent_green()),
-            ("Swap", theme::accent_amber()),
-            ("↓", theme::accent_blue()),
-            ("↑", theme::badge_link()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if (count < 5 && i == 2) || (count == 2 && i > 2) {
+                format!("{hint}  ·  {value}")
+            };
+            if index >= plan.count {
+                overflow.push(detail);
                 continue;
             }
-            let value = if i < 3 {
-                format!("{:.0}%", values[i])
-            } else {
-                theme::format_speed(values[i]).replace(' ', "")
-            };
-            let hint = [tr("处理器使用率"),tr("内存使用率"),tr("交换空间使用率"),tr("网络接收速率"),tr("网络发送速率")][i];
+            let mut cell = div()
+                .id(("status-metric", item as usize))
+                .tooltip(tabs::hint(detail))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(4.))
+                .hover(|d| d.bg(theme::bg_hover()))
+                .when(item == Item::Disk, |d| {
+                    d.child(Icon::Drive.view(15.).text_color(color))
+                })
+                .when(item != Item::Disk, |d| {
+                    d.child(div().text_color(color).child(title))
+                })
+                .child(
+                    div()
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_primary())
+                        .text_right()
+                        .min_w(px(if percent { 27. } else { 54. }))
+                        .child(value),
+                );
+            if index < plan.graphics
+                && let Some(v) = rate
+            {
+                if options.style == Style::Meter && percent {
+                    cell = cell.child(status::meter(v, color));
+                } else if options.style == Style::Trend
+                    && let (Some(s), Some(i)) = (series, channel)
+                {
+                    cell = cell.child(crate::sparkline::metric_sparkline(
+                        s.values.iter().map(|v| v[i]).collect(),
+                        color,
+                        theme::tint(color, 0.33),
+                        theme::tint(color, 0.),
+                        if percent { 100. } else { 1. },
+                        px(34.),
+                        px(15.),
+                    ));
+                }
+            }
+            bar = bar.child(cell);
+        }
+        if !overflow.is_empty() {
             bar = bar.child(
                 div()
-                    .id(("status-metric", i))
-                    .tooltip(tabs::hint(format!("{hint}  ·  {value}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(div().text_color(color).child(title))
-                    .child(
-                        div()
-                            .font_family(theme::mono_font())
-                            .text_color(theme::text_primary())
-                            .text_right()
-                            .min_w(px(if i < 3 { 27. } else { 56. }))
-                            .child(value),
-                    )
-                    .when(count == 5 && (i < 2 || width >= px(1140.)), |d| {
-                        d.child(crate::sparkline::metric_sparkline(
-                            series.values.iter().map(|v| v[i]).collect(),
-                            color,
-                            theme::tint(color, 0.33),
-                            theme::tint(color, 0.),
-                            if i < 3 { 100. } else { 1. },
-                            px(chart_width),
-                            px(16.),
-                        ))
-                    }),
+                    .id("status-more")
+                    .rounded(px(4.))
+                    .px(px(4.))
+                    .bg(theme::bg_elevated())
+                    .hover(|d| d.bg(theme::bg_selected()))
+                    .tooltip(tabs::hint(overflow.join("\n")))
+                    .text_color(theme::accent_cyan())
+                    .child(format!("+{}", overflow.len())),
             );
-        }
-        if count < 5 {
-            let mut details = format!("Swap  {:.0}%",values[2]);
-            if count == 2 {
-                details.push_str(&format!("   ↓ {}   ↑ {}",theme::format_speed(values[3]),theme::format_speed(values[4])));
-            }
-            bar = bar.child(div().id("status-more").flex().items_center().gap(px(3.))
-                .tooltip(tabs::hint(details)).child(if count == 2 { Icon::Network } else { Icon::Drive }.view(14.).text_color(theme::accent_cyan()))
-                .child(format!("+{}",5-count)));
         }
         bar
     }
@@ -407,10 +498,15 @@ mod tests {
     use super::*;
     #[test]
     fn footer_reflows_for_sidebar_and_search() {
-        assert_eq!(metric_count(px(960. - sidebar::WIDTH), false), 2);
-        assert_eq!(metric_count(px(960.), false), 4);
-        assert_eq!(metric_count(px(1280.), false), 5);
-        assert_eq!(metric_count(px(1280.), true), 2);
+        let mut opts = status::Status::default();
+        assert_eq!(layout(&opts, px(960. - sidebar::WIDTH), false).count, 3);
+        assert_eq!(layout(&opts, px(1280.), false).count, 6);
+        assert_eq!(layout(&opts, px(710.), true).graphics, 0);
+        opts.disk = status::Capacity::Both;
+        assert_eq!(layout(&opts, px(708.), false).count, 3);
+        opts.toggle(status::Item::Cpu);
+        opts.toggle(status::Item::Memory);
+        assert!(layout(&opts, px(690.), false).count >= 1);
     }
 
     #[test]
@@ -433,8 +529,13 @@ mod tests {
     #[test]
     fn disk_capacity_is_optional_and_never_a_fake_zero() {
         for (suffix, expected) in [
-            (" 100 22", Some(78)), (" 100 0", Some(100)), (" 100 100", Some(0)),
-            (" 0 0", None), (" 100 110", None), (" 100 -1", None), ("", None),
+            (" 100 22", Some(78)),
+            (" 100 0", Some(100)),
+            (" 100 100", Some(0)),
+            (" 0 0", None),
+            (" 100 110", None),
+            (" 100 -1", None),
+            ("", None),
         ] {
             let s = Sample::parse(&format!("oreo 20 100 50 100 0 0 200 400{suffix}")).unwrap();
             assert_eq!(s.disk.map(Disk::used), expected);
@@ -454,7 +555,10 @@ mod tests {
         std::fs::write(dir.join("net/dev"), "lo: 111 0 0 0 0 0 0 0 222 0 0 0 0 0 0 0\neth0: 40000000001 0 0 0 0 0 0 0 100 0 0 0 0 0 0 0\n").unwrap();
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(PROBE.replace("/proc/", "./").replace("df -Pk /", "printf 'header\\n/dev/root 1000 100 895 11%% /\\n'"))
+            .arg(PROBE.replace("/proc/", "./").replace(
+                "df -Pk /",
+                "printf 'header\\n/dev/root 1000 100 895 11%% /\\n'",
+            ))
             .current_dir(&dir)
             .output()
             .unwrap();

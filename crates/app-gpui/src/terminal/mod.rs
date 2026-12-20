@@ -21,6 +21,7 @@ mod input;
 mod line_edit;
 mod paint;
 mod resources;
+mod status;
 mod session;
 mod settings;
 
@@ -55,6 +56,7 @@ pub struct Preferences {
     themed_profiles: bool,
     selected: usize,
     shortcuts: Shortcuts,
+    status: status::Status,
     ssh_sidebar_right: bool,
     pub restore: bool,
     pub debug_mode: bool,
@@ -1376,6 +1378,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &settings::ShowSettings, w, cx| {
                 s.action(Action::Settings, w, cx)
             }))
+            .on_action(cx.listener(|s, _: &settings::ShowStatusBar, _, cx| s.open_status_settings(cx)))
             .on_action(cx.listener(|s, _: &settings::ToggleDebugMode, w, cx| {
                 s.action(Action::DebugMode, w, cx)
             }))
@@ -1464,6 +1467,8 @@ impl Workspace {
     fn terminal_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let sidebar = if self.ssh_sidebar.is_some() { px(sidebar::WIDTH) } else { px(0.) };
         let left = if self.prefs.ssh_sidebar_right { px(0.) } else { sidebar };
+        use status::Item;
+        let options = &self.prefs.status;
         let width = window.viewport_size().width - sidebar;
         let mut root = div().flex().flex_col().min_w_0().min_h_0().flex_1();
         let mut panes = div()
@@ -1492,7 +1497,7 @@ impl Workspace {
                 gpui::point(left, px(38.)),
                 gpui::size(
                     width,
-                    window.viewport_size().height - px(66.),
+                    window.viewport_size().height - px(38. + options.height()),
                 ),
             );
             let (mut rects, mut bars) = (Vec::new(), Vec::new());
@@ -1626,8 +1631,9 @@ impl Workspace {
             }
         }
         root = root.child(panes);
-        let mut status = div().overflow_hidden()
-            .h(px(28.))
+        let mut status = div().id("terminal-footer").overflow_hidden()
+            .on_mouse_down(MouseButton::Right, cx.listener(|s, _, _, cx| s.open_status_settings(cx)))
+            .h(px(options.height()))
             .flex_none()
             .px(px(12.))
             .flex()
@@ -1754,38 +1760,43 @@ impl Workspace {
                 None => tr("本地终端").into(),
             };
             status = status
-                .child(div().id("status-host").flex().items_center().gap(px(6.)).flex_none()
+                .when(options.shows(Item::Host), |d| d.child(div().id("status-host").flex().items_center().gap(px(6.)).flex_none()
                     .tooltip(tabs::hint(detail))
                     .child(theme::dot(!p.exited).flex_none())
                     .child(if remote.is_some() { Icon::Server } else { Icon::Terminal }.view(13.)
                         .text_color(if p.exited {theme::text_muted()} else {theme::accent_cyan()}))
                     .child(div().max_w(px(if width < px(850.) {104.} else {165.})).truncate()
-                        .font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme::text_primary()).child(host)))
+                        .font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme::text_primary()).child(host))))
                 .when(in_copy_mode || self.maximized, |d| d.child(
                     div().flex_none().text_color(theme::accent_amber())
                         .child(if in_copy_mode { tr("复制模式") } else { tr("分屏已放大") })
                 ))
                 .child(div().id("status-path").flex_1().min_w_0().flex().items_center().gap(px(6.))
-                    .when(!path.is_empty(), |d| d.pl(px(8.)).border_l_1().border_color(theme::border_strong())
+                    .when(options.shows(Item::Path) && !path.is_empty(), |d| d.pl(px(8.)).border_l_1().border_color(theme::border_strong())
                         .tooltip(tabs::hint(path.clone())).child(Icon::Folder.view(13.).text_color(theme::text_secondary())))
-                    .child(div().min_w_0().truncate().text_ellipsis_start().child(path)));
+                    .when(options.shows(Item::Path), |d| d.child(div().min_w_0().truncate().text_ellipsis_start().child(path))));
             if p.exited {
                 status = status.child(div().flex_none().text_color(theme::accent_amber()).child(tr("Shell 已退出")));
-            } else if p.shell.busy {
+            } else if options.shows(Item::Command) && p.shell.busy {
                 status = status.child(div().flex_none().text_color(theme::accent_green()).child(tr("运行中")));
-            } else if let Some(code) = p.shell.status.filter(|c| *c != 0) {
+            } else if let Some(code) = p.shell.status.filter(|c| options.shows(Item::Command) && *c != 0) {
                 status = status.child(div().flex_none().text_color(theme::accent_red())
                     .child(tf!("退出码 {code}", "Exit {code}")));
             }
         }
-        if let Some(p) = self.current().filter(|p| !p.exited) {
-            status = status.child(self.charts(p, width));
+        let show_font = options.shows(Item::Font) && self.search.is_none() && self.error.is_none()
+            && (width >= px(1220.) || options.metrics().count() <= 2);
+        if options.metrics().next().is_some() && let Some(p) = self.current().filter(|p| !p.exited) {
+            status = status.child(self.charts(p, width - px(if show_font { 115. } else { 0. })));
         }
-        if width >= px(1220.) && self.search.is_none() && self.error.is_none() {
+        if show_font {
             status = status.child(div().id("status-font").tooltip(tabs::hint(tr("字号与编码"))).flex_none().pl(px(10.)).border_l_1().border_color(theme::border())
                 .text_color(theme::text_muted()).child(format!("{} pt  ·  UTF-8", self.prefs.font_size)));
         }
-        root.child(status)
+        root.child(status.child(div().id("customize-footer").flex_none().flex().items_center().justify_center()
+            .size(px(21.)).rounded(px(5.)).cursor_pointer().hover(|d|d.bg(theme::bg_selected()))
+            .tooltip(tabs::hint(tr("自定义状态栏…"))).child(Icon::Sliders.view(14.))
+            .on_click(cx.listener(|s, _, _, cx| s.open_status_settings(cx)))))
     }
 }
 
