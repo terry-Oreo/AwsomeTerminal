@@ -74,38 +74,7 @@ fn launch_target(clicks: usize, button: Option<bool>, showing_files: bool) -> Op
 }
 
 fn terminal_args(p: &SftpProfile) -> Vec<String> {
-    let mut args = vec!["-t".to_string()];
-    if !p.use_ssh_config {
-        args.extend(["-F".into(), "/dev/null".into()]);
-    } else if let Some(path) = &p.ssh_config_path {
-        args.extend(["-F".into(), path.to_string_lossy().into_owned()]);
-    }
-    if let Some(port) = p.port {
-        args.extend(["-p".into(), port.to_string()]);
-    }
-    if let Some(user) = p.username.as_ref().filter(|u| !u.is_empty()) {
-        args.extend(["-l".into(), user.clone()]);
-    }
-    if let Some(key) = &p.identity_file {
-        args.extend(["-i".into(), key.to_string_lossy().into_owned()]);
-    }
-    if p.identities_only {
-        args.push("-oIdentitiesOnly=yes".into());
-    }
-    if !p.use_ssh_agent {
-        args.push("-oIdentityAgent=none".into());
-    }
-    if let Some(jump) = &p.proxy_jump {
-        args.extend(["-J".into(), jump.clone()]);
-    }
-    args.extend(["--".into(), p.host.clone()]);
-    if let Some(dir) = p.default_path.as_ref().filter(|d| d.starts_with('/')) {
-        args.push(format!(
-            "cd {} && exec \"$SHELL\" -l",
-            core_model::shell_quote_str(dir)
-        ));
-    }
-    args
+    proto_sftp::ssh_config::terminal_args(p, p.default_path.as_deref())
 }
 
 impl Workspace {

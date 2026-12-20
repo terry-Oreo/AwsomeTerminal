@@ -276,6 +276,12 @@ async fn proxy_jump_and_proxy_command_and_ssh_config() {
         .await.expect("two hops");
     assert!(double.exists(&home.join("via_jump.txt")).await.unwrap());
 
+    let args = double.open_terminal_args(&home);
+    assert!(args.windows(2).any(|w| w == ["--", "internal-target"]));
+    assert!(args.windows(2).any(|w| w == ["-F", path.to_str().unwrap()]));
+    let route = format!("bastion@edge:{},jump-box:{}", edge.port(), bastion.port());
+    assert!(args.windows(2).any(|w| w == ["-J", &route]));
+
     // The target is directly reachable. Breaking either hop must fail the operation.
     for port in [edge.port(), bastion.port()] {
         let guard = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

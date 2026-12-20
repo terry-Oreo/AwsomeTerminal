@@ -68,6 +68,48 @@ impl JumpHop {
     }
 }
 
+/// Preserve Host matching and let OpenSSH apply per-hop options and identities.
+pub fn terminal_args(p: &SftpProfile, directory: Option<&str>) -> Vec<String> {
+    let mut args = vec!["-t".to_string()];
+    if !p.use_ssh_config {
+        args.extend(["-F".into(), "/dev/null".into()]);
+    } else if let Some(path) = &p.ssh_config_path {
+        args.extend(["-F".into(), path.to_string_lossy().into_owned()]);
+    }
+    if let Some(port) = p.port {
+        args.extend(["-p".into(), port.to_string()]);
+    }
+    if let Some(user) = p.username.as_ref().filter(|u| !u.is_empty()) {
+        args.extend(["-l".into(), user.clone()]);
+    }
+    if let Some(key) = &p.identity_file {
+        args.extend(["-i".into(), key.to_string_lossy().into_owned()]);
+    }
+    if p.identities_only {
+        args.push("-oIdentitiesOnly=yes".into());
+    }
+    if !p.use_ssh_agent {
+        args.push("-oIdentityAgent=none".into());
+    }
+    if let Some(path) = &p.known_hosts_path {
+        args.push(format!("-oUserKnownHostsFile=\"{}\"", path.display()));
+    }
+    if let Some(cmd) = &p.proxy_command {
+        args.push(format!("-oProxyCommand={cmd}"));
+    }
+    if let Some(jump) = &p.proxy_jump {
+        args.extend(["-J".into(), jump.clone()]);
+    }
+    args.extend(["--".into(), p.host.clone()]);
+    if let Some(dir) = directory.filter(|d| d.starts_with('/')) {
+        args.push(format!(
+            "cd {} && exec \"$SHELL\" -l",
+            core_model::shell_quote_str(dir)
+        ));
+    }
+    args
+}
+
 /// Fully resolved SFTP connection configuration after merging `SftpProfile` with `~/.ssh/config`.
 #[derive(Debug, Clone)]
 pub struct ResolvedSftpConfig {
@@ -96,6 +138,7 @@ pub struct ResolvedSftpConfig {
     pub follow_symlinks: bool,
     pub ssh_config_path: Option<PathBuf>,
     pub use_ssh_config: bool,
+    pub(crate) terminal_args: Vec<String>,
 }
 
 impl ResolvedSftpConfig {
@@ -252,7 +295,14 @@ impl ResolvedSftpConfig {
 
         let compression = params.as_ref().and_then(|p| p.compression).unwrap_or(false);
 
+        let mut launch = profile.clone();
+        launch.port = Some(port);
+        launch.username = Some(username.clone());
+        launch.proxy_jump = jump.cloned();
+        let terminal_args = terminal_args(&launch, None);
+
         Ok(Self {
+            terminal_args,
             original_host: profile.host.clone(),
             hostname,
             port,

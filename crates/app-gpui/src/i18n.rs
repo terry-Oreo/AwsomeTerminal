@@ -306,6 +306,8 @@ fn english_label(label: &str) -> &str {
         "传输安全" => "Security",
         "Tab 切换字段 · ↵ 保存" => "Tab to move · ↵ to save",
         "书签名称" => "Bookmark name",
+        "跳板机 · ProxyJump" => "Jump hosts · ProxyJump",
+        "不能同时使用 ProxyJump 和 ProxyCommand" => "ProxyJump and ProxyCommand cannot be combined",
         "默认远程目录" => "Default remote folder",
         "+ 新建" => "+ New",
         "收藏" => "Save",

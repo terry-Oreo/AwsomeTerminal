@@ -7,6 +7,7 @@ pub(super) struct Form {
     host: Entity<TextInput>,
     port: Entity<TextInput>,
     user: Entity<TextInput>,
+    jump: Entity<TextInput>,
     path: Entity<TextInput>,
     region: Entity<TextInput>,
     bucket: Entity<TextInput>,
@@ -61,6 +62,10 @@ impl MySftpApp {
             }),
             user: cx.new(|cx| {
                 TextInput::new("可选", cx).with_value(source.username.unwrap_or_default())
+            }),
+            jump: cx.new(|cx| {
+                TextInput::new("user@jump:2222,second", cx)
+                    .with_value(source.proxy_jump.unwrap_or_default())
             }),
             path: cx.new(|cx| {
                 TextInput::new("/", cx).with_value(source.default_path.unwrap_or_default())
@@ -186,6 +191,15 @@ impl Form {
         p.port = port;
         p.username = value(&self.user);
         p.default_path = value(&self.path);
+        if !p.is_s3() {
+            p.proxy_jump = value(&self.jump);
+            if let Some(jump) = &p.proxy_jump {
+                proto_sftp::JumpHop::parse_list(jump).map_err(|e| e.to_string())?;
+                if p.proxy_command.is_some() {
+                    return Err(tr("不能同时使用 ProxyJump 和 ProxyCommand").into());
+                }
+            }
+        }
         if p.is_s3() {
             p.s3 = Some(S3Options {
                 bucket: value(&self.bucket),
@@ -200,6 +214,8 @@ impl Form {
         let mut fields = vec![&self.nickname, &self.host, &self.port, &self.user];
         if self.protocol == ProtocolKind::S3 {
             fields.extend([&self.secret, &self.region, &self.bucket]);
+        } else {
+            fields.push(&self.jump);
         }
         fields.push(&self.path);
         let next = fields
@@ -278,6 +294,7 @@ impl Form {
                         .child(field(Icon::Drive, "Bucket", &self.bucket).flex_1()),
                 )
             })
+            .when(!s3, |d| d.child(field(Icon::Network, tr("跳板机 · ProxyJump"), &self.jump)))
             .child(field(Icon::Folder, tr("默认远程目录"), &self.path))
             .when(s3, |d| {
                 d.child(

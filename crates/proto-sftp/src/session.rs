@@ -592,30 +592,8 @@ impl ProtocolSession for SftpSessionHandle {
 
     fn open_terminal_args(&self, path: &RemotePath) -> Vec<String> {
         let Some(conn) = &self.conn else { return vec![] };
-        let cfg = &conn.config;
+        let mut args = conn.config.terminal_args.clone();
         let remote_cmd = format!("cd {} && exec $SHELL -l", path.shell_quote());
-        let mut args = vec![
-            "-t".to_string(),
-            "-p".to_string(),
-            cfg.port.to_string(),
-        ];
-        if !cfg.proxy_jump.is_empty() {
-            let jump_str = cfg
-                .proxy_jump
-                .iter()
-                .map(|j| match (&j.user, j.port) {
-                    (Some(u), Some(p)) => format!("{u}@{}:{p}", j.host),
-                    (Some(u), None) => format!("{u}@{}", j.host),
-                    (None, Some(p)) => format!("{}:{p}", j.host),
-                    (None, None) => j.host.clone(),
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            args.push("-J".to_string());
-            args.push(jump_str);
-        }
-        args.push("--".into());
-        args.push(format!("{}@{}", cfg.username, cfg.hostname));
         args.push(remote_cmd);
         args
     }
