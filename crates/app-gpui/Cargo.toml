@@ -42,3 +42,6 @@ uuid.workspace = true
 [[test]]
 name = "font_render_smoke"
 harness = false
+
+[build-dependencies]
+cc = "1"

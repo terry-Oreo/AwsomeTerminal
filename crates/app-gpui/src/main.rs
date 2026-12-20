@@ -4,6 +4,8 @@ mod activity;
 mod app;
 mod bridge;
 mod conflicts;
+#[cfg(target_os = "macos")]
+mod finder;
 mod browser_state;
 mod debug;
 mod sparkline;

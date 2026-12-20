@@ -245,6 +245,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "cc",
  "chrono",
  "core-model",
  "core-pool",

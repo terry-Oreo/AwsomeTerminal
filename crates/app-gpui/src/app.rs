@@ -139,6 +139,7 @@ pub struct MySftpApp {
     window: gpui::AnyWindowHandle,
     focus_handle: FocusHandle,
     browser: BrowserState,
+    drag_origin: Option<(Point<Pixels>, usize)>,
     quick_connect_input: Entity<TextInput>,
     filter_input: Entity<TextInput>,
     bookmarks: Vec<SftpProfile>,
@@ -199,6 +200,7 @@ impl MySftpApp {
             window: window.window_handle(),
             focus_handle,
             browser: BrowserState::new(),
+            drag_origin: None,
             quick_connect_input,
             filter_input,
             bookmarks: Vec::new(),
@@ -2267,7 +2269,13 @@ impl MySftpApp {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.context_menu = None;
-                    this.browser.select(row_idx, ev.modifiers.platform, ev.modifiers.shift);
+                    let keep_group = this.browser.selected.contains(&entry_left.path)
+                        && this.browser.selected.len() > 1 && !ev.modifiers.platform && !ev.modifiers.shift;
+                    if !keep_group {
+                        this.browser.select(row_idx, ev.modifiers.platform, ev.modifiers.shift);
+                    }
+                    this.drag_origin = (ev.click_count == 1 && !ev.modifiers.platform && !ev.modifiers.shift)
+                        .then_some((ev.position, row_idx));
                     if ev.click_count >= 2 {
                         if entry_left.is_dir_or_link_to_dir() {
                             this.navigate_to(entry_left.path.clone(), cx);
@@ -3778,6 +3786,22 @@ impl Render for MySftpApp {
                 if e.keystroke.key == "escape" && s.bookmarks_open && s.modal.is_none() {
                     s.toggle_bookmarks(cx);
                     cx.stop_propagation();
+                }
+            }))
+            .on_mouse_move(cx.listener(|s, event: &gpui::MouseMoveEvent, window, _| {
+                let Some((origin, _)) = s.drag_origin else { return };
+                if event.pressed_button != Some(MouseButton::Left) || s.has_overlay() {
+                    s.drag_origin = None;
+                } else if (event.position.x - origin.x).abs() + (event.position.y - origin.y).abs() >= px(5.) {
+                    s.drag_origin = None;
+                    #[cfg(target_os = "macos")]
+                    crate::finder::start(window, s.bridge.clone(), s.browser.selected_entries());
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                if let Some((_, row)) = s.drag_origin.take() && s.browser.selected.len() > 1 {
+                    s.browser.select(row, false, false);
+                    cx.notify();
                 }
             }))
             .child(self.render_toolbar(cx))
