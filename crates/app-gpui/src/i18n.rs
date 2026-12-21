@@ -51,6 +51,7 @@ fn english_label(label: &str) -> &str {
         "使用 SSH 配置或 SSH Agent" => "Use SSH config or SSH agent",
         "主机可填 ~/.ssh/config 中的别名" => "Host accepts a ~/.ssh/config alias",
         "保存时将移除已记住的密码" => "Saving removes the saved password",
+        "认证方式请填 auto 或 key，key 仅适用于 SSH / SFTP" => "Use auto or key for auth. Only SSH / SFTP supports key.",
         "仅密钥 / 证书模式请留空密码" => "Leave password blank for key / certificate only",
         "密钥或证书认证失败，请检查主机别名、用户名和 SSH 配置。需要额外验证时请选择自动。" => "Key or certificate failed. Check the host alias, username and SSH config. Use Auto for additional authentication.",
         "已记住 SSH 密码" => "SSH password saved",

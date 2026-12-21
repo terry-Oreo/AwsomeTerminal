@@ -26,6 +26,8 @@ struct Row {
     port: Option<u16>,
     #[serde(alias = "user", alias = "用户名")]
     username: String,
+    #[serde(alias = "auth_method", alias = "认证方式")]
+    auth: String,
     #[serde(alias = "密码")]
     password: Option<String>,
     #[serde(alias = "path", alias = "目录")]
@@ -133,6 +135,15 @@ impl Row {
             SftpProfile::new(host.trim_matches(['[', ']']))
         };
         p.protocol = protocol;
+        match self.auth.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "自动" => {}
+            "key" | "publickey" | "certificate" | "cert" | "密钥" | "证书" | "仅密钥 / 证书"
+                if protocol == ProtocolKind::Sftp =>
+            {
+                p.set_ssh_key_only(true)
+            }
+            _ => return Err(tr("认证方式请填 auto 或 key，key 仅适用于 SSH / SFTP")),
+        }
         p.nickname = optional(self.nickname).unwrap_or_else(|| p.host.clone());
         p.username = optional(self.username);
         p.port = self.port;
@@ -181,6 +192,9 @@ impl Row {
         }
         let password = self.password.filter(|s| !s.is_empty());
         if let Some(pw) = &password {
+            if p.ssh_key_only() {
+                return Err(tr("仅密钥 / 证书模式请留空密码"));
+            }
             if protocol != ProtocolKind::Sftp {
                 return Err(tr("仅 SSH / SFTP 书签可导入密码"));
             }
@@ -203,6 +217,13 @@ impl Row {
             host: p.host.clone(),
             port: p.port,
             username: p.username.clone().unwrap_or_default(),
+            auth: if p.ssh_key_only() {
+                "key".into()
+            } else if p.protocol == ProtocolKind::Sftp {
+                "auto".into()
+            } else {
+                String::new()
+            },
             password,
             default_path: p.default_path.clone().unwrap_or_default(),
             group,
@@ -333,6 +354,7 @@ fn identity(p: &SftpProfile) -> impl std::hash::Hash + Eq + use<> {
         p.host.to_ascii_lowercase(),
         p.port,
         p.username.clone(),
+        p.ssh_key_only(),
         p.default_path.clone(),
         p.proxy_jump.clone(),
         p.s3.as_ref().map(|s| s.bucket.clone()),
@@ -429,7 +451,11 @@ fn export(
             .and_then(|id| groups.names.iter().find(|(gid, _)| id == gid))
             .map(|(_, n)| n.clone())
             .unwrap_or_default();
-        let password = if include && p.ssh_login.is_some() && p.protocol == ProtocolKind::Sftp {
+        let password = if include
+            && !p.ssh_key_only()
+            && p.ssh_login.is_some()
+            && p.protocol == ProtocolKind::Sftp
+        {
             Some(
                 passwords::read(p, keys)
                     .ok()
@@ -493,6 +519,7 @@ impl MySftpApp {
             };
             let count = plan.entries.len();
             let skipped = plan.skipped;
+            let key_only = plan.entries.iter().filter(|e| e.profile.ssh_key_only()).count();
             let secrets = plan.entries.iter().filter(|e| e.password.is_some()).count();
             if count == 0 {
                 let msg = tf!("已跳过 {skipped} 条重复书签", "Skipped {skipped} duplicate bookmarks");
@@ -500,8 +527,8 @@ impl MySftpApp {
                 return;
             }
             let detail = tf!(
-                "跳过 {skipped} 条重复记录。新增书签中有 {secrets} 条包含 SSH 密码。不会覆盖原书签或发起连接。",
-                "{skipped} duplicates skipped. {secrets} new bookmarks contain SSH passwords. Existing bookmarks stay unchanged. No connections will be made."
+                "跳过 {skipped} 条重复记录。新增书签中 {key_only} 条仅使用密钥或证书，{secrets} 条包含 SSH 密码。不会覆盖原书签或发起连接。",
+                "{skipped} duplicates skipped. New bookmarks: {key_only} key / certificate only, {secrets} with SSH passwords. Existing bookmarks stay unchanged. No connections will be made."
             );
             let title = tf!("导入 {count} 条书签？", "Import {count} bookmarks?");
             let Ok(answer) = window.update(cx, |_, w, cx| {
@@ -546,7 +573,12 @@ impl MySftpApp {
             self.exchange_result(Err(tr("当前筛选下没有已保存的书签").into()), cx);
             return;
         }
-        let secrets = profiles.iter().filter(|p| p.ssh_login.is_some()).count();
+        let secrets = profiles
+            .iter()
+            .filter(|p| {
+                p.protocol == ProtocolKind::Sftp && !p.ssh_key_only() && p.ssh_login.is_some()
+            })
+            .count();
         let choice = w.prompt(
             gpui::PromptLevel::Info,
             &tf!(
@@ -716,11 +748,84 @@ mod tests {
             let plan = prepare(&db, &samples.join(format!("bookmarks.{ext}"))).unwrap();
             assert_eq!(plan.entries.len(), 2);
             assert!(plan.entries.iter().all(|e| e.password.is_none()));
+            assert!(!plan.entries[0].profile.ssh_key_only());
+            let alias = &plan.entries[1].profile;
+            assert!(alias.ssh_key_only() && alias.use_ssh_config);
+            assert!(alias.port.is_none() && alias.username.is_none());
             assert_eq!(
                 plan.entries[1].profile.proxy_jump.as_deref(),
                 Some("demo@jump.example.com:2222")
             );
         }
+    }
+
+    #[test]
+    fn key_only_and_auto_bookmarks_can_share_a_target_and_roundtrip() {
+        let db = AppStore::open_in_memory().unwrap();
+        let keys = MemoryCredentialStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.csv");
+        fs::write(
+            &path,
+            "主机,认证方式,密码\nlab,key,\nlab,证书,\nlab,auto,synthetic",
+        )
+        .unwrap();
+        let plan = prepare(&db, &path).unwrap();
+        assert_eq!(plan.skipped, 1);
+        assert_eq!(plan.entries.len(), 2);
+        apply(&db, &keys, plan, true).unwrap();
+        let list: Vec<_> = db
+            .list_bookmarks()
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        for ext in ["csv", "json"] {
+            let path = dir.path().join(format!("roundtrip.{ext}"));
+            export(&db, &keys, &list, true, &path).unwrap();
+            let target = AppStore::open_in_memory().unwrap();
+            let plan = prepare(&target, &path).unwrap();
+            assert_eq!(plan.entries.len(), 2);
+            let key = plan
+                .entries
+                .iter()
+                .find(|e| e.profile.ssh_key_only())
+                .unwrap();
+            assert_eq!(key.profile.host, "lab");
+            assert!(key.password.is_none() && key.profile.ssh_login.is_none());
+            let auto = plan
+                .entries
+                .iter()
+                .find(|e| !e.profile.ssh_key_only())
+                .unwrap();
+            assert_eq!(auto.password.as_deref(), Some("synthetic"));
+            apply(&target, &keys, plan, true).unwrap();
+            assert_eq!(prepare(&target, &path).unwrap().skipped, 2);
+        }
+    }
+
+    #[test]
+    fn key_mode_accepts_missing_password_and_rejects_conflicts() {
+        let entries = Format::Json.parse(br#"[{"host":"a","auth":"certificate","password":null},{"host":"b","auth":"key"},{"host":"c"}]"#).unwrap();
+        assert!(entries[0].profile.ssh_key_only());
+        assert!(entries[1].profile.ssh_key_only());
+        assert!(!entries[2].profile.ssh_key_only());
+        let input = b"host,auth\nlab,PublicKey";
+        assert!(Format::Csv.parse(input).unwrap()[0].profile.ssh_key_only());
+        for invalid in [
+            r#"[{"host":"lab","auth":"key","password":"synthetic"}]"#,
+            r#"[{"host":"lab","auth":"keys"}]"#,
+            r#"[{"host":"lab","auth":"key","protocol":"s3"}]"#,
+            r#"[{"host":"lab","auth":"key","identity_file":"synthetic"}]"#,
+        ] {
+            let err = Format::Json.parse(invalid.as_bytes()).err().unwrap();
+            assert!(!err.contains("synthetic"));
+        }
+        assert!(
+            Format::Csv
+                .parse(b"host,auth,password\nlab,key,synthetic")
+                .is_err()
+        );
     }
 
     #[test]

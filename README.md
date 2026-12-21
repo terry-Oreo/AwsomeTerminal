@@ -58,7 +58,11 @@ cargo run --locked -p app-gpui
 
 **记住 SSH 密码**　在新建或编辑 SSH / SFTP 书签时填写可选密码，保存后由 macOS 钥匙串保管。编辑时留空保留原密码，选择「保存时忘记」可移除。密码只供该书签的目标主机和用户使用。首次连接仍须核对主机指纹。跳板机、私钥口令、交互式验证及手动执行的 `ssh` 命令需单独认证。
 
-**批量迁移书签**　打开「SSH 侧栏 → 管理连接」或「文件传输 → 书签」。按 [JSON 示例](docs/examples/bookmarks.json) 或 [CSV 示例](docs/examples/bookmarks.csv) 准备 UTF-8 文件，每行或每个对象一条书签，点击「导入」。只要求填写 `host`，协议默认 SSH / SFTP。可选填 `nickname`、`port`、`username`、`password`、`group`、`default_path`、`proxy_jump` 和 `notes`。每次最多 5000 条、8 MiB。导入前可以选择忽略密码或存入钥匙串。重复项跳过，不会覆盖旧密码。若某条格式不正确，请按提示修正后重新导入。
+**使用 SSH 密钥或证书**　在「SSH 认证」选择「仅密钥 / 证书」。如果已有 `~/.ssh/config` 配置，在主机栏填 `Host` 别名，用户名和端口可留空。连接时使用本机 SSH 配置（包括 `IdentityFile` 和 `CertificateFile`）或 SSH Agent。目标主机拒绝密钥时不会继续尝试账号密码。私钥解锁、主机指纹确认和跳板机认证仍可能需要交互。需要额外验证时选择「自动」。已有密码的书签改为仅密钥模式后，保存时会移除已记住的密码。
+
+**批量迁移书签**　打开「SSH 侧栏 → 管理连接」或「文件传输 → 书签」。按 [JSON 示例](docs/examples/bookmarks.json) 或 [CSV 示例](docs/examples/bookmarks.csv) 准备 UTF-8 文件，每行或每个对象一条书签，点击「导入」。只要求填写 `host`，协议默认 SSH / SFTP。可选填 `nickname`、`port`、`username`、`auth`、`password`、`group`、`default_path`、`proxy_jump` 和 `notes`。每次最多 5000 条、8 MiB。导入前可以选择忽略密码或存入钥匙串。重复项跳过，不会覆盖旧密码。若某条格式不正确，请按提示修正后重新导入。
+
+SSH / SFTP 的 `auth` 留空或填 `auto` 时沿用自动认证。只用密钥或证书的书签可写成 `{"host":"files-alias","auth":"key"}`，CSV 填 `key` 并留空密码列。此模式同时填写密码会提示修正该条记录。导出保留认证方式，不包含私钥、证书文件或本机密钥路径。
 
 「导出」按当前协议及分组筛选已保存的书签。选择 JSON 或 CSV，并使用新文件名。仅选择「明文导出密码」才会附带这些书签在应用中记住的 SSH 密码。**文件未加密，请妥善保管并在迁移后删除。** 建议直接使用 JSON，避免电子表格改动密码或前导零。FTP、FTPS、S3 仅迁移连接参数，不包括云密钥、令牌或私钥。SSH Config、本机密钥文件及验证配置需在目标机器单独设置。
 

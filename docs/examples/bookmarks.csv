@@ -1,3 +1,3 @@
-nickname,protocol,host,port,username,password,group,default_path,proxy_jump
-Demo SSH,ssh,ssh.example.com,22,demo,,Demo,/home/demo,
-Demo SFTP,sftp,files.example.com,2222,demo,,Demo,/data,demo@jump.example.com:2222
+nickname,protocol,host,port,username,auth,password,group,default_path,proxy_jump
+Demo SSH,ssh,ssh.example.com,22,demo,auto,,Demo,/home/demo,
+Demo SFTP,sftp,files-alias,,,key,,Demo,/data,demo@jump.example.com:2222

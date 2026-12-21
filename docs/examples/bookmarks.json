@@ -5,6 +5,7 @@
     "host": "ssh.example.com",
     "port": 22,
     "username": "demo",
+    "auth": "auto",
     "password": "",
     "group": "Demo",
     "default_path": "/home/demo",
@@ -13,10 +14,8 @@
   {
     "nickname": "Demo SFTP",
     "protocol": "sftp",
-    "host": "files.example.com",
-    "port": 2222,
-    "username": "demo",
-    "password": "",
+    "host": "files-alias",
+    "auth": "key",
     "group": "Demo",
     "default_path": "/data",
     "proxy_jump": "demo@jump.example.com:2222"
