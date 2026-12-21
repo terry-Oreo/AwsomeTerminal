@@ -35,7 +35,11 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/oreoterm-dmg.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 ditto "$bundle" "$stage/OreoTerm.app"
 ln -s /Applications "$stage/Applications"
-hdiutil create -volname "OreoTerm $version" -srcfolder "$stage" -ov -format UDZO "$dmg_path"
+# macOS 15 can underestimate the volume size with the bundled rclone binary.
+# Measure logical bytes and leave space for filesystem metadata before compression.
+stage_kib=$(du -Aks "$stage" | awk '{print $1}')
+image_mib=$(( (stage_kib + 1023) / 1024 + 128 ))
+hdiutil create -volname "OreoTerm $version" -srcfolder "$stage" -size "${image_mib}m" -ov -format UDZO "$dmg_path"
 
 (
     cd "$dist"
