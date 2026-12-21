@@ -9,7 +9,6 @@ on:
       tag:
         description: 'Release tag to build and publish'
         required: true
-        default: '0.1.0'
         type: string
 
 permissions:
@@ -40,17 +39,38 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Verify and unpack bundled rclone
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cd "$RUNNER_TEMP"
+          dist=rclone-v1.76.1-osx-arm64
+          curl -fSL --retry 3 "https://downloads.rclone.org/v1.76.1/$dist.zip" -o "$dist.zip"
+          echo "f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292  $dist.zip" | shasum -a 256 -c -
+          unzip -q "$dist.zip"
+          echo "OREOTERM_RCLONE_DIST=$RUNNER_TEMP/$dist" >> "$GITHUB_ENV"
+
       - name: Build and package macOS release
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
           sh scripts/package-macos-release.sh "$VERSION"
+          codesign --verify --deep --strict target/OreoTerm.app
+          codesign --verify --strict target/OreoTerm.app/Contents/Helpers/rclone
+          cd target/release-dist
+          shasum -a 256 -c SHA256SUMS.txt
+          hdiutil verify "OreoTerm-$VERSION-macos-arm64.dmg"
+          unzip -tq "OreoTerm-$VERSION-macos-arm64.zip"
 
       - name: Publish GitHub Release
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if [[ -f "docs/releases/$VERSION.md" ]]; then
+            gh release create "$TAG" target/release-dist/* \
+              --verify-tag --title "OreoTerm $VERSION" \
+              --notes-file "docs/releases/$VERSION.md"
+          elif gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" target/release-dist/* --clobber
           else
             gh release create "$TAG" target/release-dist/* \
