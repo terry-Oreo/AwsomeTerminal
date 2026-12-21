@@ -562,7 +562,7 @@ async fn openssh_loopback_round_trip() {
     let mut p = SftpProfile::new("target");
     p.ssh_config_path = Some(config.clone());
     p.set_ssh_key_only(true);
-    p.use_ssh_agent = false;
+    // The fixture pins IdentityAgent to "none" or its private ssh-agent socket.
     let session = connect_sftp(
         &p,
         &AuthCredentials::default(),

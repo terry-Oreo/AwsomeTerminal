@@ -34,7 +34,7 @@ def until(f):
 
 
 @contextlib.contextmanager
-def lab(certificate=False):
+def lab(certificate=False, agent=False):
     with tempfile.TemporaryDirectory(
         prefix="oreo-ssh-", dir=Path("target").resolve()
     ) as td, contextlib.ExitStack() as clean:
@@ -60,11 +60,25 @@ def lab(certificate=False):
             (d / "id-cert.pub").rename(cert)
             authorization = f"AuthorizedKeysFile none\nTrustedUserCAKeys {ca}.pub"
             cert_option = f"CertificateFile {cert}"
+        identity_agent = "none"
+        if agent:
+            # Only add the generated key to our own agent. Remove the file so
+            # a successful test must have used the agent to sign the challenge.
+            identity_agent = d / "agent.sock"
+            proc = sp.Popen(["/usr/bin/ssh-agent", "-D", "-a", identity_agent],
+                            stdout=sp.DEVNULL)
+            clean.callback(proc.wait, timeout=5)
+            clean.callback(proc.terminate)
+            until(lambda: identity_agent.exists() or proc.poll() is not None)
+            sp.run(["/usr/bin/ssh-add", key], check=True, timeout=5,
+                   env={"SSH_AUTH_SOCK": str(identity_agent), "APPLE_SSH_ADD_BEHAVIOR": "openssh"})
+            key.unlink()
+            key = d / "id.pub"
         aliases = ["edge", "middle", "target"]
         cfg = d / "config"
         config = f"""Host *
     User {user}
-    IdentityAgent none
+    IdentityAgent {identity_agent}
     IdentitiesOnly yes
     IdentityFile {key}
     {cert_option}
@@ -220,7 +234,7 @@ Host target
 
 
 if __name__ == "__main__":
-    with lab(certificate="--certificate" in sys.argv) as (d, cfg, ports):
+    with lab(certificate="--certificate" in sys.argv, agent="--agent" in sys.argv) as (d, cfg, ports):
         if "--editing" in sys.argv:
             sp.run(
                 ["cargo", "test", "--locked", "-p", "app-gpui", "--bin", "app-gpui",

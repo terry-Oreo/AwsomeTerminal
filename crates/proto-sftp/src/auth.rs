@@ -8,7 +8,7 @@ use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyBase64, parse_public_key_base64};
-use russh::{MethodKind, MethodSet};
+use russh::{MethodKind, MethodSet, Signer};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -155,6 +155,27 @@ async fn run_method(
     }
 }
 
+// When CertificateFile is separate, the agent knows the public key only.
+// Keep russh's certificate authentication payload intact and address the
+// agent by the matching identity it actually advertised.
+struct CertificateSigner<'a, S> {
+    agent: &'a mut S,
+    identity: &'a AgentIdentity,
+}
+
+impl<S: Signer + Send> Signer for CertificateSigner<'_, S> {
+    type Error = S::Error;
+
+    async fn auth_sign(
+        &mut self,
+        _certificate: &AgentIdentity,
+        hash_alg: Option<HashAlg>,
+        data: Vec<u8>,
+    ) -> Result<Vec<u8>, Self::Error> {
+        self.agent.auth_sign(self.identity, hash_alg, data).await
+    }
+}
+
 async fn try_publickey(
     handle: &mut Handle<SshClientHandler>,
     cfg: &ResolvedSftpConfig,
@@ -203,8 +224,12 @@ async fn try_publickey(
                             .await;
                             if matches!(&id, AgentIdentity::PublicKey { .. }) {
                                 for cert in certificates.iter().filter(|c| c.public_key() == pubkey.key_data()) {
+                                    let mut signer = CertificateSigner {
+                                        agent: &mut agent,
+                                        identity: &id,
+                                    };
                                     match handle.authenticate_certificate_with(
-                                        &cfg.username, cert.clone(), hash_alg, &mut agent,
+                                        &cfg.username, cert.clone(), hash_alg, &mut signer,
                                     ).await {
                                         Ok(AuthResult::Success) => return Ok(AuthStep::Success),
                                         Ok(AuthResult::Failure { remaining_methods, partial_success: true }) =>
