@@ -348,12 +348,8 @@ impl BackendBridge {
         self.store.list_bookmarks().unwrap_or_default()
     }
 
-    pub fn save_bookmark(&self, profile: &SftpProfile, group: Option<i64>) -> CoreResult<()> {
-        self.store.save_grouped_bookmark(profile, group)
-    }
-
     pub fn delete_bookmark(&self, id: Uuid) -> CoreResult<bool> {
-        self.store.delete_bookmark(id)
+        crate::passwords::delete(&self.store, &crate::passwords::keychain(), id)
     }
 
     pub fn import_duck_file(&self, path: &std::path::Path) -> CoreResult<SftpProfile> {
@@ -939,7 +935,11 @@ fn resolve_keychain_creds(profile: &SftpProfile) -> AuthCredentials {
         profile.port.unwrap_or(22),
         profile.username.as_deref().unwrap_or(""),
     );
-    let password = cred_store.get_password(&key).ok().flatten();
+    let password = if profile.ssh_login.is_some() {
+        crate::passwords::read(profile, &cred_store).ok().flatten()
+    } else {
+        cred_store.get_password(&key).ok().flatten()
+    };
     AuthCredentials {
         password,
         passphrase: None,

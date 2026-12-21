@@ -157,7 +157,7 @@ impl Workspace {
             self.action(
                 Action::Ssh(
                     terminal_args(profile),
-                    Remote::from_profile(profile),
+                    Arc::new(profile.clone()),
                     cwd.into(),
                 ),
                 w,

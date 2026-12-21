@@ -81,6 +81,7 @@ pub(super) struct Form {
     region: Entity<TextInput>,
     bucket: Entity<TextInput>,
     secret: Entity<TextInput>,
+    forget: bool,
     options: S3Options,
     preset: Option<S3Preset>,
     error: Option<String>,
@@ -156,9 +157,12 @@ impl MySftpApp {
                 TextInput::new("留空列出所有桶", cx)
                     .with_value(options.bucket.clone().unwrap_or_default())
             }),
+            forget: false,
             secret: cx.new(|cx| {
                 TextInput::new(
-                    if editing.is_some() && protocol == ProtocolKind::S3 {
+                    if protocol == ProtocolKind::Sftp {
+                        if editing.is_some_and(|p| p.ssh_login.is_some()) { "留空保留原密码" } else { "填写后存入系统钥匙串" }
+                    } else if editing.is_some() && protocol == ProtocolKind::S3 {
                         "留空保留原密钥"
                     } else {
                         "保存到系统钥匙串"
@@ -186,7 +190,7 @@ impl MySftpApp {
             return;
         };
         let group = form.group;
-        let result = form.profile(cx).and_then(|p| {
+        let result = form.profile(cx).and_then(|mut p| {
             if p.is_s3() {
                 let secret = form.secret.read(cx).value().trim();
                 if !secret.is_empty() {
@@ -195,8 +199,11 @@ impl MySftpApp {
                         .map_err(|e| tf!("保存密钥失败: {e}", "Could not save key: {e}"))?;
                 }
             }
-            self.bridge
-                .save_bookmark(&p, group)
+            let password = if p.protocol == ProtocolKind::Sftp {
+                form.secret.read(cx).value()
+            } else { "" };
+            crate::passwords::save(&self.bridge.store, &crate::passwords::keychain(),
+                &mut p, group, password, form.forget)
                 .map_err(|e| tf!("保存书签失败: {e}", "Could not save bookmark: {e}"))?;
             Ok(p)
         });
@@ -379,6 +386,7 @@ impl Form {
         if self.protocol == ProtocolKind::S3 {
             fields.extend([&self.secret, &self.region, &self.bucket]);
         } else if self.protocol == ProtocolKind::Sftp {
+            if !self.forget { fields.push(&self.secret); }
             fields.push(&self.jump);
         }
         fields.push(&self.path);
@@ -413,6 +421,8 @@ impl Form {
                         change(form);
                         form.error = None;
                         if old != form.protocol {
+                            form.forget = false;
+                            form.secret = cx.new(|cx| TextInput::new("保存到系统钥匙串", cx).masked(true));
                             if old.is_ftp() != form.protocol.is_ftp() {
                                 form.user = cx.new(|cx| TextInput::new(if form.protocol.is_ftp() { "user" } else { "可选" }, cx));
                                 for input in [&form.port, &form.secret] {
@@ -511,6 +521,9 @@ impl Form {
                         )
                         .flex_1(),
                     )
+                    .when(!s3 && !ftp && !self.forget, |d| {
+                        d.child(field(Icon::Key, tr("记住 SSH 密码（可选）"), &self.secret).flex_1())
+                    })
                     .when(s3, |d| {
                         d.child(field(Icon::Key, "Secret Access Key", &self.secret).flex_1())
                     }),
@@ -523,7 +536,11 @@ impl Form {
                 )
             })
             .when(!s3 && !ftp, |d| {
-                d.child(field(Icon::Network, tr("跳板机 · ProxyJump"), &self.jump))
+                d.when(self.original.as_ref().is_some_and(|p| p.ssh_login.is_some()), |row| {
+                    row.child(options(tr("钥匙串密码"))
+                        .child(choice("bm-keep",tr("保留或更新"),!self.forget,|f| f.forget=false))
+                        .child(choice("bm-forget",tr("保存时忘记"),self.forget,|f| f.forget=true)))
+                }).child(field(Icon::Network, tr("跳板机 · ProxyJump"), &self.jump))
             })
             .child(field(Icon::Folder, tr("默认远程目录"), &self.path))
             .when(s3, |d| {
@@ -655,7 +672,7 @@ impl Form {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(choice("bm-sftp", "SFTP", !s3 && !ftp, |f| {
+                    .child(choice("bm-sftp", "SSH / SFTP", !s3 && !ftp, |f| {
                         f.protocol = ProtocolKind::Sftp
                     }))
                     .child(choice("bm-ftp", "FTP / FTPS", ftp, |f| {

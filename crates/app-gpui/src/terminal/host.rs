@@ -24,6 +24,8 @@ use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
 pub struct Launch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) login: Option<super::askpass::Login>,
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
@@ -98,7 +100,9 @@ pub fn main(id: Uuid) -> io::Result<()> {
     let path = socket(id)?;
     let control = path.with_extension("ssh");
     let control_path = control.to_string_lossy().into_owned();
+    let mut broker = None;
     if opts.program == "/usr/bin/ssh" {
+        broker = super::askpass::Broker::prepare(&mut opts, path.with_extension("ask"))?;
         opts.args.splice(0..0, [
             // App-launched forwards belong to this PTY. Report bind failures
             // in the terminal and never leave a forked master after tab close.
@@ -124,7 +128,7 @@ pub fn main(id: Uuid) -> io::Result<()> {
     )?;
     let listener = UnixListener::bind(&path)?;
     println!("ready");
-    let result = serve(&mut pty, &listener);
+    let result = serve_session(&mut pty, &listener, broker);
     let _ = fs::remove_file(path);
     let _ = fs::remove_file(control);
     result
@@ -186,7 +190,13 @@ fn read_client_msg(c: &mut impl Read) -> io::Result<ClientMsg> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<()> {
+    serve_session(pty, listener, None)
+}
+
+fn serve_session(pty: &mut tty::Pty, listener: &UnixListener, mut broker: Option<super::askpass::Broker>) -> io::Result<()> {
+    let started = Instant::now();
     let mut client: Option<UnixStream> = None;
     // Buffer early shell output until the first client receives it and sends
     // its restore preference. Live scrollback belongs to the terminal grid.
@@ -203,13 +213,14 @@ pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<(
                 libc::POLLIN | if pending.is_empty() { 0 } else { libc::POLLOUT },
             ),
             watch(client.as_ref().map_or(-1, AsRawFd::as_raw_fd), libc::POLLIN),
+            watch(broker.as_ref().map_or(-1, |b| b.listener.as_raw_fd()), libc::POLLIN),
         ];
         // All descriptors remain open throughout poll. The helper has one thread.
         let result = unsafe {
             libc::poll(
                 fds.as_mut_ptr(),
                 fds.len() as _,
-                if client.is_some() { -1 } else { 1000 },
+                if client.is_some() && broker.is_none() { -1 } else { 1000 },
             )
         };
         if result < 0 {
@@ -223,6 +234,12 @@ pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<(
             && detached.elapsed() > if keep { IDLE } else { Duration::from_secs(10) }
         {
             break;
+        }
+        if let Some(server) = &broker
+            && (started.elapsed() > Duration::from_secs(90)
+                || (fds[3].revents != 0 && server.respond(pty.child().id()).unwrap_or(false)))
+        {
+            broker = None;
         }
         if fds[2].revents != 0 {
             let c = client.as_mut().unwrap();

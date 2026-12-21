@@ -1,4 +1,5 @@
 mod appearance;
+pub(crate) mod askpass;
 mod blink;
 pub(crate) mod host;
 mod layout;
@@ -144,7 +145,7 @@ pub struct Workspace {
 
 #[derive(Clone)]
 enum Action {
-    Ssh(Vec<String>, Remote, PathBuf),
+    Ssh(Vec<String>, Arc<core_model::SftpProfile>, PathBuf),
     Restart(Option<PathBuf>),
     Profile(usize),
     NewProfile,
@@ -298,7 +299,7 @@ impl Workspace {
         let (args, remote, cwd) = match action {
             Action::Ssh(args, remote, dir) => (
                 Some(args.as_slice()),
-                Some(remote.clone()),
+                Some(Remote::from_profile(remote)),
                 Some(dir.clone()),
             ),
             Action::Restart(dir) => (None, None, dir.clone()),
@@ -315,7 +316,15 @@ impl Workspace {
                     .filter(|d| d.is_dir()),
             ),
         };
-        let launch = shell::launch(args, cwd.clone())?;
+        let mut launch = shell::launch(args, cwd.clone())?;
+        if let Action::Ssh(_, profile, _) = action
+            && let Some(login) = &profile.ssh_login
+            && let Ok(Some(password)) = crate::passwords::read(profile, &crate::passwords::keychain())
+        {
+            launch.login = Some(askpass::Login {
+                user: login.user.clone(), host: login.host.clone(), password,
+            });
+        }
         let title = remote
             .as_ref()
             .map(|r| r.nickname.clone())
@@ -797,7 +806,7 @@ impl Workspace {
                 s.action(
                     Action::Ssh(
                         event.0.clone(),
-                        Remote::from_profile(&event.1),
+                        Arc::new(event.1.clone()),
                         event.2.as_str().into(),
                     ),
                     w,

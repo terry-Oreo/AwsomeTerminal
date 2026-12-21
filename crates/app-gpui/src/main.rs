@@ -9,6 +9,7 @@ mod debug;
 #[cfg(target_os = "macos")]
 mod finder;
 mod icons;
+mod passwords;
 mod sparkline;
 mod terminal;
 mod text_input;
@@ -68,6 +69,7 @@ fn install_app_icon() {
 }
 
 fn main() -> anyhow::Result<()> {
+    terminal::askpass::run_if_requested()?;
     if std::env::args().nth(1).as_deref() == Some("--pty-host") {
         let id = std::env::args().nth(2).unwrap_or_default().parse()?;
         if let Err(e) = terminal::host::main(id) {

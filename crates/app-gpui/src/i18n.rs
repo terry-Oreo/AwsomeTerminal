@@ -41,6 +41,14 @@ pub fn tr(label: &str) -> &str {
 
 fn english_label(label: &str) -> &str {
     match label {
+        "记住 SSH 密码（可选）" => "Remember SSH password (optional)",
+        "填写后存入系统钥匙串" => "Save in Keychain if provided",
+        "留空保留原密码" => "Leave blank to keep password",
+        "钥匙串密码" => "Keychain password",
+        "保留或更新" => "Keep or update",
+        "保存时忘记" => "Forget on save",
+        "主机、端口或用户已改变，请重新输入密码或选择忘记。" => "Target changed. Enter a new password or choose Forget.",
+        "密码不能包含换行或空字符" => "Passwords cannot contain line breaks or NUL",
         "自定义状态栏…" => "Customize Status Bar…",
         "状态栏" => "Status Bar",
         "资源样式" => "Metric style",

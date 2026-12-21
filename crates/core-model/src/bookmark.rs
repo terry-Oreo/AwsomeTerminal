@@ -134,6 +134,15 @@ impl Default for S3Options {
     }
 }
 
+/// A reference to a Keychain item. Never store the password in the profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedLogin {
+    pub id: Uuid,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+}
+
 /// Connection bookmark / protocol profile (SFTP or S3).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SftpProfile {
@@ -145,6 +154,8 @@ pub struct SftpProfile {
     pub port: Option<u16>,
     pub username: Option<String>,
     pub default_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_login: Option<SavedLogin>,
     pub identity_file: Option<PathBuf>,
     pub use_ssh_config: bool,
     pub use_ssh_agent: bool,
@@ -180,6 +191,7 @@ impl Default for SftpProfile {
             port: None,
             username: None,
             default_path: None,
+            ssh_login: None,
             identity_file: None,
             use_ssh_config: true,
             use_ssh_agent: true,

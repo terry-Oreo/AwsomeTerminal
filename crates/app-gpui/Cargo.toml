@@ -49,3 +49,7 @@ harness = false
 
 [build-dependencies]
 cc = "1"
+
+[dev-dependencies]
+russh.workspace = true
+russh-sftp.workspace = true

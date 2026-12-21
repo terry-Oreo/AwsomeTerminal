@@ -38,6 +38,7 @@ pub fn local_hostname() -> &'static str {
 pub fn launch(ssh: Option<&[String]>, cwd: Option<PathBuf>) -> io::Result<Launch> {
     if let Some(args) = ssh {
         return Ok(Launch {
+            login: None,
             program: "/usr/bin/ssh".into(),
             args: args.to_vec(),
             cwd: dirs::home_dir(),
@@ -124,6 +125,7 @@ for f in ~/.bash_profile ~/.bash_login ~/.profile; do if [[ -r "$f" ]]; then sou
         args = vec!["-l".into(), "--init-command".into(), FISH.into()];
     }
     Ok(Launch {
+        login: None,
         program,
         args,
         cwd: cwd.or_else(dirs::home_dir),
