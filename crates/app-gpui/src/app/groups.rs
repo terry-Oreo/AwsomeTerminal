@@ -36,6 +36,7 @@ pub(super) struct Groups {
 
 impl MySftpApp {
     pub(super) fn reload_bookmarks(&mut self) {
+        self.exchange_notice = None;
         self.selected_bookmark = None;
         self.pending_delete = None;
         let state = &mut self.groups;

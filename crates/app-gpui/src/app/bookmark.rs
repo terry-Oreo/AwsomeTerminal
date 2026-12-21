@@ -406,9 +406,9 @@ impl Form {
             (true, _) if ftp => tr("编辑 FTP 书签"),
             (false, _) if ftp => tr("新建 FTP 连接"),
             (true, true) => tr("编辑 S3 书签"),
-            (true, false) => tr("编辑 SFTP 书签"),
+            (true, false) => tr("编辑 SSH 书签"),
             (false, true) => tr("新建 S3 连接"),
-            (false, false) => tr("保存 SFTP 书签"),
+            (false, false) => tr("保存 SSH 书签"),
         };
         let choice = |id: &'static str, label: &'static str, active, change: fn(&mut Form)| {
             toggle_pill(

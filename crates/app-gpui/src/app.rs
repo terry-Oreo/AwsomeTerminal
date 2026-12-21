@@ -39,6 +39,7 @@ struct ContextMenuState {
 }
 
 mod bookmark;
+mod exchange;
 mod ftp;
 mod connection_error;
 mod groups;
@@ -173,6 +174,7 @@ pub struct MySftpApp {
     mounts: Vec<MountedFolderInfo>,
     editor_watches: Vec<EditorWatchInfo>,
     bookmarks_open: bool,
+    exchange_notice: Option<(String, bool)>,
     pending_delete: Option<Uuid>,
     selected_bookmark: Option<BookmarkTarget>,
     bookmark_category: BookmarkCategory,
@@ -245,6 +247,7 @@ impl MySftpApp {
             mounts: Vec::new(),
             editor_watches: Vec::new(),
             bookmarks_open: false,
+            exchange_notice: None,
             pending_delete: None,
             selected_bookmark: None,
             bookmark_category: BookmarkCategory::All,
@@ -324,6 +327,7 @@ impl MySftpApp {
         self.context_menu = None;
         self.pending_delete = None;
         self.selected_bookmark = None;
+        self.exchange_notice = None;
         self.bookmarks_open = !self.bookmarks_open;
         if self.bookmarks_open {
             self.reload_bookmarks();
@@ -1503,6 +1507,11 @@ impl MySftpApp {
                                     .text_color(color)
                                     .child(tag),
                             )
+                            .when(bm.ssh_login.is_some(), |d| d.child(
+                                div().id(SharedString::from(format!("bm-key-{bm_id}")))
+                                    .flex_none().flex().items_center()
+                                    .tooltip(crate::terminal::hint(tr("已记住 SSH 密码").to_owned()))
+                                    .child(Icon::Key.view(13.).text_color(theme::accent_cyan()))))
                             .child(div().min_w_0().truncate().child(base_title))
                             .when_some(group_name, |d,name| d.child(div().max_w(px(112.)).truncate()
                                 .rounded(px(4.)).px(px(5.)).bg(theme::bg_selected())
@@ -1643,7 +1652,7 @@ impl MySftpApp {
                     div()
                         .text_size(px(13.))
                         .text_color(theme::text_secondary())
-                        .child(tr("还没有书签。按协议添加连接，或导入 .duck 文件。")),
+                        .child(tr("还没有书签。新建连接，或导入 JSON、CSV、.duck 文件。")),
                 )
                 .child(
                     div()
@@ -1747,7 +1756,7 @@ impl MySftpApp {
                     .items_center()
                     .justify_between()
                     .px(px(12.))
-                    .h(px(40.))
+                    .h(px(49.))
                     .flex_none()
                     .border_b_1()
                     .border_color(theme::border())
@@ -1758,14 +1767,20 @@ impl MySftpApp {
                             .text_color(theme::text_primary())
                             .flex().items_center().gap(px(8.))
                             .child(Icon::Bookmark.view(16.).text_color(theme::accent_cyan()))
-                            .child(tr("书签与连接"))
-                            .child(div().text_size(px(11.)).text_color(theme::text_secondary())
-                                .child(tr("双击或回车连接"))),
+                            .child(div().flex().flex_col()
+                                .child(tr("书签与连接"))
+                                .child(div().text_size(px(10.5)).font_weight(gpui::FontWeight::NORMAL)
+                                    .text_color(theme::text_secondary()).child(tr("双击或回车连接")))),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(4.))
+                            .child(div().id("bm-import-tip").tooltip(crate::terminal::hint(tr("选择 JSON 或 CSV 书签文件").to_owned()))
+                                .child(tiny_btn("bm-import", tr("导入"), cx.listener(|s, _, _, cx| s.import_batch(cx)))))
+                            .when(category != BookmarkCategory::SshConfig, |d|
+                                d.child(div().id("bm-export-tip").tooltip(crate::terminal::hint(tr("按当前筛选导出 JSON 或 CSV").to_owned()))
+                                    .child(tiny_btn("bm-export", tr("导出"), cx.listener(|s, _, w, cx| s.export_batch(w, cx))))))
                             .child(tiny_btn(
                                 "btn-import-duck",
                                 ".duck",
@@ -1854,6 +1869,17 @@ impl MySftpApp {
                     )),
             )
             .when(category != BookmarkCategory::SshConfig, |d| d.child(self.group_bar(cx)))
+            .when_some(self.exchange_notice.clone(), |d, (text, error)| {
+                let color = if error { theme::accent_red() } else { theme::accent_green() };
+                d.child(div().flex().flex_none().items_center().gap(px(8.)).px(px(12.)).py(px(6.))
+                    .bg(theme::tint(color, 0.08)).text_color(color).text_size(px(12.))
+                    .child(if error {Icon::File} else {Icon::Check}.view(14.))
+                    .child(div().flex_1().min_w_0().child(text))
+                    .child(tiny_btn("exchange-dismiss", "×", cx.listener(|s,_,_,cx| {
+                        s.exchange_notice = None;
+                        cx.notify();
+                    }))))
+            })
             .child(list)
             // Active Lazy Folder Mounts section
             .child(

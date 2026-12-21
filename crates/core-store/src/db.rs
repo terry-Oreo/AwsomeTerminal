@@ -38,6 +38,14 @@ pub struct AppStore {
     conn: Mutex<Connection>,
 }
 
+fn checked_group_name(name: &str) -> CoreResult<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 32 || name.chars().any(char::is_control) {
+        return Err(CoreError::Config("Invalid group name".into()));
+    }
+    Ok(name)
+}
+
 impl AppStore {
     /// Opens (or creates) a SQLite database at `path` with WAL mode and schema migrations.
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
@@ -137,6 +145,26 @@ impl AppStore {
         tx.commit().map_err(sql_err)
     }
 
+    /// Import new profiles and group membership together. Never overwrite an existing ID.
+    pub fn import_bookmarks(&self, rows: &[(SftpProfile, Option<String>)]) -> CoreResult<()> {
+        let mut conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        for (profile, group) in rows {
+            let id = profile.id.to_string();
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE id=?1)", [&id], |r| r.get::<_, bool>(0)).map_err(sql_err)? {
+                return Err(CoreError::Store("Bookmark already exists".into()));
+            }
+            Self::write_bookmark(&tx, profile)?;
+            if let Some(name) = group {
+                let name = checked_group_name(name)?;
+                tx.execute("INSERT INTO bookmark_groups(name) VALUES (?1) ON CONFLICT(name) DO NOTHING", [name]).map_err(sql_err)?;
+                tx.execute("INSERT INTO bookmark_members (bookmark_id, group_id)
+                            SELECT ?1, id FROM bookmark_groups WHERE name=?2", params![id, name]).map_err(sql_err)?;
+            }
+        }
+        tx.commit().map_err(sql_err)
+    }
+
     pub fn bookmark_groups(&self) -> CoreResult<BookmarkGroups> {
         let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
         let mut groups = BookmarkGroups::default();
@@ -156,10 +184,7 @@ impl AppStore {
     }
 
     pub fn save_group(&self, id: Option<i64>, name: &str) -> CoreResult<i64> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > 32 || name.chars().any(char::is_control) {
-            return Err(CoreError::Config("Invalid group name".into()));
-        }
+        let name = checked_group_name(name)?;
         let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
         if let Some(id) = id {
             if conn.execute("UPDATE bookmark_groups SET name=?1 WHERE id=?2", params![name,id]).map_err(sql_err)? == 0 {

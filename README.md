@@ -58,6 +58,10 @@ cargo run --locked -p app-gpui
 
 **记住 SSH 密码**　在新建或编辑 SSH / SFTP 书签时填写可选密码，保存后由 macOS 钥匙串保管。编辑时留空保留原密码，选择「保存时忘记」可移除。密码只供该书签的目标主机和用户使用。首次连接仍须核对主机指纹。跳板机、私钥口令、交互式验证及手动执行的 `ssh` 命令需单独认证。
 
+**批量迁移书签**　打开「SSH 侧栏 → 管理连接」或「文件传输 → 书签」。按 [JSON 示例](docs/examples/bookmarks.json) 或 [CSV 示例](docs/examples/bookmarks.csv) 准备 UTF-8 文件，每行或每个对象一条书签，点击「导入」。只要求填写 `host`，协议默认 SSH / SFTP。可选填 `nickname`、`port`、`username`、`password`、`group`、`default_path`、`proxy_jump` 和 `notes`。每次最多 5000 条、8 MiB。导入前可以选择忽略密码或存入钥匙串。重复项跳过，不会覆盖旧密码。若某条格式不正确，请按提示修正后重新导入。
+
+「导出」按当前协议及分组筛选已保存的书签。选择 JSON 或 CSV，并使用新文件名。仅选择「明文导出密码」才会附带这些书签在应用中记住的 SSH 密码。**文件未加密，请妥善保管并在迁移后删除。** 建议直接使用 JSON，避免电子表格改动密码或前导零。FTP、FTPS、S3 仅迁移连接参数，不包括云密钥、令牌或私钥。SSH Config、本机密钥文件及验证配置需在目标机器单独设置。
+
 **跳板与隧道**　SFTP 书签的「跳板机 · ProxyJump」可填写 `user@edge:2222,middle:2201`，留空按 SSH 配置解析。各跳可在 `~/.ssh/config` 中分别指定用户名、端口和密钥。通过侧栏或文件页打开 SSH 终端时，OpenSSH 按对应 Host 的 `LocalForward`、`RemoteForward` 和 `DynamicForward` 建立转发。监听失败会在终端显示错误并退出。只打开 SFTP 不会启动这些监听。
 
 仅需隧道时可为独立的 Host 别名设置 `SessionType none`，从侧栏打开 SSH。关闭对应分屏或标签会结束隧道。启用会话恢复时，直接退出应用可能保留后台会话。手动运行 `ssh` 时，转发和错误处理遵循命令行及 OpenSSH 配置。
