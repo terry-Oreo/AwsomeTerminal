@@ -672,6 +672,7 @@ impl MySftpApp {
             )
         };
         let protocol = profile.protocol;
+        let key_only = profile.ssh_key_only();
         let s3_target = connection_error::S3Failure::new(&profile);
         let connection = self.bridge.new_connection(&label, Some(&profile));
         Self::spawn_interaction_listener(label.clone(), connection.take_interaction_rx().unwrap(), cx);
@@ -723,6 +724,8 @@ impl MySftpApp {
                             };
                             app.set_status(status, true, cx);
                             app.s3_failure = Some(failure);
+                        } else if key_only && matches!(err, core_model::CoreError::AuthFailed(_)) {
+                            app.set_status(tr("密钥或证书认证失败，请检查主机别名、用户名和 SSH 配置。需要额外验证时请选择自动。"), true, cx);
                         } else if protocol.is_ftp() {
                             let hint = if protocol == ProtocolKind::Ftp {
                                 tr("FTP 连接失败，请检查地址、端口、账号密码和目录权限。")
@@ -1507,11 +1510,11 @@ impl MySftpApp {
                                     .text_color(color)
                                     .child(tag),
                             )
-                            .when(bm.ssh_login.is_some(), |d| d.child(
+                            .when(bm.ssh_key_only() || bm.ssh_login.is_some(), |d| d.child(
                                 div().id(SharedString::from(format!("bm-key-{bm_id}")))
                                     .flex_none().flex().items_center()
-                                    .tooltip(crate::terminal::hint(tr("已记住 SSH 密码").to_owned()))
-                                    .child(Icon::Key.view(13.).text_color(theme::accent_cyan()))))
+                                    .tooltip(crate::terminal::hint(tr(if bm.ssh_key_only() { "仅密钥 / 证书" } else { "已记住 SSH 密码" }).to_owned()))
+                                    .child((if bm.ssh_key_only() { Icon::Key } else { Icon::Lock }).view(13.).text_color(theme::accent_cyan()))))
                             .child(div().min_w_0().truncate().child(base_title))
                             .when_some(group_name, |d,name| d.child(div().max_w(px(112.)).truncate()
                                 .rounded(px(4.)).px(px(5.)).bg(theme::bg_selected())

@@ -19,7 +19,7 @@ fn matches_target(p: &SftpProfile) -> CoreResult<bool> {
     let Some(login) = &p.ssh_login else {
         return Ok(false);
     };
-    if p.protocol != ProtocolKind::Sftp {
+    if p.protocol != ProtocolKind::Sftp || p.ssh_key_only() {
         return Ok(false);
     }
     let target = ResolvedSftpConfig::from_profile(p)?;
@@ -39,6 +39,9 @@ pub fn stage(
     store: &dyn CredentialStore,
     password: &str,
 ) -> CoreResult<String> {
+    if p.ssh_key_only() {
+        return Err(CoreError::Config(tr("仅密钥 / 证书模式请留空密码").into()));
+    }
     if p.protocol != ProtocolKind::Sftp
         || password.is_empty()
         || password.contains(['\n', '\r', '\0'])
@@ -67,7 +70,7 @@ pub fn save(
 ) -> CoreResult<()> {
     let old = db.get_bookmark(p.id)?;
     let previous = old.as_ref().and_then(account);
-    if forget || p.protocol != ProtocolKind::Sftp {
+    if forget || p.ssh_key_only() || p.protocol != ProtocolKind::Sftp {
         p.ssh_login = None;
     } else if !password.is_empty() {
         stage(p, store, password)?;
@@ -108,6 +111,29 @@ pub fn delete(db: &AppStore, store: &dyn CredentialStore, id: Uuid) -> CoreResul
 mod tests {
     use super::*;
     use core_store::MemoryCredentialStore;
+
+    #[test]
+    fn switching_to_keys_forgets_password_only_after_successful_save() {
+        let db = AppStore::open_in_memory().unwrap();
+        let keys = MemoryCredentialStore::default();
+        let mut p = SftpProfile::new("lab");
+        p.use_ssh_config = false;
+        save(&db, &keys, &mut p, None, "synthetic", false).unwrap();
+        let key = account(&p).unwrap();
+        p.set_ssh_key_only(true);
+        assert_eq!(read(&p, &keys).unwrap(), None);
+        assert!(stage(&mut p, &keys, "unused").is_err());
+        assert!(save(&db, &keys, &mut p, Some(-1), "", false).is_err());
+        assert_eq!(keys.get_password(&key).unwrap().as_deref(), Some("synthetic"));
+        save(&db, &keys, &mut p, None, "", false).unwrap();
+        let saved = db.get_bookmark(p.id).unwrap().unwrap();
+        assert!(saved.ssh_key_only());
+        assert!(saved.ssh_login.is_none());
+        assert_eq!(keys.get_password(&key).unwrap(), None);
+        p.set_ssh_key_only(false);
+        save(&db, &keys, &mut p, None, "", false).unwrap();
+        assert!(!db.get_bookmark(p.id).unwrap().unwrap().ssh_key_only());
+    }
 
     #[test]
     fn bookmark_password_lifecycle_isolated_by_id_and_destination() {
