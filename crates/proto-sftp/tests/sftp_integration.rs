@@ -61,6 +61,23 @@ async fn auth_password_and_failure() {
 }
 
 #[tokio::test]
+async fn publickey_only_cannot_fall_back_to_a_valid_password() {
+    let srv = RunningMockServer::start(MockServerConfig::default()).await;
+    let dir = TempDir::new().unwrap();
+    let mut profile = base_profile(&srv, &dir);
+    let wrong = generate_test_ed25519_key(89);
+    let file = dir.path().join("wrong_key");
+    std::fs::write(&file, wrong.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    profile.identity_file = Some(file);
+    profile.set_ssh_key_only(true);
+    let creds = AuthCredentials { password: Some("secret123".into()), passphrase: None };
+    let result = connect_sftp(&profile, &creds, Arc::new(NonInteractiveHandler::tofu())).await;
+    assert!(matches!(result, Err(CoreError::AuthFailed(_))));
+    profile.set_ssh_key_only(false);
+    assert!(connect_sftp(&profile, &creds, Arc::new(NonInteractiveHandler::tofu())).await.is_ok());
+}
+
+#[tokio::test]
 async fn auth_ed25519_unencrypted_and_encrypted_keys() {
     let key = generate_test_ed25519_key(42);
     let mut cfg = MockServerConfig::default();
@@ -544,6 +561,7 @@ async fn openssh_loopback_round_trip() {
     let config = std::path::PathBuf::from(std::env::var_os("OREOTERM_TEST_SSH_CONFIG").unwrap());
     let mut p = SftpProfile::new("target");
     p.ssh_config_path = Some(config.clone());
+    p.set_ssh_key_only(true);
     p.use_ssh_agent = false;
     let session = connect_sftp(
         &p,
@@ -558,6 +576,7 @@ async fn openssh_loopback_round_trip() {
     let mut from_files = session.open_terminal_args(&root);
     assert!(from_files.pop().unwrap().starts_with("cd "));
     for args in [proto_sftp::ssh_config::terminal_args(&p, None), from_files] {
+        assert!(args.iter().any(|s| s == "-oPreferredAuthentications=publickey"));
         let result = std::process::Command::new("/usr/bin/ssh")
             .args(args)
             .arg("printf jump-ok")

@@ -657,7 +657,11 @@ async fn main() -> Result<()> {
             profile.port.unwrap_or(22),
             profile.username.as_deref().unwrap_or(""),
         );
-        let saved_pw = cred_store.get_password(&key).ok().flatten();
+        let saved_pw = if profile.ssh_key_only() {
+            None
+        } else {
+            cred_store.get_password(&key).ok().flatten()
+        };
         let creds = AuthCredentials {
             password: cli.password.clone().or(saved_pw),
             passphrase: cli.passphrase.clone(),

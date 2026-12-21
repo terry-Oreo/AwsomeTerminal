@@ -82,6 +82,10 @@ pub fn terminal_args(p: &SftpProfile, directory: Option<&str>) -> Vec<String> {
     if let Some(user) = p.username.as_ref().filter(|u| !u.is_empty()) {
         args.extend(["-l".into(), user.clone()]);
     }
+    if p.ssh_key_only() {
+        // Do not use BatchMode: host confirmation and key passphrases still matter.
+        args.push("-oPreferredAuthentications=publickey".into());
+    }
     if let Some(key) = &p.identity_file {
         args.extend(["-i".into(), key.to_string_lossy().into_owned()]);
     }
@@ -119,6 +123,7 @@ pub struct ResolvedSftpConfig {
     pub username: String,
     pub default_path: Option<String>,
     pub identity_files: Vec<PathBuf>,
+    pub certificate_files: Vec<PathBuf>,
     pub identities_only: bool,
     pub use_ssh_agent: bool,
     pub identity_agent: Option<String>,
@@ -183,6 +188,14 @@ impl ResolvedSftpConfig {
                 }
             }
         }
+
+        let certificate_files = params
+            .as_ref()
+            .and_then(|p| p.certificate_file.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(|path| expand_tilde(path))
+            .collect();
 
         let identities_only = profile.identities_only
             || params
@@ -309,6 +322,7 @@ impl ResolvedSftpConfig {
             username,
             default_path: profile.default_path.clone(),
             identity_files,
+            certificate_files,
             identities_only,
             use_ssh_agent,
             identity_agent,

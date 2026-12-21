@@ -318,6 +318,7 @@ impl Workspace {
         };
         let mut launch = shell::launch(args, cwd.clone())?;
         if let Action::Ssh(_, profile, _) = action
+            && !profile.ssh_key_only()
             && let Some(login) = &profile.ssh_login
             && let Ok(Some(password)) = crate::passwords::read(profile, &crate::passwords::keychain())
         {

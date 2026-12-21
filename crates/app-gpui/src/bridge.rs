@@ -925,6 +925,9 @@ impl BackendBridge {
 }
 
 fn resolve_keychain_creds(profile: &SftpProfile) -> AuthCredentials {
+    if profile.ssh_key_only() {
+        return AuthCredentials::default();
+    }
     #[cfg(target_os = "macos")]
     let cred_store = core_store::MacOsKeychainStore::default();
     #[cfg(not(target_os = "macos"))]

@@ -34,7 +34,7 @@ def until(f):
 
 
 @contextlib.contextmanager
-def lab():
+def lab(certificate=False):
     with tempfile.TemporaryDirectory(
         prefix="oreo-ssh-", dir=Path("target").resolve()
     ) as td, contextlib.ExitStack() as clean:
@@ -49,6 +49,17 @@ def lab():
             "".join(f"[{ip}]:{p} " + (d / "host.pub").read_text() for p in ports)
         )
         user = pwd.getpwuid(os.getuid()).pw_name
+        authorization = f"AuthorizedKeysFile {key}.pub"
+        cert_option = ""
+        if certificate:
+            ca = d / "user-ca"
+            run("/usr/bin/ssh-keygen", "-t", "ed25519", "-q", "-N", "", "-f", ca)
+            run("/usr/bin/ssh-keygen", "-q", "-s", ca, "-I", "oreoterm-test",
+                "-n", user, "-V", "-1m:+5m", d / "id.pub")
+            cert = d / "separate-user-cert.pub"
+            (d / "id-cert.pub").rename(cert)
+            authorization = f"AuthorizedKeysFile none\nTrustedUserCAKeys {ca}.pub"
+            cert_option = f"CertificateFile {cert}"
         aliases = ["edge", "middle", "target"]
         cfg = d / "config"
         config = f"""Host *
@@ -56,6 +67,7 @@ def lab():
     IdentityAgent none
     IdentitiesOnly yes
     IdentityFile {key}
+    {cert_option}
     UserKnownHostsFile {known}
     GlobalKnownHostsFile /dev/null
     StrictHostKeyChecking yes
@@ -70,7 +82,7 @@ def lab():
 Port {p}
 PidFile {d}/pid{i}
 HostKey {host}
-AuthorizedKeysFile {key}.pub
+{authorization}
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 AuthenticationMethods publickey
@@ -208,7 +220,7 @@ Host target
 
 
 if __name__ == "__main__":
-    with lab() as (d, cfg, ports):
+    with lab(certificate="--certificate" in sys.argv) as (d, cfg, ports):
         if "--editing" in sys.argv:
             sp.run(
                 ["cargo", "test", "--locked", "-p", "app-gpui", "--bin", "app-gpui",

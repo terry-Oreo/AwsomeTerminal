@@ -243,6 +243,20 @@ impl SftpProfile {
         }
     }
 
+    /// A single publickey method also covers OpenSSH user certificates.
+    pub fn ssh_key_only(&self) -> bool {
+        self.protocol == ProtocolKind::Sftp
+            && matches!(self.preferred_auths.as_slice(), [method] if method.eq_ignore_ascii_case("publickey"))
+    }
+
+    pub fn set_ssh_key_only(&mut self, enabled: bool) {
+        if enabled {
+            self.preferred_auths = vec!["publickey".into()];
+        } else if self.ssh_key_only() {
+            self.preferred_auths.clear();
+        }
+    }
+
     pub fn is_s3(&self) -> bool {
         self.protocol == ProtocolKind::S3
     }

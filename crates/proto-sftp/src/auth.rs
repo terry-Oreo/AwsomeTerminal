@@ -60,6 +60,11 @@ pub async fn authenticate_handle(
         });
 
         let Some(method) = next_method else {
+            if order == [MethodKind::PublicKey] {
+                return Err(CoreError::AuthFailed(
+                    "SSH key or certificate not accepted. Check IdentityFile, CertificateFile and the account's required authentication methods.".into(),
+                ));
+            }
             // If partial success introduced a method not in original preferred_auths, try it.
             let extra = allowed
                 .as_ref()
@@ -159,6 +164,12 @@ async fn try_publickey(
 ) -> CoreResult<AuthStep> {
     let mut last_remaining: Option<MethodSet> = None;
 
+    // CertificateFile can live anywhere, independently of the key basename.
+    // Read public certificates at connection time, never while editing a bookmark.
+    let certificates: Vec<_> = cfg.certificate_files.iter()
+        .filter_map(|path| russh::keys::load_openssh_certificate(path).ok())
+        .collect();
+
     // 1. Try SSH Agent (IdentityAgent / SSH_AUTH_SOCK)
     if cfg.use_ssh_agent {
         if let Some(sock) = &cfg.identity_agent {
@@ -190,6 +201,19 @@ async fn try_publickey(
                                 pubkey.algorithm().is_rsa(),
                             )
                             .await;
+                            if matches!(&id, AgentIdentity::PublicKey { .. }) {
+                                for cert in certificates.iter().filter(|c| c.public_key() == pubkey.key_data()) {
+                                    match handle.authenticate_certificate_with(
+                                        &cfg.username, cert.clone(), hash_alg, &mut agent,
+                                    ).await {
+                                        Ok(AuthResult::Success) => return Ok(AuthStep::Success),
+                                        Ok(AuthResult::Failure { remaining_methods, partial_success: true }) =>
+                                            return Ok(AuthStep::Partial(remaining_methods)),
+                                        Ok(AuthResult::Failure { .. }) => {}
+                                        Err(e) => warn!("ssh agent certificate attempt failed: {e}"),
+                                    }
+                                }
+                            }
                             let res = match id {
                                 AgentIdentity::PublicKey { key, .. } => {
                                     handle
@@ -246,20 +270,28 @@ async fn try_publickey(
                 }
             };
 
-        let res = if let Some(cert) = loaded.certificate {
-            handle
-                .authenticate_openssh_cert(&cfg.username, Arc::new(loaded.key), cert)
-                .await
-                .map_err(map_russh_error)?
+        let key = Arc::new(loaded.key);
+        let candidates = if cfg.certificate_files.is_empty() {
+            loaded.certificate.as_slice()
         } else {
-            let is_rsa = loaded.key.algorithm().is_rsa();
-            let hash_alg = resolve_rsa_hash(handle, cached_rsa_hash, is_rsa).await;
-            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(loaded.key), hash_alg);
-            handle
-                .authenticate_publickey(&cfg.username, key_with_alg)
-                .await
-                .map_err(map_russh_error)?
+            certificates.as_slice()
         };
+        for cert in candidates.iter().filter(|c| c.public_key() == key.public_key().key_data()) {
+            let result = handle
+                .authenticate_openssh_cert(&cfg.username, Arc::clone(&key), cert.clone())
+                .await
+                .map_err(map_russh_error)?;
+            match from_auth_result(result) {
+                AuthStep::Failed(_) => continue,
+                step => return Ok(step),
+            }
+        }
+
+        let hash_alg = resolve_rsa_hash(handle, cached_rsa_hash, key.algorithm().is_rsa()).await;
+        let res = handle
+            .authenticate_publickey(&cfg.username, PrivateKeyWithHashAlg::new(key, hash_alg))
+            .await
+            .map_err(map_russh_error)?;
 
         match res {
             AuthResult::Success => return Ok(AuthStep::Success),
