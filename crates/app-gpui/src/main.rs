@@ -89,6 +89,7 @@ fn main() -> anyhow::Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
+            let mut notification_clicks = terminal::notifications::install(cx);
             let mut preferences = Preferences::load();
             preferences.language.activate();
             preferences.install_global_hotkey();
@@ -130,7 +131,14 @@ fn main() -> anyhow::Result<()> {
                         Err(err) => tracing::error!(target: "app_gpui", "failed to open OreoTerm window: {err}"),
                     }
                 }
-                if !opened { cx.update(|cx| cx.quit()); }
+                if !opened {
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                // A click can launch OreoTerm before restored PTYs have windows.
+                while let Some(id) = notification_clicks.recv().await {
+                    cx.update(|cx| terminal::notifications::reveal_session(id, cx));
+                }
             }).detach();
             cx.activate(true);
         });

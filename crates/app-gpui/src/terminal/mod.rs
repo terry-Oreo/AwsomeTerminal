@@ -5,6 +5,7 @@ pub(crate) mod host;
 mod layout;
 mod links;
 pub(crate) mod mcp;
+pub(crate) mod notifications;
 mod operations;
 pub(crate) mod restore;
 mod shell;
@@ -331,6 +332,15 @@ impl Workspace {
         tab.panes.get(tab.active)
     }
 
+    fn session_position(&self, id: uuid::Uuid) -> Option<(usize, usize)> {
+        self.tabs.iter().enumerate().find_map(|(index, tab)| {
+            tab.panes
+                .iter()
+                .position(|p| p.session.id == id)
+                .map(|pane| (index, pane))
+        })
+    }
+
     fn open_pane(
         &mut self,
         action: &Action,
@@ -400,19 +410,20 @@ impl Workspace {
         let owner = event_owner.clone();
         cx.spawn(async move |_, cx| {
             while let Some(event) = rx.recv().await {
-                let Some(this) = owner.borrow().clone() else { break };
+                let Some(this) = owner.borrow().clone() else {
+                    break;
+                };
                 let Ok(alive) = this.update(cx, |s, cx| {
-                    let Some((tab_idx, pane_idx)) = s.tabs.iter().enumerate().find_map(|(ti, tab)| {
-                        tab.panes
-                            .iter()
-                            .position(|p| p.id == id)
-                            .map(|pi| (ti, pi))
-                    }) else {
+                    let Some((tab_idx, pane_idx)) =
+                        s.tabs.iter().enumerate().find_map(|(ti, tab)| {
+                            tab.panes.iter().position(|p| p.id == id).map(|pi| (ti, pi))
+                        })
+                    else {
                         return false;
                     };
                     let was_remote = s.tabs[tab_idx].panes[pane_idx].active_remote().is_some();
                     s.tabs[tab_idx].panes[pane_idx].finish_submission();
-                    let mut notify_done: Option<(String, i32, std::time::Duration)> = None;
+                    let mut notify_done = None;
                     let mut auto_profile: Option<usize> = None;
                     let mut restore_profile: Option<usize> = None;
                     let profile_idx = s.tabs[tab_idx].profile.min(s.prefs.profiles.len() - 1);
@@ -421,8 +432,9 @@ impl Workspace {
                     {
                         match event {
                             Event::Title(t) => {
-                                let (cursor_line, topmost, delta) =
-                                    s.tabs[tab_idx].panes[pane_idx].session.title_position(marker);
+                                let (cursor_line, topmost, delta) = s.tabs[tab_idx].panes[pane_idx]
+                                    .session
+                                    .title_position(marker);
                                 let observed = {
                                     let p = &mut s.tabs[tab_idx].panes[pane_idx];
                                     p.shell.shift_lines(delta, topmost);
@@ -431,7 +443,11 @@ impl Workspace {
                                 match observed {
                                     Some(shell::ShellEvent::Cmd(cmd, after_output)) => {
                                         let p = &mut s.tabs[tab_idx].panes[pane_idx];
-                                        p.shell.mark_command(cursor_line, cmd.clone(), after_output);
+                                        p.shell.mark_command(
+                                            cursor_line,
+                                            cmd.clone(),
+                                            after_output,
+                                        );
                                         if p.remote.is_none()
                                             && let Some(parsed) = shell::parse_ssh_command(&cmd)
                                         {
@@ -448,7 +464,9 @@ impl Workspace {
                                             auto_profile = Some(
                                                 s.prefs
                                                     .matching_profile(Some(&host_name), None)
-                                                    .unwrap_or_else(|| s.prefs.remote_default_index()),
+                                                    .unwrap_or_else(|| {
+                                                        s.prefs.remote_default_index()
+                                                    }),
                                             );
                                         }
                                     }
@@ -499,9 +517,14 @@ impl Workspace {
                                             auto_profile = matched;
                                         }
                                     }
-                                    None if !t.starts_with("OreoTerm/") && !t.starts_with("MySftp/") => {
-                                        s.tabs[tab_idx].panes[pane_idx].title =
-                                            t.chars().filter(|c| !c.is_control()).take(80).collect();
+                                    None if !t.starts_with("OreoTerm/")
+                                        && !t.starts_with("MySftp/") =>
+                                    {
+                                        s.tabs[tab_idx].panes[pane_idx].title = t
+                                            .chars()
+                                            .filter(|c| !c.is_control())
+                                            .take(80)
+                                            .collect();
                                     }
                                     None => {}
                                 }
@@ -523,9 +546,11 @@ impl Workspace {
                             Event::ColorRequest(i, reply) => {
                                 let look = &s.prefs.profiles[profile_idx];
                                 let [_, r, g, b] = paint::palette_for(i, look).to_be_bytes();
-                                s.tabs[tab_idx].panes[pane_idx]
-                                    .session
-                                    .send(reply(Rgb { r, g, b }));
+                                s.tabs[tab_idx].panes[pane_idx].session.send(reply(Rgb {
+                                    r,
+                                    g,
+                                    b,
+                                }));
                             }
                             _ => {}
                         }
@@ -536,9 +561,17 @@ impl Workspace {
                         pane.mcp = None;
                         cx.notify();
                     }
-                    if tab_idx == s.active && pane_idx == s.tabs[tab_idx].active
+                    if tab_idx == s.active
+                        && pane_idx == s.tabs[tab_idx].active
                         && changed_host
-                        && matches!(s.tool, Some(tools::Tool::History | tools::Tool::PasteHistory | tools::Tool::PasteEdit))
+                        && matches!(
+                            s.tool,
+                            Some(
+                                tools::Tool::History
+                                    | tools::Tool::PasteHistory
+                                    | tools::Tool::PasteEdit
+                            )
+                        )
                     {
                         s.tool = None;
                         s.hits.clear();
@@ -556,13 +589,9 @@ impl Workspace {
                             cx.notify();
                         }
                     }
-                    if let Some((cmd, code, dur)) = notify_done {
-                        let msg = tf!("命令已完成 (退出码 {code} · {}s): {cmd}", "Command finished (exit {code} · {}s): {cmd}",
-                            dur.as_secs()
-                        );
-                        tracing::info!(target: "app_gpui::terminal", exit_code = code, secs = dur.as_secs(), "command finished: {cmd}");
-                        s.error = Some(msg.clone());
-                        send_macos_notification("OreoTerm", &msg);
+                    if let Some((code, dur)) = notify_done {
+                        let session = s.tabs[tab_idx].panes[pane_idx].session.id;
+                        notifications::command_finished(session, tab_idx, pane_idx, code, dur, cx);
                     }
                     if !s.show_files && tab_idx == s.active {
                         cx.notify();
@@ -2227,18 +2256,6 @@ fn resolve_ssh_remote(parsed: &shell::ParsedSsh, bridge: Option<&BackendBridge>)
         nickname: parsed.host.clone(),
         proxy_jump: parsed.proxy_jump.clone(),
     }
-}
-
-fn send_macos_notification(title: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
-        "display notification \"{}\" with title \"{}\"",
-        esc(body),
-        esc(title)
-    );
-    let _ = std::process::Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .spawn();
 }
 
 #[cfg(test)]

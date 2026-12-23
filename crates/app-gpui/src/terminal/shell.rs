@@ -304,8 +304,8 @@ pub struct ShellState {
     pub(super) local_records: Option<super::history::Records>,
     pub dirs: Vec<PathBuf>,
     pub prompts: Vec<PromptMark>,
-    pub cmd_started: Option<(Instant, String)>,
-    pub last_finished: Option<(String, i32, Duration)>,
+    pub(super) cmd_started: Option<Instant>,
+    pub last_finished: Option<(i32, Duration)>,
     pub busy: bool,
 }
 impl ShellState {
@@ -335,7 +335,7 @@ impl ShellState {
             self.busy = true;
             let cmd = text.trim();
             if !cmd.is_empty() && !cmd.contains("_ms_emit") {
-                self.cmd_started = Some((Instant::now(), cmd.to_owned()));
+                self.cmd_started = Some(Instant::now());
                 self.records.command(&text);
                 return Some(ShellEvent::Cmd(cmd.to_owned(), kind == "cmd-post"));
             }
@@ -357,10 +357,10 @@ impl ShellState {
             let cwd = PathBuf::from(&text);
             self.busy = false;
             self.status = Some(code);
-            if let Some((started, cmd)) = self.cmd_started.take() {
+            if let Some(started) = self.cmd_started.take() {
                 let elapsed = started.elapsed();
                 if elapsed >= Duration::from_secs(5) {
-                    self.last_finished = Some((cmd, code, elapsed));
+                    self.last_finished = Some((code, elapsed));
                 }
             }
             let is_remote = self
@@ -475,6 +475,23 @@ impl ShellState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_long_commands_produce_a_single_completion() {
+        let mut shell = ShellState::default();
+        shell.observe("OreoTerm/cmd/6c73");
+        shell.observe("OreoTerm/0/2f");
+        assert!(shell.last_finished.is_none());
+
+        shell.observe("OreoTerm/cmd/6c73");
+        shell.cmd_started = Some(Instant::now() - Duration::from_secs(5));
+        shell.observe("OreoTerm/7/2f");
+        let (code, duration) = shell.last_finished.take().unwrap();
+        assert_eq!(code, 7);
+        assert!(duration >= Duration::from_secs(5));
+        shell.observe("OreoTerm/0/2f");
+        assert!(shell.last_finished.is_none());
+    }
+
     #[test]
     fn command_directory_and_exit_status() {
         let mut s = ShellState::default();

@@ -40,6 +40,27 @@ void oreo_workspace_window(NSView *view) {
     if (!lastWorkspace || window.isKeyWindow) lastWorkspace = window;
 }
 
+static void showWorkspace(NSWindow *window) {
+    [NSApp unhideWithoutActivation];
+    if (window.miniaturized) [window deminiaturize:nil];
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+    [window makeKeyAndOrderFront:nil];
+}
+
+// A notification action may run while OreoTerm is hidden or minimized.
+// Defer AppKit callbacks until GPUI has released the window update borrow.
+void oreo_reveal_workspace(NSView *view) {
+    __weak NSWindow *target = view.window;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *window = target;
+        if (window && [workspaces containsObject:window]) showWorkspace(window);
+    });
+}
+
 static OSStatus toggleWorkspace(EventHandlerCallRef next, EventRef event, void *context) {
     (void)next;
     (void)context;
@@ -60,14 +81,7 @@ static OSStatus toggleWorkspace(EventHandlerCallRef next, EventRef event, void *
         if (restore && !restore.terminated) [restore activateWithOptions:0];
     } else {
         if (!NSApp.isActive) previous = NSWorkspace.sharedWorkspace.frontmostApplication;
-        [NSApp unhideWithoutActivation];
-        if (window.miniaturized) [window deminiaturize:nil];
-        if (@available(macOS 14.0, *)) {
-            [NSApp activate];
-        } else {
-            [NSApp activateIgnoringOtherApps:YES];
-        }
-        [window makeKeyAndOrderFront:nil];
+        showWorkspace(window);
     }
     return noErr;
 }

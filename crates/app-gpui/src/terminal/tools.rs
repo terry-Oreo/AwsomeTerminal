@@ -341,12 +341,7 @@ impl Workspace {
             return;
         }
         if let Some(target) = hit.target {
-            let Some((t, p)) = self.tabs.iter().enumerate().find_map(|(t, tab)| {
-                tab.panes
-                    .iter()
-                    .position(|p| p.session.id == target.session)
-                    .map(|p| (t, p))
-            }) else {
+            let Some((t, p)) = self.session_position(target.session) else {
                 self.refresh_tool(cx);
                 cx.notify();
                 return;

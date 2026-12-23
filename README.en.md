@@ -98,7 +98,9 @@ For a dedicated tunnel, configure a separate Host alias with `SessionType none` 
 
 Drag to select, double-click to select a word, or triple-click to select a line. Hold Shift while selecting/scrolling to override mouse reporting in Vim/tmux. Drag local files onto a local pane to insert shell-quoted paths, or onto an SSH pane to upload to the remote working directory. Inferred SSH sessions or an unknown directory require confirmation. Dropping onto the file browser uses its displayed directory.
 
-Local `zsh`, `bash`, and `fish` shells automatically emit OSC markers for current directory, command history, exit status, long-running command notifications (≥ 5s), and SSH host detection. When **Restore terminal sessions and window layout** is enabled in Settings, OreoTerm saves each terminal window’s bounds, tab names and order, split trees, and profiles in `workspace.json` and keeps detached PTY helper processes alive (in-memory replay buffer, up to 24 hours). Closing an individual pane still terminates its process.
+Local `zsh`, `bash` and `fish` shells emit OSC markers for the current directory, command history, exit status and SSH host detection. When a command runs for at least five seconds, OreoTerm sends a completion notification only if all its windows have lost focus. Launch `OreoTerm.app` and allow notifications in macOS. The notification shows the tab and pane numbers, duration and exit status, omitting the command text. Click the notification or **Show** to return to the original pane, even if you moved its tab to another window. Closed sessions are ignored.
+
+When **Restore terminal sessions and window layout** is enabled in Settings, OreoTerm saves each terminal window’s bounds, tab names and order, split trees, and profiles in `workspace.json` and keeps detached PTY helper processes alive (in-memory replay buffer, up to 24 hours). Closing an individual pane still terminates its process.
 
 See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plugin architecture proposal](docs/plugin-system.en.md). Third-party plugins are still in the design phase.
 
