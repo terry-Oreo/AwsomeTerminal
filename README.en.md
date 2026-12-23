@@ -35,6 +35,7 @@ The default uses the iTerm2 palette, Hack Nerd Font Mono at 12 pt, and a blinkin
 | ⌘U | Toggle transparency and restore the previous level |
 | ⌘T / ⌘W | New tab / close active pane or tab on the current page |
 | ⌘1 … ⌘9 | Select tab |
+| ⌘⇧[ / ⌘⇧] | Previous / next tab, wrapping within Terminal or File Transfer |
 | ⌘D / ⌘⇧D | Split active pane side by side / stack vertically (nested split tree with draggable dividers) |
 | ⌘↵ | Maximize or restore the active pane |
 | ⌘[ / ⌘] | Focus previous / next pane |

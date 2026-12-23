@@ -390,6 +390,11 @@ impl Workspace {
             }
             return;
         }
+        if m.platform && self.cycle_tab(ks, w, cx) {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         if self.search.is_some() && self.marked.is_empty() {
             match key {
                 "escape" => {
@@ -489,7 +494,7 @@ impl Workspace {
                     ";" => Action::Tool(super::tools::Tool::Complete),
                     "enter" => Action::Maximize,
                     "o" if m.shift => Action::RemoteFiles,
-                    "[" | "]" if !self.tabs.is_empty() => {
+                    "[" | "]" if !m.shift && !self.tabs.is_empty() => {
                         let tab = &mut self.tabs[self.active];
                         let len = tab.panes.len();
                         tab.active = (tab.active + if key == "]" { 1 } else { len - 1 }) % len;

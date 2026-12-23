@@ -590,7 +590,13 @@ impl Workspace {
                 .mt(px(10.))
                 .text_size(px(12.))
                 .text_color(theme::text_secondary())
-                .child(tr("⌘1–9 选择标签　⌘[ / ] 切换分屏　⌘+ / − / 0 调整字号")),
+                .child(tr("⌘1–9 选择标签　⌘⇧[ / ⌘⇧] 上一个 / 下一个标签")),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(theme::text_secondary())
+                .child(tr("⌘[ / ⌘] 切换分屏　⌘+ / − / 0 调整字号")),
         )
         .child(
             div()

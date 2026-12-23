@@ -156,7 +156,44 @@ fn take<T>(list: &mut Vec<T>, selected: &mut usize, index: usize) -> Option<T> {
     Some(item)
 }
 
+fn adjacent_tab(ks: &gpui::Keystroke, selected: usize, count: usize) -> Option<usize> {
+    let m = ks.modifiers;
+    if !m.platform || m.alt || m.control || selected >= count {
+        return None;
+    }
+    // macOS GPUI folds Shift into punctuation, reporting Cmd+{ or Cmd+}.
+    match (ks.key.as_str(), m.shift) {
+        ("[", true) | ("{", _) => Some(if selected == 0 { count - 1 } else { selected - 1 }),
+        ("]", true) | ("}", _) => Some((selected + 1) % count),
+        _ => None,
+    }
+}
+
 impl Workspace {
+    fn visible_tab_selection(&self) -> (usize, usize) {
+        if self.show_files {
+            (self.file_index, self.files.len())
+        } else {
+            (self.active, self.tabs.len())
+        }
+    }
+
+    pub(super) fn cycle_tab(
+        &mut self,
+        ks: &gpui::Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (selected, count) = self.visible_tab_selection();
+        let Some(next) = adjacent_tab(ks, selected, count) else {
+            return false;
+        };
+        if next != selected {
+            self.action(Action::Select(next), w, cx);
+        }
+        true
+    }
+
     fn tab_id(&self, i: usize) -> Option<TabId> {
         if self.show_files {
             Some(TabId::File(self.files.get(i)?.file.entity_id()))
@@ -446,11 +483,7 @@ impl Workspace {
             .min_w_0()
             .gap(px(4.))
             .overflow_x_scroll();
-        let (count, selected) = if self.show_files {
-            (self.files.len(), self.file_index)
-        } else {
-            (self.tabs.len(), self.active)
-        };
+        let (selected, count) = self.visible_tab_selection();
         for i in 0..count {
             let active = selected == i;
             if active && let Some(edit) = &self.rename {
@@ -657,6 +690,26 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bracket_shortcuts_cycle_tabs_without_stealing_pane_keys() {
+        let target = |key: &'static str, index, count| {
+            adjacent_tab(&gpui::Keystroke::parse(key).unwrap(), index, count)
+        };
+        for key in ["cmd-shift-[", "cmd-{"] {
+            assert_eq!(target(key, 2, 4), Some(1));
+            assert_eq!(target(key, 0, 12), Some(11));
+        }
+        for key in ["cmd-shift-]", "cmd-}"] {
+            assert_eq!(target(key, 2, 4), Some(3));
+            assert_eq!(target(key, 11, 12), Some(0));
+            assert_eq!(target(key, 0, 1), Some(0));
+            assert_eq!(target(key, 0, 0), None);
+        }
+        for key in ["cmd-[", "cmd-]", "shift-[", "}", "cmd-alt-{", "cmd-ctrl-}"] {
+            assert_eq!(target(key, 1, 3), None);
+        }
+    }
 
     #[test]
     fn drag_preserves_identity_of_active_tab_in_both_directions() {
