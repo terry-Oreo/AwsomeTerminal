@@ -1,5 +1,7 @@
 # OreoTerm and Cyberduck file transfer comparison
 
+**2026-12-23 update**  The comparison below is historical. Content comparison, two-way conflict choices, root-folder retries, parallel selection and streaming folder scans are available. See [Transfer behavior](../README.en.md#transfer-behavior).
+
 [简体中文](cyberduck-gap-analysis.md) | **English**
 
 Reviewed on 2026-12-20 against OreoTerm `3e2b8f0` and Cyberduck’s official desktop documentation. Covers the macOS transfer UI. Separate CLI features and Mountain Duck are outside the comparison. See the [usage guide](../README.en.md#file-transfer-tabs).

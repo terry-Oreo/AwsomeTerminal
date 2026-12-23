@@ -1,8 +1,8 @@
 use crate::i18n::tr;
 use async_trait::async_trait;
 use core_model::{
-    ArchiveFormat, Capabilities, ChecksumAlgo, CoreError, CoreResult, FileEntry, QuotaInfo,
-    ProtocolKind, RemotePath, S3SignatureVersion, SftpProfile, TransferOptions,
+    ArchiveFormat, Capabilities, ChecksumAlgo, CoreError, CoreResult, FileEntry, ProtocolKind,
+    QuotaInfo, RemotePath, S3SignatureVersion, SftpProfile, TransferOptions,
 };
 use core_pool::SftpPool;
 use core_proto::{
@@ -22,8 +22,8 @@ use core_vfs::{
 use proto_s3::{ResolvedS3Config, S3Credentials, connect_s3};
 use proto_sftp::{AuthCredentials, connect_sftp};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -128,7 +128,8 @@ impl InteractionHandler for GuiInteractionHandler {
             return Ok(choice);
         }
         let (reply, rx) = oneshot::channel();
-        self.tx.send(GuiInteractionRequest::Conflict { ctx, upload, reply })
+        self.tx
+            .send(GuiInteractionRequest::Conflict { ctx, upload, reply })
             .map_err(|_| CoreError::Cancelled)?;
         let (choice, all) = rx.await.map_err(|_| CoreError::Cancelled)?;
         if all || choice == ConflictResolution::Cancel {
@@ -176,13 +177,28 @@ struct Reservation<'a> {
 impl Downloads {
     fn reserve(&self, dest: &std::path::Path) -> CoreResult<Reservation<'_>> {
         let name = dest.display();
-        let parent = dest.parent().ok_or_else(|| CoreError::InvalidPath(name.to_string()))?;
-        let file = dest.file_name().ok_or_else(|| CoreError::InvalidPath(name.to_string()))?;
-        let key = PathBuf::from(parent.canonicalize()?.join(file).to_string_lossy().to_lowercase());
+        let parent = dest
+            .parent()
+            .ok_or_else(|| CoreError::InvalidPath(name.to_string()))?;
+        let file = dest
+            .file_name()
+            .ok_or_else(|| CoreError::InvalidPath(name.to_string()))?;
+        let key = PathBuf::from(
+            parent
+                .canonicalize()?
+                .join(file)
+                .to_string_lossy()
+                .to_lowercase(),
+        );
         let keys = [core_transfer::part_file_path(&key), key];
         let mut held = self.0.lock().unwrap();
-        if keys.iter().any(|k| held.iter().any(|v| v.starts_with(k) || k.starts_with(v))) {
-            return Err(CoreError::Other(tf!("另一个任务正在下载同名文件或目录 {name}", "A download is already using the name {name}"
+        if keys
+            .iter()
+            .any(|k| held.iter().any(|v| v.starts_with(k) || k.starts_with(v)))
+        {
+            return Err(CoreError::Other(tf!(
+                "另一个任务正在下载同名文件或目录 {name}",
+                "A download is already using the name {name}"
             )));
         }
         held.extend(keys.iter().cloned());
@@ -220,28 +236,49 @@ fn check_separate_paths(local: &std::path::Path, mounted: &std::path::Path) -> C
     let a = resolve(local)?;
     let b = resolve(mounted)?;
     if a.starts_with(&b) || b.starts_with(&a) {
-        return Err(CoreError::Other(tf!("本地路径与挂载卷路径重叠，请选择其他位置", "Local and mounted paths overlap. Choose another location.")));
+        return Err(CoreError::Other(tf!(
+            "本地路径与挂载卷路径重叠，请选择其他位置",
+            "Local and mounted paths overlap. Choose another location."
+        )));
     }
     Ok(())
 }
 
 enum ExternalTarget {
     Remote(String),
-    Mounted { root: PathBuf, device: u64, inode: u64 },
+    Mounted {
+        root: PathBuf,
+        device: u64,
+        inode: u64,
+    },
 }
 
 impl ExternalTarget {
     fn mounted(path: PathBuf) -> CoreResult<Self> {
         let root = path.canonicalize()?;
         let meta = root.metadata()?;
-        Ok(Self::Mounted { root, device: meta.dev(), inode: meta.ino() })
+        Ok(Self::Mounted {
+            root,
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
     }
 
     fn mounted_path(&self) -> CoreResult<Option<&PathBuf>> {
-        let Self::Mounted { root, device, inode } = self else { return Ok(None) };
+        let Self::Mounted {
+            root,
+            device,
+            inode,
+        } = self
+        else {
+            return Ok(None);
+        };
         let meta = root.metadata()?;
         if (meta.dev(), meta.ino()) != (*device, *inode) {
-            return Err(CoreError::Disconnected(tf!("挂载目录已改变，请重新选择。", "Mounted folder changed. Select it again.")));
+            return Err(CoreError::Disconnected(tf!(
+                "挂载目录已改变，请重新选择。",
+                "Mounted folder changed. Select it again."
+            )));
         }
         Ok(Some(root))
     }
@@ -263,7 +300,7 @@ pub struct BackendBridge {
     pub interaction_rx: Mutex<Option<mpsc::UnboundedReceiver<GuiInteractionRequest>>>,
     pub editors: Vec<LocalEditor>,
     downloads: Arc<Downloads>,
-    connections: Arc<Mutex<HashMap<Uuid, std::sync::Weak<BackendBridge>>>>,
+    connections: Arc<Mutex<HashMap<Uuid, Vec<std::sync::Weak<BackendBridge>>>>>,
     external: std::sync::OnceLock<ExternalTarget>,
     pub s3: std::sync::OnceLock<Arc<proto_s3::S3SessionHandle>>,
     active_session: Mutex<Option<(Option<SftpProfile>, Arc<dyn ProtocolSession>)>>,
@@ -283,7 +320,11 @@ impl BackendBridge {
         let db_path = default_db_path();
         let store = Arc::new(AppStore::open(&db_path)?);
         let (tx, rx) = mpsc::unbounded_channel();
-        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { protocol: ProtocolKind::Sftp, tx, conflict_lock: Default::default() });
+        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler {
+            protocol: ProtocolKind::Sftp,
+            tx,
+            conflict_lock: Default::default(),
+        });
         let pool = Arc::new(SftpPool::default());
         let manager = Arc::new(TransferManager::new(
             4,
@@ -291,10 +332,14 @@ impl BackendBridge {
             Arc::clone(&interaction),
         ));
         if let Ok(data) = std::fs::read(default_db_path().with_file_name("transfers.json"))
-            && let Ok((concurrency, upload_bps, download_bps, verify)) = serde_json::from_slice(&data)
+            && let Ok((concurrency, upload_bps, download_bps, verify)) =
+                serde_json::from_slice(&data)
         {
             let _ = manager.configure(core_transfer::manager::TransferLimits {
-                concurrency, upload_bps, download_bps, verify,
+                concurrency,
+                upload_bps,
+                download_bps,
+                verify,
             });
         }
         let editors = detect_local_editors();
@@ -321,12 +366,20 @@ impl BackendBridge {
     pub fn new_connection(&self, label: &str, profile: Option<&SftpProfile>) -> Arc<Self> {
         let protocol = profile.map(|p| p.protocol).unwrap_or_default();
         let (tx, rx) = mpsc::unbounded_channel();
-        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler { protocol, tx, conflict_lock: Default::default() });
+        let interaction: Arc<dyn InteractionHandler> = Arc::new(GuiInteractionHandler {
+            protocol,
+            tx,
+            conflict_lock: Default::default(),
+        });
         Arc::new(Self {
             rt: self.rt.clone(),
             store: self.store.clone(),
             _pool: self._pool.clone(),
-            manager: Arc::new(self.manager.for_connection(label, interaction.clone()).with_bookmark(profile.map(|p|p.id))),
+            manager: Arc::new(
+                self.manager
+                    .for_connection(label, interaction.clone())
+                    .with_bookmark(profile.map(|p| p.id)),
+            ),
             interaction,
             interaction_rx: Mutex::new(Some(rx)),
             editors: self.editors.clone(),
@@ -451,8 +504,14 @@ impl BackendBridge {
         cred_store.set_password(&key, secret.trim())
     }
 
-    pub fn check_mounted_paths(&self, local: &std::path::Path, remote: &RemotePath) -> CoreResult<()> {
-        if let Some(target) = self.external.get() && let Some(root) = target.mounted_path()? {
+    pub fn check_mounted_paths(
+        &self,
+        local: &std::path::Path,
+        remote: &RemotePath,
+    ) -> CoreResult<()> {
+        if let Some(target) = self.external.get()
+            && let Some(root) = target.mounted_path()?
+        {
             check_separate_paths(local, &root.join(remote.as_str().trim_start_matches('/')))?;
         }
         Ok(())
@@ -470,7 +529,12 @@ impl BackendBridge {
         })
     }
 
-    pub async fn connect_external(&self, name: String, mounted: Option<PathBuf>, root: &RemotePath) -> CoreResult<Vec<FileEntry>> {
+    pub async fn connect_external(
+        &self,
+        name: String,
+        mounted: Option<PathBuf>,
+        root: &RemotePath,
+    ) -> CoreResult<Vec<FileEntry>> {
         let target = match mounted {
             Some(path) => ExternalTarget::mounted(path)?,
             None => ExternalTarget::Remote(name),
@@ -480,7 +544,9 @@ impl BackendBridge {
             ExternalTarget::Remote(name) => proto_sftp::rclone::connect(name).await?,
         };
         let entries = session.list(root).await?;
-        self.external.set(target).map_err(|_| CoreError::Other("Already connected".into()))?;
+        self.external
+            .set(target)
+            .map_err(|_| CoreError::Other("Already connected".into()))?;
         *self.active_session.lock().unwrap() = Some((None, Arc::new(session)));
         Ok(entries)
     }
@@ -530,33 +596,65 @@ impl BackendBridge {
         let id = profile.id;
         *self.active_session.lock().unwrap() = Some((Some(profile), sess));
         let mut connections = self.connections.lock().unwrap();
-        connections.retain(|_, weak| weak.strong_count() > 0);
-        connections.insert(id, Arc::downgrade(self));
+        connections.retain(|_, entries| {
+            entries.retain(|weak| weak.strong_count() > 0);
+            !entries.is_empty()
+        });
+        connections
+            .entry(id)
+            .or_default()
+            .push(Arc::downgrade(self));
         Ok((initial_dir, entries))
     }
 
     pub fn retry_connection(&self, id: Uuid) -> Option<Arc<Self>> {
-        self.connections.lock().unwrap().get(&id)?.upgrade()
+        self.connections
+            .lock()
+            .unwrap()
+            .get(&id)?
+            .iter()
+            .rev()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|bridge| bridge.current_session().is_some_and(|s| s.is_alive()))
     }
 
     pub async fn retry_file(&self, record: core_model::TransferRecord) -> CoreResult<()> {
-        let (profile, session) = self.active_session.lock().unwrap().clone()
+        let (profile, session) = self
+            .active_session
+            .lock()
+            .unwrap()
+            .clone()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
-        if record.bookmark_id.is_none() || profile.map(|p| p.id) != record.bookmark_id || !record.local_path.is_absolute() {
-            return Err(CoreError::InvalidPath(record.local_path.display().to_string()));
+        if record.bookmark_id.is_none()
+            || profile.map(|p| p.id) != record.bookmark_id
+            || !record.local_path.is_absolute()
+        {
+            return Err(CoreError::InvalidPath(
+                record.local_path.display().to_string(),
+            ));
         }
-        let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Resume, ..Default::default() };
-        let cancel = CancellationToken::new();
-        match record.direction {
-            core_model::TransferDirection::Download => {
-                let _reservation = self.downloads.reserve(&record.local_path)?;
-                self.manager.download_file(session.as_ref(), &record.remote_path, &record.local_path, &opts, None, cancel).await?;
-            }
-            core_model::TransferDirection::Upload => {
-                self.manager.upload_file(session.as_ref(), &record.local_path, &record.remote_path, &opts, None, cancel).await?;
-            }
-            _ => return Err(CoreError::Unsupported("retry".into())),
-        }
+        self.check_mounted_paths(&record.local_path, &record.remote_path)?;
+        let direction = record.direction;
+        let _reservation = direction
+            .is_download()
+            .then(|| self.downloads.reserve(&record.local_path))
+            .transpose()?;
+        let job = self.manager.retry(record)?;
+        // A subtree may have changed while disconnected. Ask before replacing
+        // existing destinations, including previously completed files.
+        let opts = TransferOptions {
+            conflict_policy: if direction.is_directory() {
+                core_model::ConflictPolicy::Ask
+            } else {
+                core_model::ConflictPolicy::Resume
+            },
+            ..Default::default()
+        };
+        crate::conflicts::batch(
+            !direction.is_download(),
+            job.run(session.as_ref(), &opts, None),
+        )
+        .await?;
         Ok(())
     }
 
@@ -589,7 +687,9 @@ impl BackendBridge {
     }
 
     pub async fn move_entries(&self, entries: &[FileEntry], target: &RemotePath) -> CoreResult<()> {
-        let session = self.current_session().ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        let session = self
+            .current_session()
+            .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
         if !session.stat(target).await?.is_dir_or_link_to_dir() {
             return Err(CoreError::InvalidPath(target.to_string()));
         }
@@ -604,7 +704,9 @@ impl BackendBridge {
             }
         }
         for entry in entries {
-            session.rename(&entry.path, &target.join(&entry.name)).await?;
+            session
+                .rename(&entry.path, &target.join(&entry.name))
+                .await?;
         }
         Ok(())
     }
@@ -683,37 +785,53 @@ impl BackendBridge {
 
     pub fn download_folder() -> PathBuf {
         std::fs::read_to_string(default_db_path().with_file_name("downloads.txt"))
-            .map(PathBuf::from).ok().filter(|path| path.is_absolute())
-            .or_else(dirs::download_dir).unwrap_or_else(std::env::temp_dir)
+            .map(PathBuf::from)
+            .ok()
+            .filter(|path| path.is_absolute())
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(std::env::temp_dir)
     }
 
     pub fn set_download_folder(path: &std::path::Path) -> CoreResult<()> {
-        let value = path.to_str().filter(|_| path.is_absolute() && path.is_dir())
+        let value = path
+            .to_str()
+            .filter(|_| path.is_absolute() && path.is_dir())
             .ok_or_else(|| CoreError::InvalidPath(path.display().to_string()))?;
         std::fs::write(default_db_path().with_file_name("downloads.txt"), value)?;
         Ok(())
     }
 
     // Prepare each file synchronously so the complete selection is journaled
-    // before polling the first transfer. Directory walks queue one listing at a time.
-    pub fn download_to<'a>(&'a self, entry: &'a FileEntry, dest: PathBuf) -> impl Future<Output = CoreResult<PathBuf>> + 'a {
-        let valid = std::path::Path::new(&entry.name).file_name().and_then(|n| n.to_str()) == Some(&entry.name);
+    // before polling the first transfer. Each folder is represented by one durable root.
+    pub fn download_to<'a>(
+        &'a self,
+        entry: &'a FileEntry,
+        dest: PathBuf,
+    ) -> impl Future<Output = CoreResult<PathBuf>> + 'a {
+        let valid = std::path::Path::new(&entry.name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some(&entry.name);
         let cancel = CancellationToken::new();
-        let job = (valid && !entry.is_dir_or_link_to_dir())
-            .then(|| self.manager.queue_download(&dest, &entry.path, cancel.clone()));
-        async move {
-            if !valid {
-                return Err(CoreError::InvalidPath(entry.name.clone()));
+        let job = valid.then(|| {
+            if entry.is_dir_or_link_to_dir() {
+                self.manager.queue_download_dir(&dest, &entry.path, cancel)
+            } else {
+                self.manager.queue_download(&dest, &entry.path, cancel)
             }
-            let sess = self.current_session().ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+        });
+        async move {
+            let job = job.ok_or_else(|| CoreError::InvalidPath(entry.name.clone()))?;
+            let sess = self
+                .current_session()
+                .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
             self.check_mounted_paths(&dest, &entry.path)?;
             let _reservation = self.downloads.reserve(&dest)?;
-            let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
-            if let Some(job) = job {
-                return Ok(job.run(sess.as_ref(), &opts, None).await?.local_path);
-            }
-            self.manager.download_dir(sess.as_ref(), &entry.path, &dest, &opts, None, cancel).await?;
-            Ok(dest)
+            let opts = TransferOptions {
+                conflict_policy: core_model::ConflictPolicy::Ask,
+                ..Default::default()
+            };
+            Ok(job.run(sess.as_ref(), &opts, None).await?.local_path)
         }
     }
 
@@ -722,19 +840,27 @@ impl BackendBridge {
         local: PathBuf,
         remote_dir: &RemotePath,
     ) -> impl Future<Output = CoreResult<()>> + 'a {
-        let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "upload".into());
+        let name = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "upload".into());
         let remote = remote_dir.join(name);
         let cancel = CancellationToken::new();
-        let job = (!local.is_dir()).then(|| self.manager.queue_upload(&local, &remote, cancel.clone()));
+        let job = if local.is_dir() {
+            self.manager.queue_upload_dir(&local, &remote, cancel)
+        } else {
+            self.manager.queue_upload(&local, &remote, cancel)
+        };
         async move {
-            let sess = self.current_session().ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
+            let sess = self
+                .current_session()
+                .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
             self.check_mounted_paths(&local, &remote)?;
-            let opts = TransferOptions { conflict_policy: core_model::ConflictPolicy::Ask, ..Default::default() };
-            if let Some(job) = job {
-                job.run(sess.as_ref(), &opts, None).await?;
-            } else {
-                self.manager.upload_dir(sess.as_ref(), &local, &remote, &opts, None, cancel).await?;
-            }
+            let opts = TransferOptions {
+                conflict_policy: core_model::ConflictPolicy::Ask,
+                ..Default::default()
+            };
+            job.run(sess.as_ref(), &opts, None).await?;
             Ok(())
         }
     }
@@ -808,23 +934,26 @@ impl BackendBridge {
         let manager = Arc::clone(&self.manager);
         self.rt.spawn(async move {
             let status = watches_map.clone();
-            let result = run_editor_watch_loop(session_watch, sess_trait, manager, cancel, move |ev| {
-                if let Ok(mut guard) = watches_map.lock()
-                    && let Some((w, _)) = guard.get_mut(&id)
-                {
-                    w.status = match ev {
-                        EditorSyncEvent::Uploaded { bytes, .. } => {
-                            tf!("已回传 {bytes} B", "Uploaded {bytes} B")
-                        }
-                        EditorSyncEvent::RemoteConflict { .. } => {
-                            tr("远端有冲突，已跳过自动覆盖").to_string()
-                        }
-                        EditorSyncEvent::Error(e) => tf!("回传错误: {e}", "Upload failed: {e}"),
-                    };
-                }
-            })
-            .await;
-            if let Err(err) = result && let Some((watch, _)) = status.lock().unwrap().get_mut(&id) {
+            let result =
+                run_editor_watch_loop(session_watch, sess_trait, manager, cancel, move |ev| {
+                    if let Ok(mut guard) = watches_map.lock()
+                        && let Some((w, _)) = guard.get_mut(&id)
+                    {
+                        w.status = match ev {
+                            EditorSyncEvent::Uploaded { bytes, .. } => {
+                                tf!("已回传 {bytes} B", "Uploaded {bytes} B")
+                            }
+                            EditorSyncEvent::RemoteConflict { .. } => {
+                                tr("远端有冲突，已跳过自动覆盖").to_string()
+                            }
+                            EditorSyncEvent::Error(e) => tf!("回传错误: {e}", "Upload failed: {e}"),
+                        };
+                    }
+                })
+                .await;
+            if let Err(err) = result
+                && let Some((watch, _)) = status.lock().unwrap().get_mut(&id)
+            {
                 watch.status = tf!("自动回传已停止: {err}", "Auto-upload stopped: {err}");
             }
         });
@@ -880,7 +1009,9 @@ impl BackendBridge {
 
     pub async fn unmount_folder(&self, id: Uuid) -> CoreResult<()> {
         let mount = self.mounts.lock().unwrap().remove(&id);
-        if let Some(mut m) = mount && let Err(err) = m.try_unmount().await {
+        if let Some(mut m) = mount
+            && let Err(err) = m.try_unmount().await
+        {
             self.mounts.lock().unwrap().insert(id, m);
             return Err(err);
         }
@@ -918,7 +1049,9 @@ impl BackendBridge {
             .current_session()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
         if !sess.capabilities().contains(Capabilities::REMOTE_EXEC) {
-            return Err(CoreError::Unsupported(tr("当前协议不支持远端 SSH 终端").into()));
+            return Err(CoreError::Unsupported(
+                tr("当前协议不支持远端 SSH 终端").into(),
+            ));
         }
         Ok(sess.open_terminal_args(dir))
     }
@@ -983,7 +1116,10 @@ mod tests {
         let mount = tmp.path().join("volume");
         std::fs::create_dir(&mount).unwrap();
         let target = ExternalTarget::mounted(mount.clone()).unwrap();
-        assert_eq!(target.mounted_path().unwrap(), Some(&mount.canonicalize().unwrap()));
+        assert_eq!(
+            target.mounted_path().unwrap(),
+            Some(&mount.canonicalize().unwrap())
+        );
         std::fs::rename(&mount, tmp.path().join("old")).unwrap();
         std::fs::create_dir(&mount).unwrap();
         assert!(target.mounted_path().is_err());
@@ -1011,9 +1147,17 @@ mod tests {
         let base = std::env::temp_dir();
         let first = downloads.reserve(&base.join("Export.csv")).unwrap();
         assert!(downloads.reserve(&base.join("export.csv")).is_err());
-        assert!(downloads.reserve(&base.join("Export.csv.mysftp.part")).is_err());
+        assert!(
+            downloads
+                .reserve(&base.join("Export.csv.mysftp.part"))
+                .is_err()
+        );
         assert!(downloads.reserve(&base.join("other.csv")).is_ok());
-        assert!(downloads.reserve(&std::env::current_dir().unwrap().join("export.csv")).is_ok());
+        assert!(
+            downloads
+                .reserve(&std::env::current_dir().unwrap().join("export.csv"))
+                .is_ok()
+        );
         drop(first);
         assert!(downloads.reserve(&base.join("Export.csv")).is_ok());
     }

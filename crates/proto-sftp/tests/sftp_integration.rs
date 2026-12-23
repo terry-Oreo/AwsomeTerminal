@@ -70,11 +70,18 @@ async fn publickey_only_cannot_fall_back_to_a_valid_password() {
     std::fs::write(&file, wrong.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
     profile.identity_file = Some(file);
     profile.set_ssh_key_only(true);
-    let creds = AuthCredentials { password: Some("secret123".into()), passphrase: None };
+    let creds = AuthCredentials {
+        password: Some("secret123".into()),
+        passphrase: None,
+    };
     let result = connect_sftp(&profile, &creds, Arc::new(NonInteractiveHandler::tofu())).await;
     assert!(matches!(result, Err(CoreError::AuthFailed(_))));
     profile.set_ssh_key_only(false);
-    assert!(connect_sftp(&profile, &creds, Arc::new(NonInteractiveHandler::tofu())).await.is_ok());
+    assert!(
+        connect_sftp(&profile, &creds, Arc::new(NonInteractiveHandler::tofu()))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -124,7 +131,11 @@ async fn auth_keyboard_interactive_and_partial_mfa_chain() {
     let key = generate_test_ed25519_key(99);
     let tmp = TempDir::new().unwrap();
     let key_path = tmp.path().join("id_mfa");
-    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    std::fs::write(
+        &key_path,
+        key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
 
     // 1. Pure keyboard-interactive 2FA
     let mut cfg1 = MockServerConfig::default();
@@ -173,16 +184,11 @@ async fn known_hosts_tofu_and_mitm_key_change_detection() {
     };
 
     // Strict handler rejects unknown host key
-    let strict_err = match connect_sftp(
-        &profile,
-        &creds,
-        Arc::new(NonInteractiveHandler::strict()),
-    )
-    .await
-    {
-        Ok(_) => panic!("strict should reject unknown key"),
-        Err(e) => e,
-    };
+    let strict_err =
+        match connect_sftp(&profile, &creds, Arc::new(NonInteractiveHandler::strict())).await {
+            Ok(_) => panic!("strict should reject unknown key"),
+            Err(e) => e,
+        };
     assert!(matches!(strict_err, CoreError::HostKeyRejected(_)));
 
     // TOFU saves host key to known_hosts
@@ -208,11 +214,11 @@ async fn known_hosts_tofu_and_mitm_key_change_detection() {
     let mut p_mitm = base_profile(&srv2, &kh_dir);
     p_mitm.known_hosts_path = Some(kh_path);
 
-    let mitm_err = match connect_sftp(&p_mitm, &creds, Arc::new(NonInteractiveHandler::tofu())).await
-    {
-        Ok(_) => panic!("MITM key change must be rejected by TOFU"),
-        Err(e) => e,
-    };
+    let mitm_err =
+        match connect_sftp(&p_mitm, &creds, Arc::new(NonInteractiveHandler::tofu())).await {
+            Ok(_) => panic!("MITM key change must be rejected by TOFU"),
+            Err(e) => e,
+        };
     assert!(
         matches!(mitm_err, CoreError::HostKeyChanged { .. })
             || matches!(mitm_err, CoreError::HostKeyRejected(_)),
@@ -225,7 +231,11 @@ async fn proxy_jump_and_proxy_command_and_ssh_config() {
     let key = generate_test_ed25519_key(55);
     let tmp = TempDir::new().unwrap();
     let key_path = tmp.path().join("id_jump");
-    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    std::fs::write(
+        &key_path,
+        key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
 
     let mut bastion_cfg = MockServerConfig::default();
     bastion_cfg.username = "bastion".into();
@@ -283,14 +293,25 @@ async fn proxy_jump_and_proxy_command_and_ssh_config() {
     let config = std::fs::read_to_string(path).unwrap();
     let config = format!(
         "Host edge\n HostName {}\n IdentityFile {}\n IdentitiesOnly yes\n{}",
-        edge.host(), key_path.display(),
-        config.replace("ProxyJump jump-box", &format!(
-            "ProxyJump bastion@edge:{},jump-box:{}", edge.port(), bastion.port()
-        ))
+        edge.host(),
+        key_path.display(),
+        config.replace(
+            "ProxyJump jump-box",
+            &format!(
+                "ProxyJump bastion@edge:{},jump-box:{}",
+                edge.port(),
+                bastion.port()
+            )
+        )
     );
     std::fs::write(path, &config).unwrap();
-    let double = connect_sftp(&profile, &AuthCredentials::default(), Arc::new(NonInteractiveHandler::tofu()))
-        .await.expect("two hops");
+    let double = connect_sftp(
+        &profile,
+        &AuthCredentials::default(),
+        Arc::new(NonInteractiveHandler::tofu()),
+    )
+    .await
+    .expect("two hops");
     assert!(double.exists(&home.join("via_jump.txt")).await.unwrap());
 
     let args = double.open_terminal_args(&home);
@@ -304,13 +325,31 @@ async fn proxy_jump_and_proxy_command_and_ssh_config() {
         let guard = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let closed = guard.local_addr().unwrap().port();
         drop(guard);
-        std::fs::write(path, config.replace(&format!(":{port}"), &format!(":{closed}"))).unwrap();
-        assert!(connect_sftp(&profile, &AuthCredentials::default(), Arc::new(NonInteractiveHandler::tofu()))
-            .await.is_err());
+        std::fs::write(
+            path,
+            config.replace(&format!(":{port}"), &format!(":{closed}")),
+        )
+        .unwrap();
+        assert!(
+            connect_sftp(
+                &profile,
+                &AuthCredentials::default(),
+                Arc::new(NonInteractiveHandler::tofu())
+            )
+            .await
+            .is_err()
+        );
     }
     std::fs::write(path, config.replace(",jump-box", ",,jump-box")).unwrap();
-    assert!(connect_sftp(&profile, &AuthCredentials::default(), Arc::new(NonInteractiveHandler::tofu()))
-        .await.is_err());
+    assert!(
+        connect_sftp(
+            &profile,
+            &AuthCredentials::default(),
+            Arc::new(NonInteractiveHandler::tofu())
+        )
+        .await
+        .is_err()
+    );
 
     // Also test ProxyCommand using /usr/bin/nc
     let mut pc_profile = base_profile(&target, &tmp);
@@ -341,7 +380,12 @@ async fn full_sftp_operations_and_remote_exec_features() {
         .expect("connect");
 
     let caps = sess.capabilities();
-    assert!(caps.contains(Capabilities::LIST | Capabilities::POSIX_RENAME | Capabilities::HARDLINK | Capabilities::QUOTA));
+    assert!(caps.contains(
+        Capabilities::LIST
+            | Capabilities::POSIX_RENAME
+            | Capabilities::HARDLINK
+            | Capabilities::QUOTA
+    ));
 
     let root = sess.home_dir().await.unwrap();
     assert_eq!(sess.canonicalize(&root.join(".")).await.unwrap(), root);
@@ -366,7 +410,10 @@ async fn full_sftp_operations_and_remote_exec_features() {
     let link_to_dir = list_dir.join("dir_link");
     sess.symlink(&link_to_dir, "../a").await.unwrap();
     assert_eq!(sess.readlink(&link_to_dir).await.unwrap(), "../a");
-    assert_eq!(sess.lstat(&link_to_dir).await.unwrap().kind, FileKind::Symlink);
+    assert_eq!(
+        sess.lstat(&link_to_dir).await.unwrap().kind,
+        FileKind::Symlink
+    );
 
     let mut rx = sess.list_stream(&list_dir, 5).await.unwrap();
     let mut batches = 0usize;
@@ -388,12 +435,18 @@ async fn full_sftp_operations_and_remote_exec_features() {
     std::fs::write(srv.root().join("new.txt"), b"old_target").unwrap();
     sess.rename(&r_old, &r_new).await.unwrap();
     assert!(!sess.exists(&r_old).await.unwrap());
-    assert_eq!(std::fs::read(srv.root().join("new.txt")).unwrap(), b"from_old");
+    assert_eq!(
+        std::fs::read(srv.root().join("new.txt")).unwrap(),
+        b"from_old"
+    );
 
     // hardlink
     let hl = root.join("new_hardlink.txt");
     sess.hardlink(&r_new, &hl).await.unwrap();
-    assert_eq!(std::fs::read(srv.root().join("new_hardlink.txt")).unwrap(), b"from_old");
+    assert_eq!(
+        std::fs::read(srv.root().join("new_hardlink.txt")).unwrap(),
+        b"from_old"
+    );
 
     // chmod recursive with files_only
     sess.chmod(
@@ -428,7 +481,10 @@ async fn full_sftp_operations_and_remote_exec_features() {
     // server_copy, compress, uncompress, checksum
     let cp_dst = root.join("copied.txt");
     sess.server_copy(&r_new, &cp_dst, false).await.unwrap();
-    assert_eq!(std::fs::read(srv.root().join("copied.txt")).unwrap(), b"from_old");
+    assert_eq!(
+        std::fs::read(srv.root().join("copied.txt")).unwrap(),
+        b"from_old"
+    );
 
     let expected_sha = sha256_bytes(b"from_old");
     assert_eq!(
@@ -437,9 +493,13 @@ async fn full_sftp_operations_and_remote_exec_features() {
     );
 
     let archive = root.join("bundle.tar.gz");
-    sess.compress(&[r_new.clone(), cp_dst.clone()], &archive, ArchiveFormat::TarGz)
-        .await
-        .unwrap();
+    sess.compress(
+        &[r_new.clone(), cp_dst.clone()],
+        &archive,
+        ArchiveFormat::TarGz,
+    )
+    .await
+    .unwrap();
     let extract_dir = root.join("extracted");
     sess.uncompress(&archive, &extract_dir).await.unwrap();
     assert!(sess.exists(&extract_dir.join("new.txt")).await.unwrap());
@@ -462,7 +522,10 @@ async fn full_sftp_operations_and_remote_exec_features() {
     // exec_command & open_terminal_args
     let exec_out = sess.exec_command("echo mysftp_ok").await.unwrap();
     assert_eq!(exec_out.exit_code, Some(0));
-    assert_eq!(String::from_utf8_lossy(&exec_out.stdout).trim(), "mysftp_ok");
+    assert_eq!(
+        String::from_utf8_lossy(&exec_out.stdout).trim(),
+        "mysftp_ok"
+    );
     let term_args = sess.open_terminal_args(&root);
     assert!(term_args.iter().any(|a| a.contains("exec $SHELL -l")));
 
@@ -518,7 +581,10 @@ async fn transfer_round_trip() {
         .await
         .unwrap();
     assert_eq!(up_bytes, payload.len() as u64);
-    assert_eq!(up_metrics.snapshot().bytes_transferred, payload.len() as u64);
+    assert_eq!(
+        up_metrics.snapshot().bytes_transferred,
+        payload.len() as u64
+    );
 
     let dst_local = tmp.path().join("download_4mb.bin");
     let dl_metrics = Arc::new(TransferMetrics::new(payload.len() as u64));
@@ -576,7 +642,10 @@ async fn openssh_loopback_round_trip() {
     let mut from_files = session.open_terminal_args(&root);
     assert!(from_files.pop().unwrap().starts_with("cd "));
     for args in [proto_sftp::ssh_config::terminal_args(&p, None), from_files] {
-        assert!(args.iter().any(|s| s == "-oPreferredAuthentications=publickey"));
+        assert!(
+            args.iter()
+                .any(|s| s == "-oPreferredAuthentications=publickey")
+        );
         let result = std::process::Command::new("/usr/bin/ssh")
             .args(args)
             .arg("printf jump-ok")
@@ -612,7 +681,11 @@ async fn measure_sftp_memory() {
             .args(["-p", &std::process::id().to_string(), "-o", "rss="])
             .output()
             .unwrap();
-        std::str::from_utf8(&sample.stdout).unwrap().trim().parse().unwrap()
+        std::str::from_utf8(&sample.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
     }
     for round in 1..=3 {
         let idle = rss_kib();

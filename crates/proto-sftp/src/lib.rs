@@ -1,8 +1,8 @@
-pub mod rclone;
 pub mod auth;
 pub mod error_map;
 pub mod key_loader;
 pub mod known_hosts;
+pub mod rclone;
 pub mod remote_ops;
 pub mod session;
 pub mod ssh_config;

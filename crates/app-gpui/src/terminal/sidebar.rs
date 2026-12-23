@@ -1,6 +1,5 @@
 //! A single SSH launcher for both workspace pages. The bookmark popup owns edits.
 use super::*;
-use crate::app::tiny_btn;
 use core_model::SftpProfile;
 
 pub(super) const WIDTH: f32 = 252.;
@@ -24,8 +23,15 @@ impl Hosts {
     fn read(bridge: &BackendBridge) -> Self {
         let catalog = bridge.store.bookmark_groups().unwrap_or_default();
         let mut saved = std::collections::HashMap::<_, Vec<_>>::new();
-        for profile in bridge.list_bookmarks().into_iter().filter(|p| p.protocol == core_model::ProtocolKind::Sftp) {
-            saved.entry(catalog.members.get(&profile.id).copied()).or_default().push(profile);
+        for profile in bridge
+            .list_bookmarks()
+            .into_iter()
+            .filter(|p| p.protocol == core_model::ProtocolKind::Sftp)
+        {
+            saved
+                .entry(catalog.members.get(&profile.id).copied())
+                .or_default()
+                .push(profile);
         }
         let aliases = bridge.discover_ssh_config_hosts().into_iter().map(|host| {
             let mut p = SftpProfile::new(host.alias);
@@ -34,13 +40,17 @@ impl Hosts {
             p
         });
         let mut hosts = Self::default();
-        for (id,name) in catalog.names {
+        for (id, name) in catalog.names {
             if let Some(items) = saved.remove(&Some(id)) {
                 hosts.extend(&format!("SFTP  /  {name}"), items.into_iter());
             }
         }
         if hosts.rows.is_empty() || saved.contains_key(&None) {
-            let label = if hosts.rows.is_empty() { "SFTP" } else { tr("未分组") };
+            let label = if hosts.rows.is_empty() {
+                "SFTP"
+            } else {
+                tr("未分组")
+            };
             hosts.extend(label, saved.remove(&None).unwrap_or_default().into_iter());
         }
         hosts.extend("~/.ssh/config", aliases);
@@ -69,7 +79,8 @@ impl Hosts {
                 profile: p,
             }
         }));
-        self.rows[start] = Row::Section(format!("{section}  ·  {}", self.rows.len() - start - 1).into());
+        self.rows[start] =
+            Row::Section(format!("{section}  ·  {}", self.rows.len() - start - 1).into());
     }
 
     fn is_empty(&self) -> bool {
@@ -77,7 +88,13 @@ impl Hosts {
     }
 
     // A fast scroll may replace the row under a stationary pointer between presses.
-    fn press(&mut self, index: usize, clicks: usize, button: Option<bool>, files: bool) -> Option<bool> {
+    fn press(
+        &mut self,
+        index: usize,
+        clicks: usize,
+        button: Option<bool>,
+        files: bool,
+    ) -> Option<bool> {
         let previous = self.pressed.take();
         if button.is_none() {
             if clicks == 1 {
@@ -130,6 +147,7 @@ impl Workspace {
             None => file.manage_ssh(cx),
         });
         self.search = None;
+        self.global_search = None;
         self.tool = None;
         self.show_files = true;
         self.focus_page(w, cx);
@@ -143,9 +161,19 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(hosts) = &mut self.ssh_sidebar else { return; };
-        let Some(files) = hosts.press(index, clicks, button, self.show_files) else { return; };
-        let Some(profile) = self.ssh_sidebar.as_ref().and_then(|hosts| hosts.profile(index)) else { return; };
+        let Some(hosts) = &mut self.ssh_sidebar else {
+            return;
+        };
+        let Some(files) = hosts.press(index, clicks, button, self.show_files) else {
+            return;
+        };
+        let Some(profile) = self
+            .ssh_sidebar
+            .as_ref()
+            .and_then(|hosts| hosts.profile(index))
+        else {
+            return;
+        };
         if files {
             self.open_files(Some(profile.clone()), w, cx);
         } else {
@@ -153,13 +181,9 @@ impl Workspace {
                 .default_path
                 .as_deref()
                 .filter(|d| d.starts_with('/'))
-                .unwrap_or("/");
+                .map(PathBuf::from);
             self.action(
-                Action::Ssh(
-                    terminal_args(profile),
-                    Arc::new(profile.clone()),
-                    cwd.into(),
-                ),
+                Action::Ssh(terminal_args(profile), Arc::new(profile.clone()), cwd, None),
                 w,
                 cx,
             );
@@ -167,23 +191,55 @@ impl Workspace {
     }
 
     fn host_row(index: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        // GPUI stores hover state by element ID and notifies on enter/leave.
+        // Keep section and host rows the same height for the virtual list.
         let line = div()
             .id(("ssh-row", index))
-            .h(px(48.))
+            .h(px(52.))
             .w_full()
             .flex()
             .flex_col()
-            .justify_center()
-            .px(px(6.));
+            .px(px(8.));
+        let action = |id: &'static str, title: &'static str, icon: Option<Icon>| {
+            div()
+                .id((id, index))
+                .group("host-action")
+                .h(px(23.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .tooltip(hint(title))
+                .text_size(px(12.))
+                .text_color(theme::text_muted())
+                .hover(|d| d.bg(theme::bg_base()).text_color(theme::accent_cyan()))
+                .when_some(icon, |d, icon| {
+                    d.w(px(23.)).child(
+                        icon.view(15.)
+                            .text_color(theme::text_muted())
+                            .group_hover("host-action", |i| i.text_color(theme::accent_cyan())),
+                    )
+                })
+                .when(icon.is_none(), |d| d.px(px(5.)).child(title))
+        };
         match row {
             Row::Section(label) => line
+                .justify_end()
+                .pb(px(8.))
                 .truncate()
-                .text_size(px(11.))
-                .text_color(theme::accent_cyan())
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_muted())
                 .child(label.clone()),
             Row::Host { title, address, .. } => line
-                .rounded(px(6.))
+                .justify_center()
+                .rounded(px(7.))
+                .tooltip(hint(if title == address {
+                    title.to_string()
+                } else {
+                    format!("{title}\n{address}")
+                }))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -196,30 +252,53 @@ impl Workspace {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.))
-                        .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                        .child(tiny_btn(
-                            ("term", index),
-                            "SSH",
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(title.clone()),
+                        )
+                        .child(action("term", "SSH", Some(Icon::Terminal)).on_mouse_down(
+                            MouseButton::Left,
                             cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
                                 s.launch_host(index, e.click_count, Some(false), w, cx)
                             }),
                         ))
-                        .child(tiny_btn(
-                            ("files", index),
-                            "SFTP",
+                        .child(action("tmux", "tmux", None).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _: &gpui::MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
+                                if let Some(p) = s
+                                    .ssh_sidebar
+                                    .as_ref()
+                                    .and_then(|h| h.profile(index))
+                                    .cloned()
+                                {
+                                    s.tmux_panel(Some(p), w, cx);
+                                }
+                            }),
+                        ))
+                        .child(action("files", "SFTP", Some(Icon::Folder)).on_mouse_down(
+                            MouseButton::Left,
                             cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
                                 s.launch_host(index, e.click_count, Some(true), w, cx)
                             }),
                         )),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .truncate()
-                        .text_color(theme::text_secondary())
-                        .child(address.clone()),
-                ),
+                .when(title != address, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .truncate()
+                            .text_color(theme::text_muted())
+                            .child(address.clone()),
+                    )
+                }),
         }
     }
 
@@ -244,7 +323,8 @@ impl Workspace {
         .min_h_0();
         let toolbar_icon = |id: &'static str, icon: Icon, tip: &'static str| {
             div()
-                .id(id).group("sidebar-tool")
+                .id(id)
+                .group("sidebar-tool")
                 .size(px(26.))
                 .flex_none()
                 .rounded(px(6.))
@@ -256,61 +336,163 @@ impl Workspace {
                 .text_color(theme::text_secondary())
                 .hover(|d| d.bg(theme::bg_hover()).text_color(theme::accent_cyan()))
                 .active(|d| d.bg(theme::bg_selected()))
-                .child(icon.view(15.).group_hover("sidebar-tool", |i| i.text_color(theme::accent_cyan())))
+                .child(
+                    icon.view(15.)
+                        .group_hover("sidebar-tool", |i| i.text_color(theme::accent_cyan())),
+                )
         };
-        let empty = hosts.is_empty();
-        let (icon, target) = if self.show_files {
-            (Icon::Folder, tr("双击打开 SFTP"))
-        } else {
-            (Icon::Terminal, tr("双击打开 SSH"))
-        };
-        div()
-            .w(px(WIDTH)).flex_none().flex().flex_col()
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .h(px(44.))
+            .flex_none()
+            .px(px(10.))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex_1()
+                    .ml(px(4.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(tf!("SSH 主机", "SSH Hosts")),
+            )
+            .child(
+                div()
+                    .id("ssh-manage")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(26.))
+                    .px(px(7.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(theme::accent_cyan())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::bg_selected()))
+                    .active(|d| d.opacity(0.8))
+                    .child(Icon::Bookmark.view(14.).text_color(theme::accent_cyan()))
+                    .child(tr("管理连接"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, w, cx| s.open_files(None, w, cx)),
+                    ),
+            )
+            .child(
+                toolbar_icon("ssh-refresh", Icon::Refresh, tr("刷新")).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| s.load_hosts(cx)),
+                ),
+            )
+            .child(
+                toolbar_icon("ssh-close", Icon::Close, tr("关闭")).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, w, cx| s.action(Action::Sidebar, w, cx)),
+                ),
+            );
+        let sidebar = div()
+            .w(px(WIDTH))
+            .flex_none()
+            .flex()
+            .flex_col()
             .bg(theme::bg_sidebar())
-            .when(self.prefs.ssh_sidebar_right, |d|d.border_l_1())
-            .when(!self.prefs.ssh_sidebar_right, |d|d.border_r_1())
+            .when(self.prefs.ssh_sidebar_right, |d| d.border_l_1())
+            .when(!self.prefs.ssh_sidebar_right, |d| d.border_r_1())
             .border_color(theme::border())
             .text_size(px(13.))
-            .child(
-                div().flex().items_center().gap(px(4.)).h(px(40.)).flex_none()
-                    .px(px(10.)).border_b_1().border_color(theme::border())
-                    .child(Icon::Server.view(15.).text_color(theme::accent_cyan()))
-                    .child(div().flex_1().ml(px(3.)).font_weight(gpui::FontWeight::SEMIBOLD).child("SSH"))
-                    .child(div().id("ssh-manage").flex().items_center().gap(px(5.)).h(px(26.)).px(px(7.))
-                        .rounded(px(6.)).text_size(px(12.)).text_color(theme::accent_cyan())
-                        .cursor_pointer().hover(|d| d.bg(theme::bg_selected())).active(|d| d.opacity(0.8))
-                        .child(Icon::Bookmark.view(14.).text_color(theme::accent_cyan())).child(tr("管理连接"))
-                        .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|s.open_files(None,w,cx))))
-                    .child(toolbar_icon("ssh-refresh",Icon::Refresh,tr("刷新"))
-                        .on_mouse_down(MouseButton::Left,cx.listener(|s,_,_,cx|s.load_hosts(cx))))
-                    .child(toolbar_icon("ssh-close",Icon::Close,tr("关闭 SSH 侧栏 · ⌥⌘S"))
-                        .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|s.action(Action::Sidebar,w,cx))))
+            .child(header);
+        if hosts.is_empty() {
+            return sidebar.child(Self::empty_host_list(cx));
+        }
+        let (icon, target, height) = if self.show_files {
+            (Icon::Folder, tr("双击打开 SFTP"), 28.)
+        } else {
+            (
+                Icon::Terminal,
+                tr("双击打开 SSH"),
+                self.prefs.status.height(),
             )
-            .when(empty, |d|d.child(
-                div().mx(px(12.)).mt(px(16.)).p(px(14.)).rounded(px(10.))
-                    .border_1().border_color(theme::border()).bg(theme::bg_surface())
-                    .flex().flex_col().gap(px(10.))
-                    .child(div().flex().items_center().gap(px(8.))
-                        .child(Icon::Terminal.view(17.).text_color(theme::accent_cyan()))
-                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(tr("添加第一台主机"))))
-                    .child(div().text_size(px(12.)).line_height(px(18.)).text_color(theme::text_secondary())
-                        .child(tr("一个书签可用于 SSH 和 SFTP。也可以在 ~/.ssh/config 添加别名后刷新。")))
-                    .child(div().id("ssh-first-bookmark").flex().items_center().justify_center().h(px(30.))
-                        .rounded(px(6.)).gap(px(5.)).text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::bg_base()).bg(theme::accent_cyan()).cursor_pointer()
-                        .hover(|b|b.opacity(0.9)).active(|b|b.opacity(0.75))
-                        .child(Icon::Plus.view(15.).text_color(theme::bg_base())).child(tr("新建主机书签"))
-                        .on_click(cx.listener(|s,_,w,cx|{
-                            s.open_files(None,w,cx);
-                            if let Some(tab)=s.files.get(s.file_index) {
-                                tab.file.update(cx,|app,cx|app.new_ssh_bookmark(w,cx));
-                            }
-                        })))
-            ))
-            .when(!empty, |d|d.child(div().flex().flex_col().flex_1().min_h_0().px(px(6.)).child(items))
-                .child(div().h(px(28.)).flex_none().px(px(12.)).flex().items_center().gap(px(6.))
-                    .border_t_1().border_color(theme::border()).text_size(px(11.5)).text_color(theme::text_secondary())
-                    .child(icon.view(14.).text_color(theme::accent_cyan())).child(target)))
+        };
+        sidebar
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(6.))
+                    .child(items),
+            )
+            .child(
+                div()
+                    .h(px(height))
+                    .flex_none()
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .text_size(px(12.))
+                    .text_color(theme::text_secondary())
+                    .child(icon.view(14.))
+                    .child(target),
+            )
+    }
+
+    fn empty_host_list(cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let add = div()
+            .id("ssh-first-bookmark")
+            .flex()
+            .items_center()
+            .justify_center()
+            .mt(px(6.))
+            .px(px(12.))
+            .h(px(30.))
+            .rounded(px(7.))
+            .gap(px(5.))
+            .text_size(px(13.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(theme::on_accent())
+            .bg(theme::accent_cyan())
+            .cursor_pointer()
+            .hover(|b| b.opacity(0.9))
+            .active(|b| b.opacity(0.75))
+            .child(Icon::Plus.view(15.).text_color(theme::on_accent()))
+            .child(tr("新建主机书签"))
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.open_files(None, w, cx);
+                if let Some(tab) = s.files.get(s.file_index) {
+                    tab.file.update(cx, |app, cx| app.new_ssh_bookmark(w, cx));
+                }
+            }));
+        div()
+            .mx(px(24.))
+            .flex_1()
+            .pb(px(44.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .child(Icon::Server.view(32.).text_color(theme::text_muted()))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(tr("添加第一台主机")),
+            )
+            .child(
+                div()
+                    .text_center()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(theme::text_secondary())
+                    .child(tr(
+                        "一个书签可用于 SSH 和 SFTP。也可以在 ~/.ssh/config 添加别名后刷新。",
+                    )),
+            )
+            .child(add)
     }
 }
 

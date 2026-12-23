@@ -18,17 +18,28 @@ Use `scripts/build-macos.sh` to create a locally signed debug bundle at `target/
 
 ## Terminal controls
 
-Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS settings window. Repeating the shortcut brings the same window forward. Use **Done**, ⌘W, or the red close button to return to the terminal. Esc first cancels a field edit, font search, or shortcut recording.
+Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS settings window. Repeating the shortcut brings the same window forward. Changes save automatically. Click the red close button at the top left of the macOS title bar or press ⌘W to close Settings. Esc first cancels a field edit, font search, or shortcut recording.
 
 - **Appearance** manages profiles, host and path matching, transparency, blur, color schemes, background images and ANSI background opacity.
 - **Text & Cursor** includes font search, a monospace filter, non-ASCII font selection, font size, scrollback (1,000–200,000 lines), cursor style and blinking.
 - **Panes & Sessions** controls the main terminal's split layout and session restoration.
 - **MCP** lets you [share open local and SSH panes with AI](#share-terminals-over-mcp).
-- **Shortcuts** lets you customize eight commands using ⌘ or ⌘⇧ plus a letter.
+- **Shortcuts** lets you customize 35 actions and the global shortcut, filter modified bindings and restore defaults.
 
 Select a preview in **Appearance** to apply iTerm2, Obsidian, Deep Sea, Warm Night, or Paper to the terminal and the surrounding interface. Each profile remembers its theme. On upgrade, OreoTerm keeps existing profiles and selects a new **iTerm2 Default** profile. Restored tabs keep their previous profiles.
 
 The default uses the iTerm2 palette, Hack Nerd Font Mono at 12 pt, and a blinking block cursor. If the font is missing, OreoTerm uses an available monospace font. The **Background transparency** slider ranges from 0% (opaque) to 100% (clear). The default is 5%. Text, the cursor, and explicit ANSI background colors retain their opacity by default. **Native blur strength** enables macOS background blur with adjustable strength. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
+
+### Customize shortcuts
+
+1. Press **⌘,** and choose **Shortcuts** in the sidebar. Press ⌘F to search for an action or shortcut.
+2. Click the key or **Unassigned** beside an action. Press ⌘ with a letter, digit, common punctuation key, arrow, Return, Space or F1–F20. Add ⌃, ⌥ or ⇧ as needed. macOS may intercept some combinations.
+3. Changes save to `terminal.json` and apply across windows. The eight original bindings migrate automatically. A conflict leaves the existing binding in place and identifies the action using it. While recording, press Esc to cancel or Delete to clear. To swap two shortcuts, clear one first.
+4. Use **Modified only** to review changes. The curved arrow restores one action. **Restore Defaults** resets all shortcuts and disables the global hotkey.
+
+⌘, (Settings), ⌘Q, ⌥⌘I, ⌘1–9 and ⌘A/C/V remain reserved. ⌘W closes the settings window outside recording. Named workspaces, command broadcasts, SSH with tmux and connection bookmarks start unassigned.
+
+### Default shortcuts
 
 | Default shortcut | Action |
 | --- | --- |
@@ -52,6 +63,7 @@ The default uses the iTerm2 palette, Hack Nerd Font Mono at 12 pt, and a blinkin
 | ⌘⇧F | Switch between terminal and file transfer |
 | ⌥⌘S | Toggle the SSH sidebar on either page |
 | ⌘J | Show or hide transfer progress on either page |
+| ⌘L | Edit the connection address or current folder on the File Transfer page |
 
 **Terminal and file tabs** support inline renaming. Double-click a title, then press Return or click the checkmark to save. Escape cancels. Clear the name to restore the automatic title. Drag a tab onto another to reorder. The × button closes the whole tab including its panes. ⌘W closes just the active pane. Right-click and choose **Move to New Window** to move the live session or file connection. Re-enable any MCP grants in the new window if needed.
 
@@ -80,6 +92,14 @@ Drag to select, double-click to select a word, or triple-click to select a line.
 Local `zsh`, `bash`, and `fish` shells automatically emit OSC markers for current directory, command history, exit status, long-running command notifications (≥ 5s), and SSH host detection. When **Restore terminal sessions and window layout** is enabled in Settings, OreoTerm saves each terminal window’s bounds, tab names and order, split trees, and profiles in `workspace.json` and keeps detached PTY helper processes alive (in-memory replay buffer, up to 24 hours). Closing an individual pane still terminates its process.
 
 See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plugin architecture proposal](docs/plugin-system.en.md). Third-party plugins are still in the design phase.
+
+### Session menu
+
+- **Named Workspaces…** Save terminal window bounds, tabs, panes, profiles, working directories and app-launched SSH targets in `named-workspaces.json` beside `terminal.json`. Review the listed hosts before opening new windows. Current sessions stay open. Templates exclude passwords, output, MCP grants, manually typed commands and file tabs. Session restoration remains separate and can reattach a live local PTY.
+- **Broadcast Command…** Select panes in this window. Review one line and the target list before sending the command and Return once. Check each actual host and foreground program first. Never send passwords. A changed target requires a new selection. Check each pane after submission. Esc closes the panel.
+- **SSH and tmux…** Use an app-launched SSH pane or choose tmux beside a host in the SSH sidebar. Choose the same user, host and session name to reattach after a disconnect. The remote SSH command environment must have `tmux` on PATH. A missing session starts fresh. Existing plain SSH sessions stay independent.
+- In **Settings → Shortcuts**, click **Off** next to **Show or hide OreoTerm**. Record ⌘ with ⌃ or ⌥ or both and a key, for example ⌃⌥⌘T. Shift is optional. Function keys are unavailable for global shortcuts. If registration fails, the previous binding stays active. It activates the last workspace or hides OreoTerm and attempts to restore the prior app.
+- Global search (⌘⇧G) scans in background batches. A new query cancels the previous one. Each pane returns up to 50 matches.
 
 ## Share terminals over MCP
 
@@ -124,9 +144,11 @@ cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignor
 
 ## File transfer tabs
 
-Use the folder icon on the right to open file transfer and the terminal icon to return. Use **＋** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **Bookmarks** opens a categorized popup for saved **SFTP**, **FTP/FTPS** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Double-click a host or select it and press Return to connect in the current tab, or press Esc to dismiss the popup. In the bookmark editor, Tab and Shift-Tab move between fields, Return saves, and Esc cancels.
+Switch between **Terminal** and **File Transfer** on the right of the top bar. New tabs focus the address field. Enter a hostname, SSH alias or URL and press Return. You can also open bookmarks or create one by protocol. Mounted folders and Cryptomator are at the lower left. Use **＋** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **Bookmarks** opens a categorized popup for saved **SFTP**, **FTP/FTPS** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Double-click a host or select it and press Return to connect in the current tab, or press Esc to dismiss the popup. In the bookmark editor, Tab and Shift-Tab move between fields, Return saves, and Esc cancels.
 
-Use **Transfers** or ⌘J to toggle the floating panel manually. Starting a transfer leaves it hidden if it was hidden. It shows all running file transfers and up to 40 recent results across tabs. Hide the panel, switch to the terminal or close a transfer tab to leave started transfers running while the app remains open. Use **Cancel** on a running file to cancel its transfer. The window also shows **Mounts**. Concurrent jobs cannot reserve the same local destination or its partial file.
+**Enter a path**　Once connected, click the current folder or the empty space in the path bar, or press ⌘L. Type a path such as `/var/log`, `../reports` or `logs`. Press Return to open it or Esc to cancel. Clicking a parent folder still takes you there. Paths beginning with `/`, `./` or `../` in the top address field also use the current connection. A hostname or SSH alias starts a connection. You can change **Edit Address Bar** in **Settings → Shortcuts**.
+
+Use **Transfers** or ⌘J to toggle the floating panel manually. Starting a transfer leaves it hidden if it was hidden. It shows active jobs, unresolved failures and up to 40 completed or cancelled results across tabs. Hide the panel, switch to the terminal or close a transfer tab to leave started transfers running while the app remains open. Use **Cancel** on a running file to cancel its transfer. The window also shows **Mounts**. Concurrent jobs cannot reserve the same local destination or its partial file.
 
 | Action | Usage |
 | --- | --- |
@@ -136,7 +158,7 @@ Use **Transfers** or ⌘J to toggle the floating panel manually. Starting a tran
 | Copy across tabs | Press ⌘C in the source tab and ⌘V in the destination folder of another connection. Keep the source connected. Copies pass through a local temporary folder one file at a time. Symlinks are unsupported. |
 | Synchronize folders | Right-click a folder, choose **Synchronize Folder…**, select upload, download or two-way sync and choose a local folder. Review and select changes before applying them. The GUI excludes deletions. |
 | Tune transfers | Right-click **Transfer Settings…** to control parallel files across tabs (default 4, range 1–32), upload and download rates in KiB/s (0 for unlimited) and optional SHA-256 verification. Verification requires remote checksum support. |
-| Recover files | Reconnect using the original bookmark, press ⌘J, choose **Retry** and verify both paths. Queued and interrupted files can be recovered. Each folder is queued as it is scanned. Unscanned subfolders and unsaved quick connections cannot be restored after restarting. |
+| Recover files | Reconnect using the original bookmark, press ⌘J, choose **Retry** and verify both paths. Queued and interrupted files can be recovered. Retrying a folder rescans the original root, including unvisited folders and new files. Review conflicts again for existing destinations. Unsaved quick connections cannot be restored after restarting. Dismiss unwanted failure records. |
 
 Choose **+ Group** in Bookmarks and use **Edit** to assign a bookmark. Select a group to rename it or remove it. Removing a group moves its bookmarks to Ungrouped.
 
@@ -163,6 +185,11 @@ cargo test -p proto-sftp --lib --locked rclone:: -- --include-ignored
 ```
 
 ## Transfer behavior
+
+- Multi-selection shares the concurrency limit. Folder scans overlap file transfers. In-flight siblings may finish after cancellation.
+- SFTP overwrites stage data beside the original and check length and any requested checksum before replacement. Servers supporting POSIX rename replace the file atomically. Other backends use a backup and attempt rollback on failure. This fallback is non-atomic. After a disconnect, check the reported `.oreoterm-*.part.backup` path.
+- S3 downloads use the initial strong ETag across prefix and range requests. A revision change stops the transfer. Without a reliable ETag the download restarts as one full request.
+- Standard sync checks SHA-256 for files on both sides. Full SHA-256 also checks new files at preview and execution. Both may read remote content. In two-way sync, choose a direction for differing content with unknown times or timestamps within two seconds. Unresolved conflicts, incompatible types and changes detected before execution are skipped. A non-preview CLI sync with conflicts returns a nonzero status.
 
 - Single-direction sync requires an existing source directory. Review a dry run before using `--delete`.
 - Before resuming a partial download or SFTP upload, OreoTerm reads back the existing prefix in chunks. This costs additional network traffic. A mismatched prefix or unsupported range read causes a fresh transfer.

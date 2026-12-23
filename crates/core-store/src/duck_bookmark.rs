@@ -221,7 +221,9 @@ pub fn export_duck_plist(profile: &SftpProfile) -> CoreResult<String> {
     let proto_str = match profile.protocol {
         ProtocolKind::Sftp => "sftp",
         ProtocolKind::Ftp | ProtocolKind::Ftps | ProtocolKind::FtpsImplicit => {
-            return Err(CoreError::Unsupported("FTP .duck export is unavailable".into()));
+            return Err(CoreError::Unsupported(
+                "FTP .duck export is unavailable".into(),
+            ));
         }
         ProtocolKind::S3 => {
             if profile.s3_options().use_tls {
@@ -235,11 +237,7 @@ pub fn export_duck_plist(profile: &SftpProfile) -> CoreResult<String> {
     write_kv(&mut writer, "UUID", &profile.id.to_string())?;
     write_kv(&mut writer, "Nickname", &profile.nickname)?;
     write_kv(&mut writer, "Hostname", &profile.host)?;
-    write_kv(
-        &mut writer,
-        "Port",
-        &profile.effective_port().to_string(),
-    )?;
+    write_kv(&mut writer, "Port", &profile.effective_port().to_string())?;
     if let Some(user) = &profile.username {
         write_kv(&mut writer, "Username", user)?;
     }
@@ -310,21 +308,13 @@ pub fn export_duck_plist(profile: &SftpProfile) -> CoreResult<String> {
     String::from_utf8(bytes).map_err(|e| CoreError::Store(format!("utf8: {e}")))
 }
 
-fn write_kv<W: std::io::Write>(
-    writer: &mut Writer<W>,
-    key: &str,
-    val: &str,
-) -> CoreResult<()> {
+fn write_kv<W: std::io::Write>(writer: &mut Writer<W>, key: &str, val: &str) -> CoreResult<()> {
     write_tag(writer, "key", key)?;
     write_tag(writer, "string", val)?;
     Ok(())
 }
 
-fn write_tag<W: std::io::Write>(
-    writer: &mut Writer<W>,
-    tag: &str,
-    text: &str,
-) -> CoreResult<()> {
+fn write_tag<W: std::io::Write>(writer: &mut Writer<W>, tag: &str, text: &str) -> CoreResult<()> {
     let err_map = |e: std::io::Error| CoreError::Store(format!("xml write: {e}"));
     writer
         .write_event(Event::Start(BytesStart::new(tag)))

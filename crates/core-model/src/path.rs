@@ -191,10 +191,7 @@ mod tests {
         let base = RemotePath::new("/srv/data");
         let child = base.join("2026/report.csv");
         assert_eq!(child.as_str(), "/srv/data/2026/report.csv");
-        assert_eq!(
-            child.relative_to(&base).as_deref(),
-            Some("2026/report.csv")
-        );
+        assert_eq!(child.relative_to(&base).as_deref(), Some("2026/report.csv"));
         assert_eq!(base.join("/etc/hosts").as_str(), "/etc/hosts");
     }
 

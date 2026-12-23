@@ -1,5 +1,7 @@
 # OreoTerm 与 Cyberduck 文件传输功能对照
 
+**2026-12-23 更新**　下文保留当时的对照结果。现已支持同名文件内容比较、双向冲突选择、目录重扫恢复、多选并发和边扫描边传输。见[传输行为](../README.md#传输行为)。
+
 **简体中文** | [English](cyberduck-gap-analysis.en.md)
 
 核对日期为 2026-12-20，基准为 OreoTerm `3e2b8f0` 和 Cyberduck 官方桌面文档。范围限于 macOS 文件传输界面，单独的 CLI 功能和 Mountain Duck 不计入。操作步骤见[使用说明](../README.md#文件传输标签)。

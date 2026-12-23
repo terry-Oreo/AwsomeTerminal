@@ -23,15 +23,31 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 #[derive(Clone)]
-pub struct Listener(mpsc::UnboundedSender<Event>, Arc<AtomicBool>, Arc<Editor>);
+pub struct Listener {
+    send: mpsc::UnboundedSender<SessionEvent>,
+    replaying: Arc<AtomicBool>,
+    editor: Arc<Editor>,
+    pending: Arc<std::sync::Mutex<Vec<Event>>>,
+}
+
+/// A shell marker carries its absolute row, independent of when the UI drains it.
+pub(super) type SessionEvent = (Event, Option<i64>);
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         if let Event::Title(title) = &event
-            && self.2.marker(title)
+            && self.editor.marker(title)
         {
             return;
         }
-        if self.1.load(Ordering::Relaxed) && !matches!(event, Event::Title(_) | Event::ResetTitle) {
+        if let Event::Title(title) = &event
+            && (title.starts_with("OreoTerm/") || title.starts_with("MySftp/"))
+        {
+            self.pending.lock().unwrap().push(event);
+            return;
+        }
+        if self.replaying.load(Ordering::Relaxed)
+            && !matches!(event, Event::Title(_) | Event::ResetTitle)
+        {
             return;
         }
         // Clipboard access is exclusively initiated by the user.
@@ -46,7 +62,7 @@ impl EventListener for Listener {
                 | Event::TextAreaSizeRequest(_)
                 | Event::ColorRequest(..)
         ) {
-            let _ = self.0.send(event);
+            let _ = self.send.send((event, None));
         }
     }
 }
@@ -71,7 +87,8 @@ pub struct Session {
     tx: std::sync::mpsc::Sender<Vec<u8>>,
     pub id: Uuid,
     pub size: WindowSize,
-    scrolled: Arc<AtomicI64>,
+    pub(super) scrolled: Arc<AtomicI64>,
+    applied_scroll: i64,
 }
 
 fn line_fingerprint(term: &Term<Listener>, line: Line) -> u64 {
@@ -89,7 +106,31 @@ fn advance_and_track_scroll(
     term: &mut Term<Listener>,
     bytes: &[u8],
     scrolled: &AtomicI64,
-    editor: &Editor,
+    listener: &Listener,
+) {
+    // set_options re-emits the last title outside parsing. It is not a new hook.
+    listener.pending.lock().unwrap().clear();
+    for chunk in bytes.split_inclusive(|b| *b == 7) {
+        advance_chunk(parser, term, chunk, scrolled);
+        if chunk.last() == Some(&7) {
+            listener.editor.after_bell(term);
+        }
+        let row = scrolled.load(Ordering::Relaxed) + i64::from(term.grid().cursor.point.line.0);
+        for event in listener.pending.lock().unwrap().drain(..) {
+            // zsh and fish preexec hooks can run just after the input newline.
+            let at_start = term.grid().cursor.point.column.0 == 0;
+            let command = matches!(&event, Event::Title(t) if t.starts_with("OreoTerm/cmd/") || t.starts_with("MySftp/cmd/"));
+            let marker = row - i64::from(at_start && command && row > 0);
+            let _ = listener.send.send((event, Some(marker)));
+        }
+    }
+}
+
+fn advance_chunk(
+    parser: &mut Processor,
+    term: &mut Term<Listener>,
+    bytes: &[u8],
+    scrolled: &AtomicI64,
 ) {
     let track = !term.mode().contains(TermMode::ALT_SCREEN);
     let before_hist = if track { term.grid().history_size() } else { 0 };
@@ -98,18 +139,7 @@ fn advance_and_track_scroll(
     } else {
         None
     };
-    // Sample the exact grid position at the marker, even when the first
-    // typed characters arrive in the same read as the prompt.
-    if !bytes.contains(&7) {
-        parser.advance(term, bytes);
-    } else {
-        for chunk in bytes.split_inclusive(|b| *b == 7) {
-            parser.advance(term, chunk);
-            if chunk.last() == Some(&7) {
-                editor.after_bell(term);
-            }
-        }
-    }
+    parser.advance(term, bytes);
     if !track || term.mode().contains(TermMode::ALT_SCREEN) {
         return;
     }
@@ -147,7 +177,7 @@ impl Session {
         restore: Option<Uuid>,
         keep: bool,
         scrollback: usize,
-    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<SessionEvent>)> {
         let (id, stream) = if let Some(id) = restore {
             (id, host::attach(id)?)
         } else {
@@ -167,7 +197,7 @@ impl Session {
         stream: UnixStream,
         keep: bool,
         scrollback: usize,
-    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<SessionEvent>)> {
         Self::connect_editor(id, stream, keep, scrollback, None)
     }
 
@@ -177,19 +207,27 @@ impl Session {
         keep: bool,
         scrollback: usize,
         token: Option<String>,
-    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<SessionEvent>)> {
         let editor = Arc::new(Editor::new(token));
         let size = host::DEFAULT_SIZE;
         let (send, rx) = mpsc::unbounded_channel();
         let replaying = Arc::new(AtomicBool::new(true));
         let scrolled = Arc::new(AtomicI64::new(0));
-        let listener = Listener(send.clone(), replaying.clone(), editor.clone());
+        let listener = Listener {
+            send: send.clone(),
+            replaying: replaying.clone(),
+            editor: editor.clone(),
+            pending: Default::default(),
+        };
         let config = terminal_config(scrollback);
-        let term = Arc::new(FairMutex::new(Term::new(config, &GridSize(size), listener)));
+        let term = Arc::new(FairMutex::new(Term::new(
+            config,
+            &GridSize(size),
+            listener.clone(),
+        )));
         let (tx, messages) = std::sync::mpsc::channel::<Vec<u8>>();
         let mut writer = stream.try_clone()?;
         let grid = term.clone();
-        let markers = editor.clone();
         let scroll_counter = scrolled.clone();
         std::thread::spawn(move || {
             for message in messages {
@@ -202,18 +240,18 @@ impl Session {
         std::thread::spawn(move || {
             let mut parser: Processor = Processor::new();
             let Ok(data) = host::read_replay(&mut stream) else {
-                let _ = send.send(Event::Exit);
+                let _ = send.send((Event::Exit, None));
                 return;
             };
             advance_and_track_scroll(
                 &mut parser,
                 &mut grid.lock(),
                 &data,
-                &AtomicI64::new(0),
-                &markers,
+                &scroll_counter,
+                &listener,
             );
             replaying.store(false, Ordering::Relaxed);
-            let _ = send.send(Event::Wakeup);
+            let _ = send.send((Event::Wakeup, None));
             let mut buf = [0; 32768];
             while let Ok(n) = stream.read(&mut buf) {
                 if n == 0 {
@@ -224,13 +262,13 @@ impl Session {
                     &mut *grid.lock(),
                     &buf[..n],
                     &scroll_counter,
-                    &markers,
+                    &listener,
                 );
-                if send.send(Event::Wakeup).is_err() {
+                if send.send((Event::Wakeup, None)).is_err() {
                     break;
                 }
             }
-            let _ = send.send(Event::Exit);
+            let _ = send.send((Event::Exit, None));
         });
         let session = Self {
             editor,
@@ -239,17 +277,23 @@ impl Session {
             size,
             id,
             scrolled,
+            applied_scroll: 0,
         };
         session.persist(keep);
         Ok((session, rx))
     }
 
     pub fn scrolled(&self) -> i32 {
-        self.scrolled.load(Ordering::Relaxed) as i32
+        (self.scrolled.load(Ordering::Relaxed) - self.applied_scroll) as i32
     }
 
-    pub fn take_scrolled(&self) -> i32 {
-        self.scrolled.swap(0, Ordering::Relaxed) as i32
+    pub(super) fn title_position(&mut self, marker: Option<i64>) -> (i32, i32, i32) {
+        let term = self.term.lock();
+        let current = self.scrolled.load(Ordering::Relaxed);
+        let delta = current - self.applied_scroll;
+        self.applied_scroll = current;
+        let row = marker.map_or(term.grid().cursor.point.line.0, |r| (r - current) as i32);
+        (row, term.topmost_line().0, delta as i32)
     }
 
     pub fn set_scrollback(&self, lines: usize) {
@@ -311,7 +355,9 @@ impl Session {
             let mut msg = vec![1];
             msg.extend((chunk.len() as u16).to_be_bytes());
             msg.extend(chunk);
-            self.tx.send(msg).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            self.tx
+                .send(msg)
+                .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
         }
         Ok(())
     }
@@ -456,6 +502,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_markers_keep_output_rows_across_reads_and_replay() {
+        use super::super::shell::{ShellEvent, ShellState};
+        let prompt = "\x1b]2;OreoTerm/0/2f\x07";
+        let command = "\x1b]2;OreoTerm/cmd/6c73\x07";
+        let output = "result\r\n".repeat(36);
+        for (bash, replay, fragmented) in [
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            let text = if bash {
+                format!("{prompt}$ ls\r\n{output}\x1b]2;OreoTerm/cmd-post/6c73\x07{prompt}$ ")
+            } else {
+                format!("{prompt}$ ls\r\n{command}{output}{prompt}$ ")
+            };
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let replay_len = if replay { text.len() as u32 } else { 0 };
+            peer.write_all(&replay_len.to_be_bytes()).unwrap();
+            let (mut session, mut rx) =
+                Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
+            let mut events = Vec::new();
+            if fragmented {
+                assert!(matches!(rx.blocking_recv(), Some((Event::Wakeup, _))));
+                for chunk in text.as_bytes().chunks(11) {
+                    peer.write_all(chunk).unwrap();
+                    while let Some((event, position)) = rx.blocking_recv() {
+                        if matches!(event, Event::Wakeup) {
+                            break;
+                        }
+                        events.push((event, position));
+                    }
+                }
+            } else {
+                peer.write_all(text.as_bytes()).unwrap();
+            }
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            while let Some((event, position)) = rx.blocking_recv() {
+                if matches!(event, Event::Exit) {
+                    break;
+                }
+                events.push((event, position));
+            }
+            // Deliberately drain hooks only after the cursor has moved and scrolled.
+            let mut shell = ShellState::default();
+            for (event, position) in events {
+                if let Event::Title(title) = event {
+                    let (row, top, delta) = session.title_position(position);
+                    shell.shift_lines(delta, top);
+                    match shell.observe(&title) {
+                        Some(ShellEvent::Cmd(cmd, post)) => shell.mark_command(row, cmd, post),
+                        Some(ShellEvent::Prompt { status, cwd }) => {
+                            shell.mark_prompt(row, status, cwd)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let term = session.term.lock();
+            let bottom = term.bottommost_line().0;
+            assert_eq!(
+                shell.output_range(bottom, bottom),
+                Some((bottom - 36, bottom - 1))
+            );
+            assert_eq!(shell.records.commands, ["ls"]);
+        }
+    }
+
+    #[test]
     fn terminal_keys_and_paste() {
         assert_eq!(special_key("c", true, false, false, false).unwrap(), "\x03");
         assert_eq!(
@@ -488,10 +602,10 @@ mod tests {
             wheel: 0.,
             mouse_down: None,
         };
-        assert!(matches!(rx.blocking_recv(), Some(Event::Wakeup)));
+        assert!(matches!(rx.blocking_recv(), Some((Event::Wakeup, _))));
         let mut echo = |bytes: &[u8]| {
             peer.write_all(bytes).unwrap();
-            assert!(matches!(rx.blocking_recv(), Some(Event::Wakeup)));
+            assert!(matches!(rx.blocking_recv(), Some((Event::Wakeup, _))));
         };
         echo(b"Password: ");
         pane.record_paste("secret");

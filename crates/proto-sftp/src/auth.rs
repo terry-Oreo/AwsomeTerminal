@@ -144,9 +144,7 @@ async fn run_method(
         MethodKind::PublicKey => {
             try_publickey(handle, cfg, creds, interaction, cached_rsa_hash).await
         }
-        MethodKind::KeyboardInteractive => {
-            try_keyboard_interactive(handle, cfg, interaction).await
-        }
+        MethodKind::KeyboardInteractive => try_keyboard_interactive(handle, cfg, interaction).await,
         MethodKind::Password => try_password(handle, cfg, creds, interaction).await,
         other => {
             debug!("skipping unsupported auth method: {other:?}");
@@ -187,7 +185,9 @@ async fn try_publickey(
 
     // CertificateFile can live anywhere, independently of the key basename.
     // Read public certificates at connection time, never while editing a bookmark.
-    let certificates: Vec<_> = cfg.certificate_files.iter()
+    let certificates: Vec<_> = cfg
+        .certificate_files
+        .iter()
         .filter_map(|path| russh::keys::load_openssh_certificate(path).ok())
         .collect();
 
@@ -223,19 +223,32 @@ async fn try_publickey(
                             )
                             .await;
                             if matches!(&id, AgentIdentity::PublicKey { .. }) {
-                                for cert in certificates.iter().filter(|c| c.public_key() == pubkey.key_data()) {
+                                for cert in certificates
+                                    .iter()
+                                    .filter(|c| c.public_key() == pubkey.key_data())
+                                {
                                     let mut signer = CertificateSigner {
                                         agent: &mut agent,
                                         identity: &id,
                                     };
-                                    match handle.authenticate_certificate_with(
-                                        &cfg.username, cert.clone(), hash_alg, &mut signer,
-                                    ).await {
+                                    match handle
+                                        .authenticate_certificate_with(
+                                            &cfg.username,
+                                            cert.clone(),
+                                            hash_alg,
+                                            &mut signer,
+                                        )
+                                        .await
+                                    {
                                         Ok(AuthResult::Success) => return Ok(AuthStep::Success),
-                                        Ok(AuthResult::Failure { remaining_methods, partial_success: true }) =>
-                                            return Ok(AuthStep::Partial(remaining_methods)),
+                                        Ok(AuthResult::Failure {
+                                            remaining_methods,
+                                            partial_success: true,
+                                        }) => return Ok(AuthStep::Partial(remaining_methods)),
                                         Ok(AuthResult::Failure { .. }) => {}
-                                        Err(e) => warn!("ssh agent certificate attempt failed: {e}"),
+                                        Err(e) => {
+                                            warn!("ssh agent certificate attempt failed: {e}")
+                                        }
                                     }
                                 }
                             }
@@ -285,15 +298,19 @@ async fn try_publickey(
         if !key_path.exists() {
             continue;
         }
-        let loaded =
-            match load_identity(key_path, creds.passphrase.as_deref(), interaction.as_ref()).await
-            {
-                Ok(l) => l,
-                Err(e) => {
-                    warn!("skipping identity {}: {e}", key_path.display());
-                    continue;
-                }
-            };
+        let loaded = match load_identity(
+            key_path,
+            creds.passphrase.as_deref(),
+            interaction.as_ref(),
+        )
+        .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("skipping identity {}: {e}", key_path.display());
+                continue;
+            }
+        };
 
         let key = Arc::new(loaded.key);
         let candidates = if cfg.certificate_files.is_empty() {
@@ -301,7 +318,10 @@ async fn try_publickey(
         } else {
             certificates.as_slice()
         };
-        for cert in candidates.iter().filter(|c| c.public_key() == key.public_key().key_data()) {
+        for cert in candidates
+            .iter()
+            .filter(|c| c.public_key() == key.public_key().key_data())
+        {
             let result = handle
                 .authenticate_openssh_cert(&cfg.username, Arc::clone(&key), cert.clone())
                 .await

@@ -42,7 +42,11 @@ impl PosixPermissions {
     pub fn symbolic_string(self) -> String {
         let m = self.mode_bits();
         let mut s = String::with_capacity(9);
-        let triplet = |shift: u32, special_bit: u32, special_char_exec: char, special_char_noexec: char, out: &mut String| {
+        let triplet = |shift: u32,
+                       special_bit: u32,
+                       special_char_exec: char,
+                       special_char_noexec: char,
+                       out: &mut String| {
             out.push(if (m & (0o4 << shift)) != 0 { 'r' } else { '-' });
             out.push(if (m & (0o2 << shift)) != 0 { 'w' } else { '-' });
             let exec = (m & (0o1 << shift)) != 0;

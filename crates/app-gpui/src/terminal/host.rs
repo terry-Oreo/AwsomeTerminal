@@ -90,7 +90,10 @@ pub fn launch(opts: &Launch) -> io::Result<(Uuid, UnixStream)> {
         let _ = child.wait();
     });
     if line.trim() != "ready" {
-        return Err(io::Error::other(tf!("PTY 启动失败 {line}", "Could not start PTY {line}")));
+        return Err(io::Error::other(tf!(
+            "PTY 启动失败 {line}",
+            "Could not start PTY {line}"
+        )));
     }
     Ok((id, attach(id)?))
 }
@@ -101,18 +104,22 @@ pub fn main(id: Uuid) -> io::Result<()> {
     let control = path.with_extension("ssh");
     let control_path = control.to_string_lossy().into_owned();
     let mut broker = None;
-    if opts.program == "/usr/bin/ssh" {
+    let ssh = opts.program == "/usr/bin/ssh";
+    if ssh {
         broker = super::askpass::Broker::prepare(&mut opts, path.with_extension("ask"))?;
-        opts.args.splice(0..0, [
-            // App-launched forwards belong to this PTY. Report bind failures
-            // in the terminal and never leave a forked master after tab close.
-            "-oExitOnForwardFailure=yes".into(),
-            "-oForkAfterAuthentication=no".into(),
-            "-oControlMaster=yes".into(),
-            "-oControlPersist=no".into(),
-            "-S".into(),
-            control_path,
-        ]);
+        opts.args.splice(
+            0..0,
+            [
+                // App-launched forwards belong to this PTY. Report bind failures
+                // in the terminal and never leave a forked master after tab close.
+                "-oExitOnForwardFailure=yes".into(),
+                "-oForkAfterAuthentication=no".into(),
+                "-oControlMaster=yes".into(),
+                "-oControlPersist=no".into(),
+                "-S".into(),
+                control_path,
+            ],
+        );
     } else {
         opts.env.insert("OREOTERM_CONTROL".into(), control_path);
     }
@@ -130,8 +137,54 @@ pub fn main(id: Uuid) -> io::Result<()> {
     println!("ready");
     let result = serve_session(&mut pty, &listener, broker);
     let _ = fs::remove_file(path);
+    if ssh {
+        finish_ssh(&pty);
+    }
     let _ = fs::remove_file(control);
     result
+}
+
+// Pty::drop sends HUP and then waits without draining the master. OpenSSH
+// may still be flushing terminal output while it restores the tty on exit.
+fn finish_ssh(pty: &tty::Pty) {
+    let pid = pty.child().id();
+    let mut master = pty.file();
+    let mut buf = [0u8; 8192];
+    let start = Instant::now();
+    // This helper owns a single child. WNOWAIT keeps its PID reserved until
+    // Pty::drop reaps it. Never signal a process group or a detached session.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGHUP);
+    }
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if unsafe { info.si_pid() } != 0 {
+            return;
+        }
+        if start.elapsed() >= Duration::from_secs(2) {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            return;
+        }
+        if !matches!(master.read(&mut buf), Ok(n) if n > 0) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 fn watch(fd: i32, events: i16) -> libc::pollfd {
@@ -195,7 +248,11 @@ pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<(
     serve_session(pty, listener, None)
 }
 
-fn serve_session(pty: &mut tty::Pty, listener: &UnixListener, mut broker: Option<super::askpass::Broker>) -> io::Result<()> {
+fn serve_session(
+    pty: &mut tty::Pty,
+    listener: &UnixListener,
+    mut broker: Option<super::askpass::Broker>,
+) -> io::Result<()> {
     let started = Instant::now();
     let mut client: Option<UnixStream> = None;
     // Buffer early shell output until the first client receives it and sends
@@ -213,14 +270,21 @@ fn serve_session(pty: &mut tty::Pty, listener: &UnixListener, mut broker: Option
                 libc::POLLIN | if pending.is_empty() { 0 } else { libc::POLLOUT },
             ),
             watch(client.as_ref().map_or(-1, AsRawFd::as_raw_fd), libc::POLLIN),
-            watch(broker.as_ref().map_or(-1, |b| b.listener.as_raw_fd()), libc::POLLIN),
+            watch(
+                broker.as_ref().map_or(-1, |b| b.listener.as_raw_fd()),
+                libc::POLLIN,
+            ),
         ];
         // All descriptors remain open throughout poll. The helper has one thread.
         let result = unsafe {
             libc::poll(
                 fds.as_mut_ptr(),
                 fds.len() as _,
-                if client.is_some() && broker.is_none() { -1 } else { 1000 },
+                if client.is_some() && broker.is_none() {
+                    -1
+                } else {
+                    1000
+                },
             )
         };
         if result < 0 {
@@ -284,7 +348,10 @@ fn serve_session(pty: &mut tty::Pty, listener: &UnixListener, mut broker: Option
                 let _ = c.write_all(&[0]);
                 continue;
             }
-            let data = history.as_mut().map(VecDeque::make_contiguous).unwrap_or_default();
+            let data = history
+                .as_mut()
+                .map(VecDeque::make_contiguous)
+                .unwrap_or_default();
             if c.write_all(&[1])
                 .and_then(|_| c.write_all(&(data.len() as u32).to_be_bytes()))
                 .and_then(|_| c.write_all(data))
@@ -359,13 +426,22 @@ mod tests {
         let mut cursor = io::Cursor::new(resize);
         match read_client_msg(&mut cursor).unwrap() {
             ClientMsg::Resize(sz) => {
-                assert_eq!((sz.num_lines, sz.num_cols, sz.cell_width, sz.cell_height), (40, 120, 9, 22));
+                assert_eq!(
+                    (sz.num_lines, sz.num_cols, sz.cell_width, sz.cell_height),
+                    (40, 120, 9, 22)
+                );
             }
             _ => panic!("expected resize"),
         }
 
-        assert!(matches!(read_client_msg(&mut io::Cursor::new([3u8])), Ok(ClientMsg::Keep(true))));
-        assert!(matches!(read_client_msg(&mut io::Cursor::new([4u8])), Ok(ClientMsg::Keep(false))));
+        assert!(matches!(
+            read_client_msg(&mut io::Cursor::new([3u8])),
+            Ok(ClientMsg::Keep(true))
+        ));
+        assert!(matches!(
+            read_client_msg(&mut io::Cursor::new([4u8])),
+            Ok(ClientMsg::Keep(false))
+        ));
         assert!(read_client_msg(&mut io::Cursor::new([1u8, 0, 5, b'a'])).is_err());
         assert!(read_client_msg(&mut io::Cursor::new([2u8, 0, 10])).is_err());
         assert!(read_client_msg(&mut io::Cursor::new([])).is_err());

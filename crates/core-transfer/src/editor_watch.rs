@@ -1,5 +1,7 @@
 use crate::manager::{TransferManager, compute_local_checksum};
-use core_model::{ChecksumAlgo, ConflictPolicy, CoreError, CoreResult, RemotePath, TransferOptions};
+use core_model::{
+    ChecksumAlgo, ConflictPolicy, CoreError, CoreResult, RemotePath, TransferOptions,
+};
 use core_proto::ProtocolSession;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
@@ -49,7 +51,14 @@ impl ExternalEditorSession {
             recursive: false,
         };
         manager
-            .download_file(session, remote, &local_path, &opts, None, CancellationToken::new())
+            .download_file(
+                session,
+                remote,
+                &local_path,
+                &opts,
+                None,
+                CancellationToken::new(),
+            )
             .await?;
 
         let last_local_hash = compute_local_checksum(&local_path, ChecksumAlgo::Sha256)?;
@@ -58,11 +67,13 @@ impl ExternalEditorSession {
         let watch_target = local_path.clone();
         let on_change = move |res: notify::Result<Event>| {
             if let Ok(ev) = res {
-                let is_write = matches!(
-                    ev.kind,
-                    EventKind::Modify(_) | EventKind::Create(_)
-                );
-                if is_write && ev.paths.iter().any(|p| p == &watch_target || p.file_name() == watch_target.file_name()) {
+                let is_write = matches!(ev.kind, EventKind::Modify(_) | EventKind::Create(_));
+                if is_write
+                    && ev
+                        .paths
+                        .iter()
+                        .any(|p| p == &watch_target || p.file_name() == watch_target.file_name())
+                {
                     let _ = tx.send(());
                 }
             }
@@ -82,7 +93,9 @@ impl ExternalEditorSession {
                 let mut poll = notify::PollWatcher::new(on_change, config)
                     .map_err(|e| CoreError::Other(format!("create editor poller: {e}")))?;
                 poll.watch(&local_path, RecursiveMode::NonRecursive)
-                    .map_err(|e| CoreError::Other(format!("watch {}: {e}", local_path.display())))?;
+                    .map_err(|e| {
+                        CoreError::Other(format!("watch {}: {e}", local_path.display()))
+                    })?;
                 Box::new(poll)
             }
         };

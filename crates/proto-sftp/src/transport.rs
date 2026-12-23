@@ -70,8 +70,12 @@ pub struct ProxyCommandStream {
 
 impl ProxyCommandStream {
     pub(crate) fn stdio(mut cmd: Command) -> CoreResult<Self> {
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped())
-            .stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
         Ok(Self {
             stdin: child.stdin.take().expect("piped stdin"),
             stdout: child.stdout.take().expect("piped stdout"),
@@ -138,11 +142,22 @@ impl SshConnection {
             let next = if let Some(prev) = jump_chain.last() {
                 let channel = prev
                     .handle
-                    .channel_open_direct_tcpip(&hop_cfg.hostname, hop_cfg.port as u32, "127.0.0.1", 0)
+                    .channel_open_direct_tcpip(
+                        &hop_cfg.hostname,
+                        hop_cfg.port as u32,
+                        "127.0.0.1",
+                        0,
+                    )
                     .await
                     .map_err(map_russh_error)?;
-                connect_over_stream(hop_cfg, channel.into_stream(), &hop_creds, &interaction, Vec::new())
-                    .await?
+                connect_over_stream(
+                    hop_cfg,
+                    channel.into_stream(),
+                    &hop_creds,
+                    &interaction,
+                    Vec::new(),
+                )
+                .await?
             } else {
                 connect_direct_or_proxy_cmd(hop_cfg, &hop_creds, &interaction).await?
             };
@@ -202,10 +217,7 @@ impl SshConnection {
             .channel_open_session()
             .await
             .map_err(map_russh_error)?;
-        channel
-            .exec(true, command)
-            .await
-            .map_err(map_russh_error)?;
+        channel.exec(true, command).await.map_err(map_russh_error)?;
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -273,10 +285,13 @@ async fn connect_direct_or_proxy_cmd(
         connect_over_stream(cfg, stream, creds, interaction, Vec::new()).await
     } else {
         let addr = format!("{}:{}", cfg.hostname, cfg.port);
-        let tcp = tokio::time::timeout(cfg.connect_timeout, TcpStream::connect((cfg.hostname.as_str(), cfg.port)))
-            .await
-            .map_err(|_| CoreError::Timeout(format!("TCP connect to {addr} timed out")))?
-            .map_err(|e| CoreError::Disconnected(format!("TCP connect to {addr}: {e}")))?;
+        let tcp = tokio::time::timeout(
+            cfg.connect_timeout,
+            TcpStream::connect((cfg.hostname.as_str(), cfg.port)),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout(format!("TCP connect to {addr} timed out")))?
+        .map_err(|e| CoreError::Disconnected(format!("TCP connect to {addr}: {e}")))?;
         let _ = tcp.set_nodelay(true);
         connect_over_stream(cfg, tcp, creds, interaction, Vec::new()).await
     }

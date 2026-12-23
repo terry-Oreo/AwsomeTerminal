@@ -60,7 +60,9 @@ pub trait ProtocolSession: Send + Sync {
 
     /// Temporary download access. The returned URL is sensitive and must not be logged.
     fn download_link(&self, _path: &RemotePath, _seconds: u32) -> CoreResult<String> {
-        Err(core_model::CoreError::Unsupported("signed download links".into()))
+        Err(core_model::CoreError::Unsupported(
+            "signed download links".into(),
+        ))
     }
 
     async fn home_dir(&self) -> CoreResult<RemotePath>;
@@ -130,6 +132,18 @@ pub trait ProtocolSession: Send + Sync {
 
     async fn read_range(&self, path: &RemotePath, offset: u64, len: usize) -> CoreResult<Bytes>;
 
+    /// Read a resume prefix from the same revision as the initial stat.
+    /// File servers without revision support retain byte comparison.
+    async fn read_range_at(
+        &self,
+        path: &RemotePath,
+        offset: u64,
+        len: usize,
+        _metadata: Option<&core_model::FileMetadata>,
+    ) -> CoreResult<Bytes> {
+        self.read_range(path, offset, len).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn download_to_file(
         &self,
@@ -140,6 +154,22 @@ pub trait ProtocolSession: Send + Sync {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<u64>;
+
+    /// Continue from the same stat snapshot used to validate the partial file.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_to_file_at(
+        &self,
+        remote: &RemotePath,
+        local: &Path,
+        offset: u64,
+        metrics: Arc<TransferMetrics>,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+        _metadata: &core_model::FileMetadata,
+    ) -> CoreResult<u64> {
+        self.download_to_file(remote, local, offset, metrics, limiter, cancel)
+            .await
+    }
 
     #[allow(clippy::too_many_arguments)]
     async fn upload_from_file(
@@ -152,6 +182,42 @@ pub trait ProtocolSession: Send + Sync {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<u64>;
+
+    /// Protocols with a staged replacement must verify the staging file before publishing.
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_checked(
+        &self,
+        local: &Path,
+        remote: &RemotePath,
+        offset: u64,
+        mode: Option<u32>,
+        metrics: Arc<TransferMetrics>,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+        expected: Option<(ChecksumAlgo, String)>,
+    ) -> CoreResult<u64> {
+        let sent = self
+            .upload_from_file(local, remote, offset, mode, metrics, limiter, cancel)
+            .await?;
+        self.verify_upload(remote, expected).await?;
+        Ok(sent)
+    }
+
+    async fn verify_upload(
+        &self,
+        path: &RemotePath,
+        expected: Option<(ChecksumAlgo, String)>,
+    ) -> CoreResult<()> {
+        if let Some((algo, expected)) = expected {
+            let actual = self.checksum(path, algo).await?;
+            if actual != expected {
+                return Err(core_model::CoreError::Protocol(format!(
+                    "upload checksum mismatch ({algo:?}): expected {expected}, got {actual}"
+                )));
+            }
+        }
+        Ok(())
+    }
 
     async fn server_copy(
         &self,

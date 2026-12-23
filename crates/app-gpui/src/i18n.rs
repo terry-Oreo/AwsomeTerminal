@@ -36,11 +36,20 @@ macro_rules! tf {
 }
 
 pub fn tr(label: &str) -> &str {
-    if english() { english_label(label) } else { label }
+    if english() {
+        english_label(label)
+    } else {
+        label
+    }
 }
 
 fn english_label(label: &str) -> &str {
     match label {
+        "全局呼出窗口" => "Show or hide OreoTerm",
+        "会话" => "Session",
+        "命名工作区…" => "Named Workspaces…",
+        "批量命令广播…" => "Broadcast Command…",
+        "SSH 与 tmux…" => "SSH and tmux…",
         "记住 SSH 密码（可选）" => "Remember SSH password (optional)",
         "填写后存入系统钥匙串" => "Save in Keychain if provided",
         "留空保留原密码" => "Leave blank to keep password",
@@ -51,14 +60,22 @@ fn english_label(label: &str) -> &str {
         "使用 SSH 配置或 SSH Agent" => "Use SSH config or SSH agent",
         "主机可填 ~/.ssh/config 中的别名" => "Host accepts a ~/.ssh/config alias",
         "保存时将移除已记住的密码" => "Saving removes the saved password",
-        "认证方式请填 auto 或 key，key 仅适用于 SSH / SFTP" => "Use auto or key for auth. Only SSH / SFTP supports key.",
-        "仅密钥 / 证书模式请留空密码" => "Leave password blank for key / certificate only",
-        "密钥或证书认证失败，请检查主机别名、用户名和 SSH 配置。需要额外验证时请选择自动。" => "Key or certificate failed. Check the host alias, username and SSH config. Use Auto for additional authentication.",
+        "认证方式请填 auto 或 key，key 仅适用于 SSH / SFTP" => {
+            "Use auto or key for auth. Only SSH / SFTP supports key."
+        }
+        "仅密钥 / 证书模式请留空密码" => {
+            "Leave password blank for key / certificate only"
+        }
+        "密钥或证书认证失败，请检查主机别名、用户名和 SSH 配置。需要额外验证时请选择自动。" => {
+            "Key or certificate failed. Check the host alias, username and SSH config. Use Auto for additional authentication."
+        }
         "已记住 SSH 密码" => "SSH password saved",
         "按当前筛选导出 JSON 或 CSV" => "Export filtered bookmarks as JSON or CSV",
         "保留或更新" => "Keep or update",
         "保存时忘记" => "Forget on save",
-        "主机、端口或用户已改变，请重新输入密码或选择忘记。" => "Target changed. Enter a new password or choose Forget.",
+        "主机、端口或用户已改变，请重新输入密码或选择忘记。" => {
+            "Target changed. Enter a new password or choose Forget."
+        }
         "密码不能包含换行或空字符" => "Passwords cannot contain line breaks or NUL",
         "自定义状态栏…" => "Customize Status Bar…",
         "状态栏" => "Status Bar",
@@ -81,24 +98,46 @@ fn english_label(label: &str) -> &str {
         "占用百分比" => "Used percentage",
         "可用容量" => "Available space",
         "已用 / 可用" => "Used / Available",
-        "资源跟随当前主机。将鼠标悬停在数值或 +N 上可查看详情。" => "Metrics follow the active host. Hover over a value or +N for details.",
-        "FTP 不加密，用户名、密码和文件均明文传输。建议使用 FTPS。" => "FTP exposes logins and files in plain text. Prefer FTPS.",
-        "隐式 FTPS · 从连接开始使用 TLS，校验证书。默认端口 990。" => "Implicit FTPS · Verified TLS on connect · Port 990 by default.",
-        "显式 FTPS · 登录前要求 TLS，校验证书。默认端口 21。" => "Explicit FTPS · Verified TLS before login · Port 21 by default.",
-        "FTP 连接失败，请检查地址、端口、账号密码和目录权限。" => "FTP failed. Check the address, port, credentials and directory permissions.",
-        "FTPS 连接失败，请检查 TLS 模式、证书、端口和账号密码。未尝试明文连接。" => "FTPS failed. Check TLS mode, certificate, port and credentials. No fallback to plain FTP.",
-        "请单独填写主机名和 FTP 用户名，端口不要写在主机名中。" => "Enter a host and an FTP username. Use the separate port field.",
+        "资源跟随当前主机。将鼠标悬停在数值或 +N 上可查看详情。" => {
+            "Metrics follow the active host. Hover over a value or +N for details."
+        }
+        "FTP 不加密，用户名、密码和文件均明文传输。建议使用 FTPS。" => {
+            "FTP exposes logins and files in plain text. Prefer FTPS."
+        }
+        "隐式 FTPS · 从连接开始使用 TLS，校验证书。默认端口 990。" => {
+            "Implicit FTPS · Verified TLS on connect · Port 990 by default."
+        }
+        "显式 FTPS · 登录前要求 TLS，校验证书。默认端口 21。" => {
+            "Explicit FTPS · Verified TLS before login · Port 21 by default."
+        }
+        "FTP 连接失败，请检查地址、端口、账号密码和目录权限。" => {
+            "FTP failed. Check the address, port, credentials and directory permissions."
+        }
+        "FTPS 连接失败，请检查 TLS 模式、证书、端口和账号密码。未尝试明文连接。" => {
+            "FTPS failed. Check TLS mode, certificate, port and credentials. No fallback to plain FTP."
+        }
+        "请单独填写主机名和 FTP 用户名，端口不要写在主机名中。" => {
+            "Enter a host and an FTP username. Use the separate port field."
+        }
         "新建 FTP 连接" => "New FTP Connection",
         "明文 FTP" => "Plain FTP",
         "显式 FTPS" => "Explicit FTPS",
         "隐式 FTPS" => "Implicit FTPS",
         "编辑 FTP 书签" => "Edit FTP Bookmark",
         "FTP 用户名（必填）" => "FTP user (required)",
-        "通过 rclone 连接，密码仅在连接时输入。" => "Uses rclone. Password requested at connection time.",
-        "请填写 ftp://用户@主机 或 ftps://用户@主机，密码在连接时输入。" => "Use ftp://user@host or ftps://user@host. Enter the password when prompted.",
+        "通过 rclone 连接，密码仅在连接时输入。" => {
+            "Uses rclone. Password requested at connection time."
+        }
+        "请填写 ftp://用户@主机 或 ftps://用户@主机，密码在连接时输入。" => {
+            "Use ftp://user@host or ftps://user@host. Enter the password when prompted."
+        }
         "+ 新建 FTP 书签" => "+ New FTP Bookmark",
-        "暂无 FTP 书签。点击「+ 新建」添加 FTP 或 FTPS 连接。" => "No FTP bookmarks. Use + New to add an FTP or FTPS connection.",
-        "在上方输入 SFTP、FTP、FTPS 或 S3 地址，也可以从书签选择主机。" => "Enter an SFTP, FTP, FTPS or S3 address above or open a bookmark.",
+        "暂无 FTP 书签。点击「+ 新建」添加 FTP 或 FTPS 连接。" => {
+            "No FTP bookmarks. Use + New to add an FTP or FTPS connection."
+        }
+        "在上方输入 SFTP、FTP、FTPS 或 S3 地址，也可以从书签选择主机。" => {
+            "Enter an SFTP, FTP, FTPS or S3 address above or open a bookmark."
+        }
         "设置…" => "Settings…",
         "调试模式" => "Debug Mode",
         "退出 OreoTerm" => "Quit OreoTerm",
@@ -106,7 +145,9 @@ fn english_label(label: &str) -> &str {
         "移到独立窗口" => "Move to New Window",
         "关闭标签" => "Close Tab",
         "分屏已放大" => "Pane maximized",
-        "双击改名，右键查看更多操作" => "Double-click to rename, right-click for more actions",
+        "双击改名，右键查看更多操作" => {
+            "Double-click to rename, right-click for more actions"
+        }
         "新建标签" => "New Tab",
         "关闭分屏或标签" => "Close Pane or Tab",
         "左右分屏" => "Split Left / Right",
@@ -116,15 +157,32 @@ fn english_label(label: &str) -> &str {
         "切换文件传输" => "Toggle File Transfer",
         "显示或隐藏传输进度" => "Toggle Transfer Progress",
         "OreoTerm 设置" => "OreoTerm Settings",
-        "组合键已占用，请换一个字母。" => "That shortcut is in use. Choose another letter.",
-        "请按 ⌘ 或 ⌘⇧ 加一个英文字母。" => "Press ⌘ or ⌘⇧ and a letter.",
-        "请按组合键…" => "Press a shortcut…",
-        "⌘1–9 选择标签　⌘⇧[ / ⌘⇧] 上一个 / 下一个标签" => "⌘1–9 Select tab    ⌘⇧[ / ⌘⇧] Previous / next tab",
-        "⌘[ / ⌘] 切换分屏　⌘+ / − / 0 调整字号" => "⌘[ / ⌘] Switch panes    ⌘+ / − / 0 Adjust font size",
-        "⌘A / C / V 全选、复制、粘贴　⌘K 清屏　⌘, 打开设置" => "⌘A / C / V Select all, copy, paste    ⌘K Clear    ⌘, Settings",
-        "⌘⇧G 全局搜索　⌘R 命令历史　⌘⇧P 历史目录　⌘; 补全　⌘↵ 放大或还原" => "⌘⇧G Search all    ⌘R History    ⌘⇧P Directories    ⌘; Complete    ⌘↵ Zoom pane",
-        "⌘⇧C 复制模式　⌘⇧H 粘贴历史　⌘⇧V 编辑后粘贴　⌘+Click 打开链接/路径" => "⌘⇧C Copy mode    ⌘⇧H Paste history    ⌘⇧V Edit paste    ⌘Click Open link or path",
-        "⌘⇧↑/↓ 跳转提示符　⌘⇧L 选命令输出　⌘⇧I Shell 集成　⌘⇧O 打开当前目录　⌥⌘I 调试模式" => "⌘⇧↑/↓ Prompts    ⌘⇧L Output    ⌘⇧I Shell hooks    ⌘⇧O Open folder    ⌥⌘I Debug",
+        "请按组合键…" => "Press shortcut…",
+        "系统" => "System",
+        "标签与窗口" => "Tabs and windows",
+        "分屏与外观" => "Panes and appearance",
+        "查找与编辑" => "Search and editing",
+        "连接与传输" => "Connections and transfers",
+        "上一个标签" => "Previous tab",
+        "下一个标签" => "Next tab",
+        "上一个分屏" => "Previous pane",
+        "下一个分屏" => "Next pane",
+        "放大或还原分屏" => "Zoom or restore pane",
+        "增大字号" => "Increase font size",
+        "减小字号" => "Decrease font size",
+        "重置字号" => "Reset font size",
+        "目录历史" => "Directory history",
+        "单词补全" => "Complete word",
+        "粘贴前编辑" => "Edit before pasting",
+        "上一个提示符" => "Previous prompt",
+        "下一个提示符" => "Next prompt",
+        "选择命令输出" => "Select command output",
+        "清屏" => "Clear screen",
+        "连接书签" => "Connection bookmarks",
+        "编辑地址栏" => "Edit address bar",
+        "SSH 侧栏" => "SSH sidebar",
+        "打开远端目录" => "Open remote directory",
+        "Shell 集成" => "Shell integration",
         "选择背景图" => "Choose a Background Image",
         "请选择 PNG、JPEG、WebP 或 GIF 图片" => "Choose a PNG, JPEG, WebP, or GIF image.",
         "开启" => "On",
@@ -160,8 +218,12 @@ fn english_label(label: &str) -> &str {
         "还原" => "Restore",
         "放大" => "Zoom",
         "恢复终端会话与窗口布局" => "Restore sessions and window layout",
-        "启用后，退出应用会保留后台终端进程和最近输出，最长 24 小时。关闭单个分屏仍会结束它的进程。" => "Keep terminal processes and recent output for up to 24 hours after quitting. Closing a pane ends its process.",
-        "开启后在窗口右上角显示 CPU、内存、FPS 等性能指标，并可点击下拉展开实时日志（快捷键 ⌥⌘I）。" => "Show CPU, memory, and FPS in the top right. Click for live logs or press ⌥⌘I to toggle debug mode.",
+        "启用后，退出应用会保留后台终端进程和最近输出，最长 24 小时。关闭单个分屏仍会结束它的进程。" => {
+            "Keep terminal processes and recent output for up to 24 hours after quitting. Closing a pane ends its process."
+        }
+        "开启后在窗口右上角显示 CPU、内存、FPS 等性能指标，并可点击下拉展开实时日志（快捷键 ⌥⌘I）。" => {
+            "Show CPU, memory, and FPS in the top right. Click for live logs or press ⌥⌘I to toggle debug mode."
+        }
         "终端工具" => "Tools",
         "全局搜索" => "Search All",
         "历史" => "History",
@@ -197,7 +259,9 @@ fn english_label(label: &str) -> &str {
         "配置文件" => "Config file",
         "启动命令" => "Command",
         "保留配置" => "Keep setup",
-        "无需手动合并。下一步只授权测试分屏。" => "No manual merge needed. Share only a test pane in the next step.",
+        "无需手动合并。下一步只授权测试分屏。" => {
+            "No manual merge needed. Share only a test pane in the next step."
+        }
         "手动配置" => "Manual setup",
         "一键配置" => "Quick setup",
         "正在处理客户端配置…" => "Checking client configuration…",
@@ -214,48 +278,82 @@ fn english_label(label: &str) -> &str {
         "上一步" => "Back",
         "完成配置" => "Finish setup",
         "复制验证提示" => "Copy test prompt",
-        "在 Codex 的 config.toml 中合并 oreoterm 配置段。" => "Merge the oreoterm section into your Codex config.toml.",
-        "将 oreoterm 添加到 VS Code 的 mcp.json 的 servers 对象。" => "Add oreoterm under servers in VS Code’s mcp.json.",
-        "将 oreoterm 添加到客户端的 mcpServers 对象。" => "Add oreoterm under mcpServers in your client.",
-        "在客户端中新建 stdio 服务，再填写上方三个字段。" => "Add a stdio server in your client using the three fields above.",
-        "在本机客户端中添加 URL 和 Bearer 令牌，令牌请单独填写。" => "Enter the URL and Bearer token separately in your local client.",
-        "建议先选一个不含敏感信息的分屏并设为「只读」。验证连接无需读写权限。" => "Start with a pane free of sensitive data. Read-only access is enough to verify setup.",
+        "在 Codex 的 config.toml 中合并 oreoterm 配置段。" => {
+            "Merge the oreoterm section into your Codex config.toml."
+        }
+        "将 oreoterm 添加到 VS Code 的 mcp.json 的 servers 对象。" => {
+            "Add oreoterm under servers in VS Code’s mcp.json."
+        }
+        "将 oreoterm 添加到客户端的 mcpServers 对象。" => {
+            "Add oreoterm under mcpServers in your client."
+        }
+        "在客户端中新建 stdio 服务，再填写上方三个字段。" => {
+            "Add a stdio server in your client using the three fields above."
+        }
+        "在本机客户端中添加 URL 和 Bearer 令牌，令牌请单独填写。" => {
+            "Enter the URL and Bearer token separately in your local client."
+        }
+        "建议先选一个不含敏感信息的分屏并设为「只读」。验证连接无需读写权限。" => {
+            "Start with a pane free of sensitive data. Read-only access is enough to verify setup."
+        }
         "请返回第一步开启 HTTP 服务。" => "Go back to step 1 to start HTTP.",
         "请先授权一个分屏。" => "Share a pane to continue.",
-        "请仅调用 OreoTerm 的 list_sessions 列出已共享分屏，不读取屏幕，不发送输入。" => "Only call OreoTerm list_sessions to list shared panes. Do not read screens or send input.",
-        "在已配置的客户端中发送下方提示，收到新请求后此页自动更新。" => "Send the prompt below in your configured client. This page updates when a new request arrives.",
-        "若一直等待，请核对本次启动的 URL 和令牌。" => "If still waiting, check that your URL and token are current.",
-        "若一直等待，请检查命令路径与 --mcp 参数并重新加载服务。" => "If still waiting, check the command path and --mcp argument, then reload the server.",
+        "请仅调用 OreoTerm 的 list_sessions 列出已共享分屏，不读取屏幕，不发送输入。" => {
+            "Only call OreoTerm list_sessions to list shared panes. Do not read screens or send input."
+        }
+        "在已配置的客户端中发送下方提示，收到新请求后此页自动更新。" => {
+            "Send the prompt below in your configured client. This page updates when a new request arrives."
+        }
+        "若一直等待，请核对本次启动的 URL 和令牌。" => {
+            "If still waiting, check that your URL and token are current."
+        }
+        "若一直等待，请检查命令路径与 --mcp 参数并重新加载服务。" => {
+            "If still waiting, check the command path and --mcp argument, then reload the server."
+        }
         "终端共享" => "Terminal sharing",
         "停止 HTTP" => "Stop HTTP",
         "客户端配置" => "Client configuration",
         "复制配置" => "Copy config",
         "手动填写" => "Manual",
-        "名称填 oreoterm，命令填复制的路径，参数单独填 --mcp。" => "Name it oreoterm. Use the copied path as the command and --mcp as a separate argument.",
-        "将片段合并到客户端配置，保留已有服务。保存并重新加载客户端。" => "Merge the snippet into your client configuration. Keep existing servers, save and reload.",
+        "名称填 oreoterm，命令填复制的路径，参数单独填 --mcp。" => {
+            "Name it oreoterm. Use the copied path as the command and --mcp as a separate argument."
+        }
+        "将片段合并到客户端配置，保留已有服务。保存并重新加载客户端。" => {
+            "Merge the snippet into your client configuration. Keep existing servers, save and reload."
+        }
         "通用 JSON" => "Generic JSON",
         "复制路径" => "Copy path",
-        "点击复制客户端配置。手动配置时，命令填可执行文件路径，参数填 --mcp。" => "Click to copy a configuration. For manual setup, use the executable path as the command and --mcp as its argument.",
+        "点击复制客户端配置。手动配置时，命令填可执行文件路径，参数填 --mcp。" => {
+            "Click to copy a configuration. For manual setup, use the executable path as the command and --mcp as its argument."
+        }
         "复制 URL" => "Copy URL",
         "复制令牌" => "Copy token",
         "停止服务" => "Stop server",
         "开启本机服务" => "Start local server",
-        "仅限本机。请求头使用 Authorization: Bearer <令牌>。每次开启都会更换地址和令牌。" => "Local only. Send Authorization: Bearer <token>. Each start issues a fresh URL and token.",
+        "仅限本机。请求头使用 Authorization: Bearer <令牌>。每次开启都会更换地址和令牌。" => {
+            "Local only. Send Authorization: Bearer <token>. Each start issues a fresh URL and token."
+        }
         "选择允许 AI 访问的终端分屏" => "Choose which terminal panes AI can access",
-        "共享后，本机同一用户的程序可以读取屏幕和回滚记录，包括共享前的内容。" => "Apps running as your local user can read the screen and scrollback, including earlier output.",
-        "读写允许直接执行命令，包括在 SSH 会话中。请仅共享可信分屏。" => "Write access allows commands to run directly, including over SSH. Share trusted panes only.",
+        "共享后，本机同一用户的程序可以读取屏幕和回滚记录，包括共享前的内容。" => {
+            "Apps running as your local user can read the screen and scrollback, including earlier output."
+        }
+        "读写允许直接执行命令，包括在 SSH 会话中。请仅共享可信分屏。" => {
+            "Write access allows commands to run directly, including over SSH. Share trusted panes only."
+        }
         "不共享" => "Off",
         "只读" => "Read only",
         "读写" => "Read & write",
         "没有运行中的终端会话" => "No running terminal sessions",
-        "仅本次共享。关闭分屏或退出应用后，需重新授权。" => "Sharing ends when you close the pane or quit OreoTerm.",
+        "仅本次共享。关闭分屏或退出应用后，需重新授权。" => {
+            "Sharing ends when you close the pane or quit OreoTerm."
+        }
         "分屏与会话" => "Panes & Sessions",
         "快捷键" => "Shortcuts",
-        "点击组合键后按 ⌘ 或 ⌘⇧ 加字母，Esc 取消。" => "Click a shortcut, then press ⌘ or ⌘⇧ and a letter. Esc cancels.",
-        "输入字体名称搜索，按 Esc 返回。" => "Type a font name to filter. Esc goes back.",
+        "输入字体名称搜索，按 Esc 返回。" => {
+            "Type a font name to filter. Esc goes back."
+        }
         "更改自动保存，立即生效。" => "Changes are saved and applied automatically.",
         "恢复默认" => "Restore Defaults",
-        "完成" => "Done",
         "请先连接或进入 SSH 终端" => "Connect to an SSH session first.",
         "SSH 默认用户" => "SSH default user",
         "SSH 默认端口" => "SSH default port",
@@ -268,7 +366,9 @@ fn english_label(label: &str) -> &str {
         "没有更早的提示符" => "No earlier prompt",
         "没有更晚的提示符" => "No later prompt",
         "当前尚无可用的命令输出标记" => "No command output markers yet",
-        "请先从 SFTP 标签打开或手动运行 SSH" => "Open an SSH session from SFTP or run ssh first.",
+        "请先从 SFTP 标签打开或手动运行 SSH" => {
+            "Open an SSH session from SFTP or run ssh first."
+        }
         "已退出" => "Exited",
         "目录联动" => "Link Folder",
         "当前目录" => "Open Folder",
@@ -276,7 +376,9 @@ fn english_label(label: &str) -> &str {
         "返回终端" => "Terminal",
         "文件传输" => "File Transfer",
         "正则无效" => "Invalid regex",
-        "hjkl 移动 · w/b/e 词 · v/V/Ctrl+V 选择 · / 搜索 · y 复制 · Esc 退出" => "hjkl Move · w/b/e Word · v/V/Ctrl+V Select · / Find · y Copy · Esc Exit",
+        "hjkl 移动 · w/b/e 词 · v/V/Ctrl+V 选择 · / 搜索 · y 复制 · Esc 退出" => {
+            "hjkl Move · w/b/e Word · v/V/Ctrl+V Select · / Find · y Copy · Esc Exit"
+        }
         "新建" => "New",
         "分屏" => "Split",
         "查找" => "Find",
@@ -284,17 +386,24 @@ fn english_label(label: &str) -> &str {
         "Shell 已退出" => "Shell exited",
         "当前分屏已放大 · ⌘↵ 还原" => "Pane zoomed · ⌘↵ Restore",
         "运行中" => "Running",
-        "确认当前是空白 zsh / bash 提示符，按 ↵ 插入脚本，再按 ↵ 执行" => "At an empty zsh or bash prompt, press ↵ to insert the script, then ↵ to run it.",
+        "确认当前是空白 zsh / bash 提示符，按 ↵ 插入脚本，再按 ↵ 执行" => {
+            "At an empty zsh or bash prompt, press ↵ to insert the script, then ↵ to run it."
+        }
         "全部终端" => "All Terminals",
         "↑↓ 选择 · ↵ 填入" => "↑↓ Select · ↵ Insert",
         "命令历史" => "Command History",
         "历史目录 (↵ 填入 cd 命令)" => "Directory History (↵ inserts cd)",
         "自动补全" => "Autocomplete",
         "粘贴历史 (⌘E 编辑后粘贴)" => "Paste History (⌘E to edit)",
-        "编辑后粘贴 (⌘↵ 粘贴 · Esc 取消)" => "Edit Before Pasting (⌘↵ paste · Esc cancel)",
-        "启用当前 Shell 的目录与命令标记" => "Enable directory and command markers for this shell",
+        "编辑后粘贴 (⌘↵ 粘贴 · Esc 取消)" => {
+            "Edit Before Pasting (⌘↵ paste · Esc cancel)"
+        }
+        "启用当前 Shell 的目录与命令标记" => {
+            "Enable directory and command markers for this shell"
+        }
         "粘贴到终端 (⌘↵)" => "Paste into Terminal (⌘↵)",
         "输入关键词，搜索所有标签和分屏" => "Search across all tabs and panes",
+        "正在搜索…" => "Searching…",
         "没有匹配项" => "No matches",
         "编辑" => "Edit",
         "已复制选区到剪贴板" => "Selection copied",
@@ -311,7 +420,9 @@ fn english_label(label: &str) -> &str {
         "同步" => "Sync",
         "继续" => "Resume",
         "暂停" => "Pause",
-        "尚无按需下载/回传记录。挂载目录后，仅在打开具体文件时触发按需下载。" => "No activity yet. Files in mounted folders download when you open them.",
+        "尚无按需下载/回传记录。挂载目录后，仅在打开具体文件时触发按需下载。" => {
+            "No activity yet. Files in mounted folders download when you open them."
+        }
         "按需下载" => "On demand",
         "待回传" => "Pending",
         "自动回传" => "Uploaded",
@@ -319,7 +430,9 @@ fn english_label(label: &str) -> &str {
         "展开" => "Expand",
         "收起" => "Collapse",
         "隐藏" => "Hide",
-        "所有标签的上传和下载会显示在这里" => "Uploads and downloads from all tabs appear here",
+        "所有标签的上传和下载会显示在这里" => {
+            "Uploads and downloads from all tabs appear here"
+        }
         "搜索日志…" => "Search logs…",
         "Debug 监控与日志" => "Debug & Logs",
         "连续测帧" => "Continuous",
@@ -338,9 +451,13 @@ fn english_label(label: &str) -> &str {
         "已打开，保存即自动回传" => "Open · Upload on save",
         "远端有冲突，已跳过自动覆盖" => "Remote file changed. Upload skipped.",
         "当前协议不支持远端 SSH 终端" => "This protocol does not support SSH terminals",
-        "输入 sftp://user@host/path、s3://bucket 或 s3+http://host:9000..." => "Enter sftp://user@host/path, s3://bucket or s3+http://host:9000...",
+        "输入 sftp://user@host/path、s3://bucket 或 s3+http://host:9000..." => {
+            "Enter sftp://user@host/path, s3://bucket or s3+http://host:9000..."
+        }
         "⌕  过滤 · 回车递归 · re: 正则" => "⌕ Filter · ↵ recursive · re: regex",
-        "选择书签或输入 SFTP、FTP、FTPS 或 S3 地址连接" => "Choose a bookmark or enter an SFTP, FTP, FTPS or S3 address.",
+        "选择书签或输入 SFTP、FTP、FTPS 或 S3 地址连接" => {
+            "Choose a bookmark or enter an SFTP, FTP, FTPS or S3 address."
+        }
         "等待认证" => "Awaiting authentication",
         "连接中…" => "Connecting…",
         "新连接" => "New Connection",
@@ -349,9 +466,13 @@ fn english_label(label: &str) -> &str {
         "请输入目标主机或 sftp:// / s3:// URI" => "Enter a host, sftp:// or s3:// URI",
         "URI 缺少主机名" => "Missing host in URI",
         "请先连接服务器后再拖入上传" => "Connect to a server before dropping files.",
-        "POSIX path of (choose file with prompt \"选择要上传的文件\")" => "POSIX path of (choose file with prompt \"Choose a file to upload\")",
+        "POSIX path of (choose file with prompt \"选择要上传的文件\")" => {
+            "POSIX path of (choose file with prompt \"Choose a file to upload\")"
+        }
         "上传完成" => "Upload complete",
-        "POSIX path of (choose file with prompt \"选择 Cyberduck .duck 书签文件\")" => "POSIX path of (choose file with prompt \"Choose a Cyberduck .duck bookmark\")",
+        "POSIX path of (choose file with prompt \"选择 Cyberduck .duck 书签文件\")" => {
+            "POSIX path of (choose file with prompt \"Choose a Cyberduck .duck bookmark\")"
+        }
         "预览已加载" => "Preview loaded",
         "SHA-256 计算完成" => "SHA-256 calculated",
         "解压完成" => "Extraction complete",
@@ -359,7 +480,6 @@ fn english_label(label: &str) -> &str {
         "服务端未返回磁盘配额信息" => "Server did not return quota information.",
         "正在回传并卸载按需挂载目录..." => "Uploading changes and unmounting…",
         "已卸载按需挂载目录" => "Folder unmounted",
-        "SSH 侧栏  ⌥⌘S" => "SSH sidebar  ⌥⌘S",
         "左侧" => "Left",
         "右侧" => "Right",
         "分组" => "Group",
@@ -369,11 +489,17 @@ fn english_label(label: &str) -> &str {
         "+ 分组" => "+ Group",
         "重命名" => "Rename",
         "无法读取分组" => "Could not load groups",
-        "删除分组？书签将移入「未分组」。" => "Delete group? Bookmarks will move to Ungrouped.",
-        "分组操作失败，请使用不重复的 1–32 字符名称" => "Could not update group. Use a unique name of 1–32 characters.",
+        "删除分组？书签将移入「未分组」。" => {
+            "Delete group? Bookmarks will move to Ungrouped."
+        }
+        "分组操作失败，请使用不重复的 1–32 字符名称" => {
+            "Could not update group. Use a unique name of 1–32 characters."
+        }
         "关闭 SSH 侧栏 · ⌥⌘S" => "Close SSH sidebar · ⌥⌘S",
         "添加第一台主机" => "Add your first host",
-        "一个书签可用于 SSH 和 SFTP。也可以在 ~/.ssh/config 添加别名后刷新。" => "Use one bookmark for SSH and SFTP. Or add an alias in ~/.ssh/config and refresh.",
+        "一个书签可用于 SSH 和 SFTP。也可以在 ~/.ssh/config 添加别名后刷新。" => {
+            "Use one bookmark for SSH and SFTP. Or add an alias in ~/.ssh/config and refresh."
+        }
         "新建主机书签" => "Add host bookmark",
         "双击打开 SSH" => "Double-click to open SSH",
         "双击打开 SFTP" => "Double-click to open SFTP",
@@ -381,6 +507,8 @@ fn english_label(label: &str) -> &str {
         "书签" => "Bookmarks",
         "连接中..." => "Connecting…",
         "重新连接" => "Reconnect",
+        "前往目录" => "Go to Folder",
+        "路径" => "Path",
         "连接" => "Connect",
         "断开" => "Disconnect",
         "已断开连接" => "Disconnected",
@@ -405,13 +533,27 @@ fn english_label(label: &str) -> &str {
         "阿里云 OSS" => "Alibaba OSS",
         "天翼云 OOS" => "CT Cloud OOS",
         "华为云 OBS" => "Huawei OBS",
-        "自定义 S3 兼容服务。切换预设会重置连接参数并清空密钥。" => "Custom S3 service. Switching presets resets connection fields and clears keys.",
-        "美国东部（弗吉尼亚北部）· 请按桶所在区域同时修改 Region 和 Endpoint。" => "US East (N. Virginia). Set both Region and Endpoint to match the bucket.",
-        "杭州 · 使用 OSS 的 S3 兼容域名和该服务的密钥，非原生 OSS 接口。" => "Hangzhou. Use the S3-compatible endpoint and OSS keys. Native OSS APIs are unavailable.",
-        "仅限经典版 I 型 · 中国大陆统一入口。独立资源池请按控制台填写，其他产品用自定义。" => "Classic Type I only. Mainland China endpoint. Check your console for dedicated pools. Use Custom for other products.",
-        "北京四 · 仅限支持 S3 的桶。自动尝试 V4 / V2，不支持 OBS 原生签名。" => "Beijing 4. S3-compatible buckets only. Auto tries V4 / V2. Native OBS signing is unavailable.",
-        "请填写有效的服务域名，桶名和路径请单独填写。" => "Enter the service hostname. Specify the bucket and path separately.",
-        "请按服务商控制台填写签名区域。" => "Enter the signing region from the provider console.",
+        "自定义 S3 兼容服务。切换预设会重置连接参数并清空密钥。" => {
+            "Custom S3 service. Switching presets resets connection fields and clears keys."
+        }
+        "美国东部（弗吉尼亚北部）· 请按桶所在区域同时修改 Region 和 Endpoint。" => {
+            "US East (N. Virginia). Set both Region and Endpoint to match the bucket."
+        }
+        "杭州 · 使用 OSS 的 S3 兼容域名和该服务的密钥，非原生 OSS 接口。" => {
+            "Hangzhou. Use the S3-compatible endpoint and OSS keys. Native OSS APIs are unavailable."
+        }
+        "仅限经典版 I 型 · 中国大陆统一入口。独立资源池请按控制台填写，其他产品用自定义。" => {
+            "Classic Type I only. Mainland China endpoint. Check your console for dedicated pools. Use Custom for other products."
+        }
+        "北京四 · 仅限支持 S3 的桶。自动尝试 V4 / V2，不支持 OBS 原生签名。" => {
+            "Beijing 4. S3-compatible buckets only. Auto tries V4 / V2. Native OBS signing is unavailable."
+        }
+        "请填写有效的服务域名，桶名和路径请单独填写。" => {
+            "Enter the service hostname. Specify the bucket and path separately."
+        }
+        "请按服务商控制台填写签名区域。" => {
+            "Enter the signing region from the provider console."
+        }
         "保存 S3 书签" => "Save S3 Bookmark",
         "主机" => "Host",
         "端口" => "Port",
@@ -422,11 +564,15 @@ fn english_label(label: &str) -> &str {
         "Tab 切换字段 · ↵ 保存" => "Tab to move · ↵ to save",
         "书签名称" => "Bookmark name",
         "跳板机 · ProxyJump" => "Jump hosts · ProxyJump",
-        "不能同时使用 ProxyJump 和 ProxyCommand" => "ProxyJump and ProxyCommand cannot be combined",
+        "不能同时使用 ProxyJump 和 ProxyCommand" => {
+            "ProxyJump and ProxyCommand cannot be combined"
+        }
         "默认远程目录" => "Default remote folder",
         "+ 新建" => "+ New",
         "收藏" => "Save",
-        "还没有书签。新建连接，或导入 JSON、CSV、.duck 文件。" => "Add a connection or import a JSON, CSV or .duck file.",
+        "还没有书签。新建连接，或导入 JSON、CSV、.duck 文件。" => {
+            "Add a connection or import a JSON, CSV or .duck file."
+        }
         "导入" => "Import",
         "导出" => "Export",
         "不含密码" => "Without passwords",
@@ -435,12 +581,20 @@ fn english_label(label: &str) -> &str {
         "书签导入失败" => "Bookmark import failed",
         "书签导入失败，未写入任何书签" => "Import failed. No bookmarks were added.",
         "仅 SSH / SFTP 书签可导入密码" => "Only SSH / SFTP bookmarks accept passwords",
-        "导入失败，部分新密码无法清理，请检查系统钥匙串" => "Import failed. Check Keychain for new items that could not be removed.",
+        "导入失败，部分新密码无法清理，请检查系统钥匙串" => {
+            "Import failed. Check Keychain for new items that could not be removed."
+        }
         "仅导入书签" => "Import without passwords",
-        "写入失败，请检查文件夹权限" => "Cannot write the file. Check folder permissions.",
+        "写入失败，请检查文件夹权限" => {
+            "Cannot write the file. Check folder permissions."
+        }
         "分组名称须为 1–32 个字符" => "Group names must be 1–32 characters long",
-        "含本机专用 SSH 配置或 ProxyCommand，无法安全导出" => "Cannot safely export a custom SSH config or ProxyCommand",
-        "密码保存失败，请检查钥匙串授权或只导入书签" => "Check Keychain access or import without passwords.",
+        "含本机专用 SSH 配置或 ProxyCommand，无法安全导出" => {
+            "Cannot safely export a custom SSH config or ProxyCommand"
+        }
+        "密码保存失败，请检查钥匙串授权或只导入书签" => {
+            "Check Keychain access or import without passwords."
+        }
         "导入并记住密码" => "Import and save passwords",
         "导出时包含 SSH 密码？" => "Include SSH passwords in the export?",
         "当前筛选下没有已保存的书签" => "No saved bookmarks match this filter",
@@ -448,27 +602,45 @@ fn english_label(label: &str) -> &str {
         "文件已存在，请换一个文件名" => "File exists. Choose another name.",
         "无法生成书签文件" => "Could not create bookmark file",
         "无法读取书签文件" => "Could not read bookmark file",
-        "无法读取已保存密码，请检查钥匙串或仅导出书签" => "Check Keychain access or export without passwords.",
+        "无法读取已保存密码，请检查钥匙串或仅导出书签" => {
+            "Check Keychain access or export without passwords."
+        }
         "明文导出密码" => "Include plaintext passwords",
-        "最多导入 5000 条书签，文件不超过 8 MiB" => "Import up to 5,000 bookmarks in a file of up to 8 MiB",
+        "最多导入 5000 条书签，文件不超过 8 MiB" => {
+            "Import up to 5,000 bookmarks in a file of up to 8 MiB"
+        }
         "请使用 JSON 书签数组" => "Expected a JSON array of bookmarks",
-        "请按分组导出，每批最多 5000 条、8 MiB" => "Export by group, up to 5,000 bookmarks or 8 MiB per file",
+        "请按分组导出，每批最多 5000 条、8 MiB" => {
+            "Export by group, up to 5,000 bookmarks or 8 MiB per file"
+        }
         "请检查 FTP 主机与用户名" => "Check the FTP host and username",
-        "请检查主机名，端口需单独填写" => "Check the host. Enter the port separately.",
+        "请检查主机名，端口需单独填写" => {
+            "Check the host. Enter the port separately."
+        }
         "请选择 .json 或 .csv 文件" => "Choose a .json or .csv file",
         "跳板机格式无效" => "Invalid ProxyJump format",
         "选择 JSON 或 CSV 书签文件" => "Choose a JSON or CSV bookmark file",
-        "仅导出已保存的书签和分组，不含 SSH Config 别名、私钥、云密钥或令牌。" => "Exports saved bookmarks and groups only. Excludes SSH Config aliases, private keys, cloud secrets and tokens.",
+        "仅导出已保存的书签和分组，不含 SSH Config 别名、私钥、云密钥或令牌。" => {
+            "Exports saved bookmarks and groups only. Excludes SSH Config aliases, private keys, cloud secrets and tokens."
+        }
         "+ 新建 SFTP 书签" => "+ New SFTP Bookmark",
         "+ 新建 S3 书签" => "+ New S3 Bookmark",
         "SFTP 书签" => "SFTP Bookmarks",
         "S3 对象存储" => "S3 Storage",
-        "暂无 SFTP 书签。点击右上角「+ 新建」添加，或从 SSH Config 收藏。" => "No SFTP bookmarks. Click + New or save an SSH Config host.",
-        "暂无 S3 书签。点击右上角「+ 新建」配置 AWS S3 或兼容对象存储。" => "No S3 bookmarks. Click + New to add an S3-compatible service.",
-        "未在 ~/.ssh/config 中发现可用主机别名。" => "No host aliases found in ~/.ssh/config.",
+        "暂无 SFTP 书签。点击右上角「+ 新建」添加，或从 SSH Config 收藏。" => {
+            "No SFTP bookmarks. Click + New or save an SSH Config host."
+        }
+        "暂无 S3 书签。点击右上角「+ 新建」配置 AWS S3 或兼容对象存储。" => {
+            "No S3 bookmarks. Click + New to add an S3-compatible service."
+        }
+        "未在 ~/.ssh/config 中发现可用主机别名。" => {
+            "No host aliases found in ~/.ssh/config."
+        }
         "双击或回车连接" => "Double-click or ↵ to connect",
         "书签与连接" => "Bookmarks & Connections",
-        "右键文件夹选择「在本地编辑器打开」" => "Right-click a folder and choose Open in Local Editor.",
+        "右键文件夹选择「在本地编辑器打开」" => {
+            "Right-click a folder and choose Open in Local Editor."
+        }
         "打开" => "Open",
         "回传" => "Upload",
         "卸载" => "Unmount",
@@ -478,15 +650,33 @@ fn english_label(label: &str) -> &str {
         "权限" => "Permissions",
         "修改时间" => "Modified",
         "连接到服务器" => "Connect to a Server",
-        "在上方输入 SFTP 或 S3 地址，也可以从书签选择主机。" => "Enter an SFTP or S3 address above, or choose a bookmark.",
-        "请按桶所在区域同时核对 Region 和 Endpoint。" => "Check that Region and Endpoint both match the bucket location.",
-        "签名不匹配。请核对密钥、签名版本和 Region。" => "Signature mismatch. Check the secret key, signature version and Region.",
-        "请核对 Access Key ID、Secret Access Key 和临时令牌的有效期。" => "Check the access key ID, secret access key and temporary token expiry.",
-        "无法列出所有桶。若仅有单桶权限，请填写 Bucket 后重试。" => "Cannot list all buckets. If you have access to one bucket, enter its name in Bucket and retry.",
-        "请检查当前密钥是否有权列出该桶和目录。" => "Check whether this key can list the bucket and folder.",
-        "请核对 Bucket、目录和桶所在区域。" => "Check the bucket name, folder and region.",
-        "请检查 Endpoint、端口、HTTPS 设置和网络连接。" => "Check the endpoint, port, HTTPS setting and network connection.",
-        "请核对 Region、Endpoint 和服务支持的寻址模式。" => "Check the region, endpoint and supported addressing style.",
+        "在上方输入 SFTP 或 S3 地址，也可以从书签选择主机。" => {
+            "Enter an SFTP or S3 address above, or choose a bookmark."
+        }
+        "请按桶所在区域同时核对 Region 和 Endpoint。" => {
+            "Check that Region and Endpoint both match the bucket location."
+        }
+        "签名不匹配。请核对密钥、签名版本和 Region。" => {
+            "Signature mismatch. Check the secret key, signature version and Region."
+        }
+        "请核对 Access Key ID、Secret Access Key 和临时令牌的有效期。" => {
+            "Check the access key ID, secret access key and temporary token expiry."
+        }
+        "无法列出所有桶。若仅有单桶权限，请填写 Bucket 后重试。" => {
+            "Cannot list all buckets. If you have access to one bucket, enter its name in Bucket and retry."
+        }
+        "请检查当前密钥是否有权列出该桶和目录。" => {
+            "Check whether this key can list the bucket and folder."
+        }
+        "请核对 Bucket、目录和桶所在区域。" => {
+            "Check the bucket name, folder and region."
+        }
+        "请检查 Endpoint、端口、HTTPS 设置和网络连接。" => {
+            "Check the endpoint, port, HTTPS setting and network connection."
+        }
+        "请核对 Region、Endpoint 和服务支持的寻址模式。" => {
+            "Check the region, endpoint and supported addressing style."
+        }
         "S3 连接失败" => "S3 connection failed",
         "编辑书签" => "Edit bookmark",
         "修改地址" => "Edit address",
@@ -523,7 +713,9 @@ fn english_label(label: &str) -> &str {
         "信任并保存到 known_hosts" => "Trust and Save to known_hosts",
         "确认" => "Confirm",
         "解锁" => "Unlock",
-        "多因素认证 (Keyboard-Interactive)" => "Multi-Factor Authentication (Keyboard-Interactive)",
+        "多因素认证 (Keyboard-Interactive)" => {
+            "Multi-Factor Authentication (Keyboard-Interactive)"
+        }
         "提交" => "Submit",
         "新建远端文件夹" => "New Remote Folder",
         "创建" => "Create",
@@ -579,9 +771,22 @@ fn english_label(label: &str) -> &str {
 #[test]
 fn connection_and_status_labels_have_english_text() {
     for label in [
-        "新建 S3 连接", "自定义", "阿里云 OSS", "天翼云 OOS", "华为云 OBS",
-        "所有分组", "未分组", "重命名", "分组名称", "网络接收速率", "内存使用率",
-        "处理器使用率", "字号与编码", "连接中…", "本地终端", "未连接",
+        "新建 S3 连接",
+        "自定义",
+        "阿里云 OSS",
+        "天翼云 OOS",
+        "华为云 OBS",
+        "所有分组",
+        "未分组",
+        "重命名",
+        "分组名称",
+        "网络接收速率",
+        "内存使用率",
+        "处理器使用率",
+        "字号与编码",
+        "连接中…",
+        "本地终端",
+        "未连接",
     ] {
         assert_ne!(english_label(label), label);
     }

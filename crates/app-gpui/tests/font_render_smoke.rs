@@ -10,9 +10,7 @@ fn main() {
         "expected AppleTextSystem font list to be non-empty (got NoopTextSystem?)"
     );
 
-    let font_id = ts
-        .font_id(&Font::default())
-        .expect("resolve .SystemUIFont");
+    let font_id = ts.font_id(&Font::default()).expect("resolve .SystemUIFont");
 
     let text = "连接 OreoTerm";
     let layout = ts.layout_line(
@@ -24,10 +22,7 @@ fn main() {
         }],
     );
 
-    assert!(
-        !layout.runs.is_empty(),
-        "expected shaped runs for '{text}'"
-    );
+    assert!(!layout.runs.is_empty(), "expected shaped runs for '{text}'");
     assert!(
         f32::from(layout.width) > 0.0,
         "expected non-zero layout width, got {:?}",

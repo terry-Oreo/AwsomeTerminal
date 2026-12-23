@@ -2,8 +2,34 @@
 use crate::theme;
 use gpui::{Svg, prelude::*, px, svg};
 
+/// In-window panels have no AppKit title bar of their own.
+pub(crate) fn popup_close(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    gpui::div()
+        .id(id)
+        .group("popup-close")
+        .flex_none()
+        .size(px(24.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(theme::tint(theme::text_primary(), 0.08))
+        .hover(|s| s.bg(theme::tint(theme::text_primary(), 0.16)))
+        .active(|s| s.bg(theme::tint(theme::text_primary(), 0.22)))
+        .tooltip(crate::terminal::hint(crate::i18n::tr("关闭")))
+        .child(
+            Icon::Close
+                .view(16.)
+                .group_hover("popup-close", |s| s.text_color(theme::text_primary())),
+        )
+}
+
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Remote,
+    Search,
+    Undo,
     Server,
     Terminal,
     Folder,
@@ -47,6 +73,11 @@ impl Icon {
             };
         }
         let data = match self {
+            Self::Remote => path!(
+                "M20 9H4Q2 9 2 7V5Q2 3 4 3H20Q22 3 22 5V7Q22 9 20 9ZM5.5 6H6M9 6H10M10 12H4Q2 12 2 14V16Q2 18 4 18H8M5.5 15H6M13 14H22M19 11L22 14L19 17M20 20H11M14 17L11 20L14 23"
+            ),
+            Self::Search => path!("M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10ZM15 15L21 21"),
+            Self::Undo => path!("M3 10A9 9 0 1 1 4.5 17M3 4V10H9"),
             Self::Server => path!("M3 4H21V10H3ZM3 14H21V20H3ZM6 7H7M6 17H7M11 7H17M11 17H17"),
             Self::Terminal => path!("M2 5H22V19H2ZM6 9L9 12L6 15M12 15H17"),
             Self::Folder => {

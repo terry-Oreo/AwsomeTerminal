@@ -3,6 +3,17 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// Bare names in the connection bar remain SSH hosts or aliases. The folder
+/// editor also accepts a single relative component, such as "logs".
+pub fn is_path_address(text: &str) -> bool {
+    let text = text.trim();
+    matches!(text, "." | "..")
+        || text.starts_with('/')
+        || text.starts_with("./")
+        || text.starts_with("../")
+        || (text.contains('/') && !text.contains(':'))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortColumn {
     Name,
@@ -236,6 +247,36 @@ pub fn pattern(input: &str) -> Result<regex::Regex, regex::Error> {
         regex::RegexBuilder::new(&regex::escape(input))
             .case_insensitive(true)
             .build()
+    }
+}
+
+#[test]
+fn path_addresses_keep_hosts_and_connection_urls_distinct() {
+    for input in [
+        "/",
+        " /发布 文件 ",
+        ".",
+        "..",
+        "./log",
+        "../data",
+        "a/b",
+        "/a:b/c",
+    ] {
+        assert!(is_path_address(input), "{input}");
+    }
+    for input in [
+        "",
+        "prod",
+        "example.org",
+        "user@host",
+        "sftp://host/dir",
+        "ssh://host",
+        "ftps://user@host/dir",
+        "s3+https://host/bucket",
+        "s3://bucket/a",
+        "rclone://drive/docs",
+    ] {
+        assert!(!is_path_address(input), "{input}");
     }
 }
 

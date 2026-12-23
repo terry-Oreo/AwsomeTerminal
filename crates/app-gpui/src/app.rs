@@ -1,8 +1,8 @@
-use crate::i18n::tr;
 use crate::bridge::{
     BackendBridge, EditorWatchInfo, GuiInteractionRequest, MountedFolderInfo, SshConfigHost,
 };
-use crate::browser_state::{BrowserState, SortColumn, SortOrder};
+use crate::browser_state::{BrowserState, SortColumn, SortOrder, is_path_address};
+use crate::i18n::tr;
 use crate::text_input::TextInput;
 use crate::{icons::Icon, theme};
 use core_model::{
@@ -39,15 +39,20 @@ struct ContextMenuState {
 }
 
 mod bookmark;
-mod exchange;
-mod ftp;
+mod bookmark_list;
 mod connection_error;
+mod context_menu;
+mod dialogs;
+mod exchange;
+mod file_list;
+mod ftp;
 mod groups;
-mod synchronize;
-mod relay;
 mod limits;
 mod object;
+mod relay;
 mod search;
+mod synchronize;
+mod transfers;
 mod vault;
 
 enum ModalState {
@@ -93,7 +98,10 @@ enum ModalState {
         recursive: bool,
         input: Entity<TextInput>,
     },
-    MoveSelection { entries: Vec<FileEntry>, input: Entity<TextInput> },
+    MoveSelection {
+        entries: Vec<FileEntry>,
+        input: Entity<TextInput>,
+    },
     Chmod {
         paths: Vec<RemotePath>,
         input: Entity<TextInput>,
@@ -134,8 +142,13 @@ impl From<Vec<SftpProfile>> for BookmarkGroups {
     fn from(bookmarks: Vec<SftpProfile>) -> Self {
         let mut groups = Self::default();
         for p in bookmarks {
-            let group = if p.protocol.is_ftp() { &mut groups.ftp }
-                else if p.is_s3() { &mut groups.s3 } else { &mut groups.sftp };
+            let group = if p.protocol.is_ftp() {
+                &mut groups.ftp
+            } else if p.is_s3() {
+                &mut groups.s3
+            } else {
+                &mut groups.sftp
+            };
             group.push(Arc::new(p));
         }
         groups
@@ -143,7 +156,10 @@ impl From<Vec<SftpProfile>> for BookmarkGroups {
 }
 
 // Each visible group contributes one header followed by its rows.
-fn bookmark_row(groups: &[(BookmarkCategory, usize)], mut row: usize) -> Option<(BookmarkCategory, usize, Option<usize>)> {
+fn bookmark_row(
+    groups: &[(BookmarkCategory, usize)],
+    mut row: usize,
+) -> Option<(BookmarkCategory, usize, Option<usize>)> {
     for &(category, count) in groups {
         if row <= count {
             return Some((category, count, row.checked_sub(1)));
@@ -167,6 +183,7 @@ pub struct MySftpApp {
     search: Option<tokio::task::AbortHandle>,
     drag_origin: Option<(Point<Pixels>, usize)>,
     quick_connect_input: Entity<TextInput>,
+    path_input: Entity<TextInput>,
     filter_input: Entity<TextInput>,
     bookmarks: BookmarkGroups,
     groups: groups::Groups,
@@ -195,42 +212,63 @@ impl MySftpApp {
 
         let quick_connect_input = cx.new(|cx| {
             let weak_for_submit = app_weak.clone();
-            TextInput::new(
-                "sftp://user@host  ·  ftps://user@host  ·  s3://bucket  ·  rclone://remote",
-                cx,
-            )
-            .address()
-            .on_submit(move |val, window, cx| {
-                let text = val.to_string();
-                if let Some(ent) = weak_for_submit.upgrade() {
-                    ent.update(cx, |app, cx| {
-                        app.connect_from_uri(&text, window, cx);
+            TextInput::new("sftp://user@host  ·  s3://bucket  ·  rclone://remote", cx)
+                .address()
+                .native_input()
+                .on_submit(move |val, window, cx| {
+                    let text = val.to_string();
+                    let app = weak_for_submit.clone();
+                    // A path submission clears this input. Release its key handler first.
+                    window.defer(cx, move |window, cx| {
+                        let _ = app.update(cx, |app, cx| app.connect_from_uri(&text, window, cx));
                     });
-                }
-            })
+                })
+        });
+
+        // The toolbar button follows the destination entered in the address bar.
+        cx.observe(&quick_connect_input, |_, _, cx| cx.notify())
+            .detach();
+
+        let path_input = cx.new(|cx| {
+            let app = app_weak.clone();
+            TextInput::new(tf!("输入目录路径", "Enter a folder path"), cx)
+                .native_input()
+                .on_submit(move |value, window, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        if !app.has_overlay() {
+                            window.focus(&app.focus_handle, cx);
+                            app.open_path(value, cx);
+                        }
+                    });
+                })
         });
 
         let filter_input = cx.new(|cx| {
             let weak_for_change = app_weak.clone();
             let search = app_weak.clone();
-            TextInput::new("⌕  过滤 · 回车递归 · re: 正则", cx).on_submit(move |val, _, cx| {
-                if let Some(ent) = search.upgrade() {
-                    ent.update(cx, |app, cx| app.search_tree(val, cx));
-                }
-            }).on_change(move |val, _window, cx| {
-                let f = val.to_string();
-                if let Some(ent) = weak_for_change.upgrade() {
-                    ent.update(cx, |app, cx| {
-                        if let Some(task) = app.search.take() { task.abort(); }
-                        app.browser.set_filter(f);
-                        cx.notify();
-                    });
-                }
-            })
+            TextInput::new("⌕  过滤 · 回车递归 · re: 正则", cx)
+                .on_submit(move |val, _, cx| {
+                    if let Some(ent) = search.upgrade() {
+                        ent.update(cx, |app, cx| app.search_tree(val, cx));
+                    }
+                })
+                .on_change(move |val, _window, cx| {
+                    let f = val.to_string();
+                    if let Some(ent) = weak_for_change.upgrade() {
+                        ent.update(cx, |app, cx| {
+                            if let Some(task) = app.search.take() {
+                                task.abort();
+                                app.set_status(tr("已取消"), false, cx);
+                            }
+                            app.browser.set_filter(f);
+                            cx.notify();
+                        });
+                    }
+                })
         });
 
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
+        window.focus(&quick_connect_input.focus_handle(cx), cx);
 
         Self {
             bridge,
@@ -240,6 +278,7 @@ impl MySftpApp {
             search: None,
             drag_origin: None,
             quick_connect_input,
+            path_input,
             filter_input,
             bookmarks: BookmarkGroups::default(),
             groups: groups::Groups::default(),
@@ -253,7 +292,7 @@ impl MySftpApp {
             bookmark_category: BookmarkCategory::All,
             bookmark_updates: None,
             navigation: 0,
-            status_message: "选择书签或输入 SFTP、FTP、FTPS 或 S3 地址连接".into(),
+            status_message: String::new(),
             status_is_error: false,
             s3_failure: None,
             connecting: false,
@@ -264,6 +303,7 @@ impl MySftpApp {
     }
 
     fn spawn_interaction_listener(
+        mut window: gpui::AnyWindowHandle,
         host: String,
         mut rx: mpsc::UnboundedReceiver<GuiInteractionRequest>,
         cx: &mut Context<Self>,
@@ -271,7 +311,11 @@ impl MySftpApp {
         cx.spawn(async move |this, cx| {
             while let Some(req) = rx.recv().await {
                 if let GuiInteractionRequest::Conflict { ctx, upload, reply } = req {
-                    let Ok(window) = this.update(cx, |s, _| s.window) else { break };
+                    // A transfer outlives its file tab. Keep the window handle for
+                    // conflicts, following the live tab if it moves to a new window.
+                    if let Ok(current) = this.update(cx, |s, _| s.window) {
+                        window = current;
+                    }
                     let _ = reply.send(crate::conflicts::ask(window, &host, upload, ctx, cx).await);
                     continue;
                 }
@@ -357,7 +401,12 @@ impl MySftpApp {
     }
 
     fn finish_password(&mut self, accept: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ModalState::Password { input, reply: Some(tx), .. }) = self.modal.take() {
+        if let Some(ModalState::Password {
+            input,
+            reply: Some(tx),
+            ..
+        }) = self.modal.take()
+        {
             let _ = tx.send(accept.then(|| input.read(cx).value().to_string()));
         }
         w.focus(&self.focus_handle, cx);
@@ -382,7 +431,9 @@ impl MySftpApp {
                 let owner = self.focus_handle.clone();
                 cx.defer(move |cx| {
                     let _ = window.update(cx, |_, w, cx| {
-                        if owner.contains_focused(w, cx) { w.focus(&focus.focus_handle(cx), cx); }
+                        if owner.contains_focused(w, cx) {
+                            w.focus(&focus.focus_handle(cx), cx);
+                        }
                     });
                 });
                 ModalState::Password {
@@ -441,17 +492,40 @@ impl MySftpApp {
         cx.notify();
     }
 
-    fn open_external(&mut self, name: String, mounted: Option<PathBuf>, root: RemotePath, cx: &mut Context<Self>) {
-        if self.connecting { return; }
-        let label = mounted.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| format!("rclone://{name}"));
+    fn open_external(
+        &mut self,
+        name: String,
+        mounted: Option<PathBuf>,
+        root: RemotePath,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connecting {
+            return;
+        }
+        let label = mounted
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("rclone://{name}"));
         let connection = self.bridge.new_connection(&label, None);
-        Self::spawn_interaction_listener(label.clone(), connection.take_interaction_rx().unwrap(), cx);
+        Self::spawn_interaction_listener(
+            self.window,
+            label.clone(),
+            connection.take_interaction_rx().unwrap(),
+            cx,
+        );
         self.connecting = true;
-        self.set_status(tf!("正在连接 {label}…", "Connecting to {label}…"), false, cx);
+        self.set_status(
+            tf!("正在连接 {label}…", "Connecting to {label}…"),
+            false,
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let bridge = connection.clone();
             let dir = root.clone();
-            let result = connection.rt.spawn(async move { bridge.connect_external(name, mounted, &dir).await }).await;
+            let result = connection
+                .rt
+                .spawn(async move { bridge.connect_external(name, mounted, &dir).await })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 s.connecting = false;
                 match result {
@@ -462,31 +536,98 @@ impl MySftpApp {
                         s.bridge = connection;
                         s.connected_label = Some(label.clone());
                         s.browser.set_directory(root, entries);
-                        s.quick_connect_input.update(cx, |input, cx| input.connected(Some(label.clone()), cx));
+                        s.quick_connect_input
+                            .update(cx, |input, cx| input.connected(Some(label.clone()), cx));
                         s.set_status(label, false, cx);
                     }
                     Ok(Err(e)) => s.set_status(e.to_string(), true, cx),
                     Err(e) => s.set_status(e.to_string(), true, cx),
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
-    fn connect_from_uri(&mut self, raw: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn edit_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_overlay() || self.s3_failure.is_some() {
+            return;
+        }
+        self.context_menu = None;
+        if self.bridge.current_session().is_some() {
+            self.path_input.update(cx, |input, cx| {
+                input.focus_and_select(Some(self.browser.current_dir.as_str()), window, cx);
+            });
+        } else {
+            self.quick_connect_input.update(cx, |input, cx| {
+                input.focus_and_select(None, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn open_path(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let path = raw.trim();
+        if path.is_empty() {
+            return;
+        }
+        if self.bridge.current_session().is_none() {
+            self.set_status(tf!("请先连接服务器", "Connect to a server first"), true, cx);
+        } else if path.contains("://") && !path.starts_with('/') {
+            self.set_status(
+                tf!(
+                    "请在顶部地址栏输入连接地址",
+                    "Enter connection URLs in the address bar above"
+                ),
+                true,
+                cx,
+            );
+        } else {
+            self.navigate_to(self.browser.current_dir.join(path), cx);
+        }
+    }
+
+    fn connect_from_uri(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_overlay() {
+            return;
+        }
         let trimmed = raw.trim();
+        if is_path_address(trimmed) {
+            if self.bridge.current_session().is_some() {
+                self.quick_connect_input
+                    .update(cx, |input, cx| input.clear(cx));
+                window.focus(&self.focus_handle, cx);
+            }
+            self.open_path(trimmed, cx);
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
         if trimmed.is_empty() {
             if let Some(profile) = self.bridge.active_profile() {
                 self.connect_profile(profile, cx);
                 return;
             }
             match self.bridge.external_reconnect() {
-                Ok(Some((name, mounted))) => self.open_external(name, mounted, self.browser.current_dir.clone(), cx),
+                Ok(Some((name, mounted))) => {
+                    self.open_external(name, mounted, self.browser.current_dir.clone(), cx)
+                }
                 Err(e) => self.set_status(e.to_string(), true, cx),
-                Ok(None) => self.set_status(tf!("请输入主机或 SFTP、FTP、FTPS、S3、rclone 地址", "Enter a host or an SFTP, FTP, FTPS, S3 or rclone address"), true, cx),
+                Ok(None) => self.set_status(
+                    tf!(
+                        "请输入主机或 SFTP、FTP、FTPS、S3、rclone 地址",
+                        "Enter a host or an SFTP, FTP, FTPS, S3 or rclone address"
+                    ),
+                    true,
+                    cx,
+                ),
             }
             return;
         }
-        if trimmed.split_once(':').is_some_and(|(scheme, _)| matches!(scheme.to_ascii_lowercase().as_str(), "ftp" | "ftps" | "ftps-implicit")) {
+        if trimmed.split_once(':').is_some_and(|(scheme, _)| {
+            matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "ftp" | "ftps" | "ftps-implicit"
+            )
+        }) {
             match ftp::parse(trimmed) {
                 Ok(p) => self.connect_profile(p, cx),
                 Err(e) => self.set_status(e, true, cx),
@@ -517,24 +658,10 @@ impl MySftpApp {
             return;
         }
         let profile = if trimmed.starts_with("sftp://") || trimmed.starts_with("ssh://") {
-            match Url::parse(trimmed) {
-                Ok(url) => {
-                    let Some(host) = url.host_str() else {
-                        self.set_status(tr("URI 缺少主机名"), true, cx);
-                        return;
-                    };
-                    let mut p = SftpProfile::new(host);
-                    p.port = url.port();
-                    if !url.username().is_empty() {
-                        p.username = Some(url.username().to_string());
-                    }
-                    if !url.path().is_empty() && url.path() != "/" {
-                        p.default_path = Some(url.path().to_string());
-                    }
-                    p
-                }
-                Err(e) => {
-                    self.set_status(tf!("无效 URI: {e}", "Invalid URI: {e}"), true, cx);
+            match sftp_location(trimmed) {
+                Ok(profile) => profile,
+                Err(message) => {
+                    self.set_status(message, true, cx);
                     return;
                 }
             }
@@ -549,58 +676,12 @@ impl MySftpApp {
     }
 
     pub(crate) fn matches_remote(&self, target: &SftpProfile) -> bool {
-        !self.connecting && self.bridge.current_session().is_some()
-            && self.bridge.active_profile().is_some_and(|p| same_endpoint(&p, target))
-    }
-
-    pub(crate) fn upload_local_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.upload_to(paths, self.browser.current_dir.clone(), cx);
-    }
-
-    pub(crate) fn upload_to(&mut self, paths: Vec<PathBuf>, target_dir: RemotePath, cx: &mut Context<Self>) {
-        if paths.is_empty() {
-            return;
-        }
-        if self.bridge.current_session().is_none() {
-            self.set_status(tr("请先连接服务器后再拖入上传"), true, cx);
-            return;
-        }
-        self.context_menu = None;
-        let bridge = Arc::clone(&self.bridge);
-        let count = paths.len();
-        self.set_status(tf!("正在上传 {count} 个项目到 {target_dir}...", "Uploading {count} items to {target_dir}…"), false, cx);
-        cx.spawn(async move |this, cx| {
-            let rt = Arc::clone(&bridge.rt);
-            let res = rt
-                .spawn(crate::conflicts::batch(true, async move {
-                    let mut uploaded = 0usize;
-                    let mut last_err: Option<core_model::CoreError> = None;
-                    let jobs: Vec<_> = paths.into_iter().map(|local| bridge.upload_local_path(local, &target_dir)).collect();
-                    for job in jobs {
-                        match job.await {
-                            Ok(()) => uploaded += 1,
-                            Err(e @ core_model::CoreError::Cancelled) => return (uploaded, Some(e)),
-                            Err(e) => last_err = Some(e),
-                        }
-                    }
-                    (uploaded, last_err)
-                }))
-                .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok((uploaded, None)) => {
-                    app.set_status(tf!("上传已处理 {uploaded} 项", "Processed {uploaded} upload items"), false, cx);
-                    app.refresh_current(cx);
-                }
-                Ok((uploaded, Some(e))) => {
-                    app.set_status(tf!("上传已处理 {uploaded} 项，失败: {e}", "Processed {uploaded} upload items. Error: {e}"), true, cx);
-                    if uploaded > 0 {
-                        app.refresh_current(cx);
-                    }
-                }
-                Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
-            });
-        })
-        .detach();
+        !self.connecting
+            && self.bridge.current_session().is_some()
+            && self
+                .bridge
+                .active_profile()
+                .is_some_and(|p| same_endpoint(&p, target))
     }
 
     fn connect_profile_with_creds(
@@ -642,7 +723,11 @@ impl MySftpApp {
             s3 = profile.is_s3(),
             "connecting"
         );
-        self.set_status(tf!("正在连接 {label}...", "Connecting to {label}…"), false, cx);
+        self.set_status(
+            tf!("正在连接 {label}...", "Connecting to {label}…"),
+            false,
+            cx,
+        );
 
         // Keep the URI hint free of passwords, tokens and S3 access keys.
         let host = if profile.host.contains(':') && !profile.host.starts_with('[') {
@@ -666,16 +751,24 @@ impl MySftpApp {
                 .as_deref()
                 .map(|u| format!("{u}@"))
                 .unwrap_or_default();
-            format!(
-                "{}://{user}{host}:{port}{}", profile.protocol.scheme(),
-                profile.default_path.as_deref().unwrap_or("")
-            )
+            let path = profile.default_path.as_deref().unwrap_or("");
+            // Keep a displayed address reusable, including literal "%20" in a name.
+            let path = path
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('#', "%23");
+            format!("{}://{user}{host}:{port}{path}", profile.protocol.scheme())
         };
         let protocol = profile.protocol;
         let key_only = profile.ssh_key_only();
         let s3_target = connection_error::S3Failure::new(&profile);
         let connection = self.bridge.new_connection(&label, Some(&profile));
-        Self::spawn_interaction_listener(label.clone(), connection.take_interaction_rx().unwrap(), cx);
+        Self::spawn_interaction_listener(
+            self.window,
+            label.clone(),
+            connection.take_interaction_rx().unwrap(),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let bridge = Arc::clone(&connection);
             let join = connection
@@ -769,9 +862,17 @@ impl MySftpApp {
                     Ok(Ok(entries)) => {
                         let count = entries.len();
                         app.browser.set_directory(dir.clone(), entries);
-                        app.set_status(tf!("{dir} ({count} 项)", "{dir} ({count} items)"), false, cx);
+                        app.set_status(
+                            tf!("{dir} ({count} 项)", "{dir} ({count} items)"),
+                            false,
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.set_status(tf!("列出目录失败: {e}", "Could not list folder: {e}"), true, cx),
+                    Ok(Err(e)) => app.set_status(
+                        tf!("列出目录失败: {e}", "Could not list folder: {e}"),
+                        true,
+                        cx,
+                    ),
                     Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
                 }
             });
@@ -800,7 +901,10 @@ impl MySftpApp {
         let bridge = Arc::clone(&self.bridge);
         let ed_name = tr(&editor.name).to_owned();
         self.set_status(
-            tf!("正在按需挂载 {dir} 并在 {ed_name} 中打开...", "Mounting {dir} and opening it in {ed_name}…"),
+            tf!(
+                "正在按需挂载 {dir} 并在 {ed_name} 中打开...",
+                "Mounting {dir} and opening it in {ed_name}…"
+            ),
             false,
             cx,
         );
@@ -813,7 +917,9 @@ impl MySftpApp {
                 Ok(Ok(info)) => {
                     app.mounts = app.bridge.mounted_folders_snapshot();
                     app.set_status(
-                        tf!("已按需挂载 {} -> {} (将在打开具体文件时按需下载)", "Mounted {} at {}. Files download when opened.",
+                        tf!(
+                            "已按需挂载 {} -> {} (将在打开具体文件时按需下载)",
+                            "Mounted {} at {}. Files download when opened.",
                             info.remote_root,
                             info.mount_point.display()
                         ),
@@ -821,7 +927,9 @@ impl MySftpApp {
                         cx,
                     );
                 }
-                Ok(Err(e)) => app.set_status(tf!("按需挂载失败: {e}", "Mount failed: {e}"), true, cx),
+                Ok(Err(e)) => {
+                    app.set_status(tf!("按需挂载失败: {e}", "Mount failed: {e}"), true, cx)
+                }
                 Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
             });
         })
@@ -838,7 +946,10 @@ impl MySftpApp {
         let bridge = Arc::clone(&self.bridge);
         let ed_name = tr(&editor.name).to_owned();
         self.set_status(
-            tf!("正在下载并在 {ed_name} 中打开 {file}...", "Downloading and opening {file} in {ed_name}…"),
+            tf!(
+                "正在下载并在 {ed_name} 中打开 {file}...",
+                "Downloading and opening {file} in {ed_name}…"
+            ),
             false,
             cx,
         );
@@ -851,100 +962,24 @@ impl MySftpApp {
                 Ok(Ok(info)) => {
                     app.editor_watches = app.bridge.editor_watches_snapshot();
                     app.set_status(
-                        tf!("已在 {ed_name} 打开 {}（保存文件将自动静默回传）", "Opened in {ed_name}: {}. Saves upload automatically.",
+                        tf!(
+                            "已在 {ed_name} 打开 {}（保存文件将自动静默回传）",
+                            "Opened in {ed_name}: {}. Saves upload automatically.",
                             info.remote_path
                         ),
                         false,
                         cx,
                     );
                 }
-                Ok(Err(e)) => app.set_status(tf!("打开编辑器失败: {e}", "Could not open editor: {e}"), true, cx),
+                Ok(Err(e)) => app.set_status(
+                    tf!("打开编辑器失败: {e}", "Could not open editor: {e}"),
+                    true,
+                    cx,
+                ),
                 Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
             });
         })
         .detach();
-    }
-
-    fn download_entry(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
-        self.download_entries(vec![entry], None, cx);
-    }
-
-    fn choose_download(&mut self, entries: Vec<FileEntry>, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        let bridge = self.bridge.clone();
-        if entries.len() == 1 && !entries[0].is_dir_or_link_to_dir() {
-            let picker = cx.prompt_for_new_path(&BackendBridge::download_folder(), Some(&entries[0].name));
-            cx.spawn(async move |this, cx| {
-                if let Ok(Ok(Some(path))) = picker.await {
-                    let _ = this.update(cx, |s, cx| {
-                        if Arc::ptr_eq(&bridge, &s.bridge) { s.download_entries(entries, Some(path), cx); }
-                    });
-                }
-            }).detach();
-            return;
-        }
-        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false, directories: true, multiple: false, prompt: Some(tf!("选择下载目录", "Select download folder").into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(mut paths))) = picker.await && let Some(folder) = paths.pop() {
-                let _ = this.update(cx, |s, cx| {
-                    if entries.is_empty() {
-                        match BackendBridge::set_download_folder(&folder) {
-                            Ok(()) => s.set_status(tf!("下载目录 {}", "Download folder {}", folder.display()), false, cx),
-                            Err(e) => s.set_status(e.to_string(), true, cx),
-                        }
-                    } else if Arc::ptr_eq(&bridge, &s.bridge) {
-                        s.download_entries(entries, Some(folder), cx);
-                    }
-                });
-            }
-        }).detach();
-    }
-
-    fn download_entries(&mut self, entries: Vec<FileEntry>, destination: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        let bridge = self.bridge.clone();
-        let count = entries.len();
-        self.set_status(tf!("正在下载 {count} 项…", "Downloading {count} items…"), false, cx);
-        cx.spawn(async move |this, cx| {
-            let rt = bridge.rt.clone();
-            let res = rt.spawn(crate::conflicts::batch(false, async move {
-                let mut last = None;
-                let save_as = count == 1 && !entries[0].is_dir_or_link_to_dir() && destination.is_some();
-                let base = destination.unwrap_or_else(BackendBridge::download_folder);
-                let jobs: Vec<_> = entries.iter().map(|entry| {
-                    let dest = if save_as { base.clone() } else { base.join(&entry.name) };
-                    bridge.download_to(entry, dest)
-                }).collect();
-                for job in jobs {
-                    last = Some(job.await?);
-                }
-                Ok::<_, core_model::CoreError>(last)
-            })).await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(Some(dest))) if count == 1 => app.set_status(tf!("下载处理完毕: {}", "Download processed: {}", dest.display()), false, cx),
-                Ok(Ok(_)) => app.set_status(tf!("已处理 {count} 项", "Processed {count} items"), false, cx),
-                Ok(Err(e)) => app.set_status(tf!("下载停止: {e}", "Download stopped: {e}"), true, cx),
-                Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
-            });
-        }).detach();
-    }
-
-    fn pick_and_upload_local_file(&mut self, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        let target = self.browser.current_dir.clone();
-        let bridge = self.bridge.clone();
-        let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true, directories: true, multiple: true, prompt: Some(tr("上传").into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = selection.await {
-                let _ = this.update(cx, |app, cx| {
-                    if Arc::ptr_eq(&app.bridge, &bridge) { app.upload_to(paths, target, cx); }
-                });
-            }
-        }).detach();
     }
 
     fn pick_and_import_duck(&mut self, cx: &mut Context<Self>) {
@@ -983,7 +1018,12 @@ impl MySftpApp {
         .detach();
     }
 
-    fn confirm_delete(&mut self, entries: Vec<FileEntry>, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_delete(
+        &mut self,
+        entries: Vec<FileEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.context_menu = None;
         cx.notify();
         if entries.is_empty() || entries.iter().any(|e| e.path.is_root()) {
@@ -991,68 +1031,130 @@ impl MySftpApp {
         }
         let host = self.connected_label.as_deref().unwrap_or_default();
         let count = entries.len();
-        let paths = entries.iter().take(8).map(|e| e.path.as_str()).collect::<Vec<_>>().join("\n");
+        let paths = entries
+            .iter()
+            .take(8)
+            .map(|e| e.path.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         let more = if count > 8 { "\n…" } else { "" };
-        let detail = tf!("{host}\n{paths}{more}\n将递归删除文件夹内的所有内容。此操作无法撤销。",
-                         "{host}\n{paths}{more}\nAll folder contents will be deleted recursively. This cannot be undone.");
-        let answer = window.prompt(gpui::PromptLevel::Warning,
-            &tf!("确认删除 {count} 个远端项目？", "Delete {count} remote items?"), Some(&detail),
-            &[gpui::PromptButton::cancel(tr("取消")), gpui::PromptButton::new(tr("删除"))], cx);
+        let detail = tf!(
+            "{host}\n{paths}{more}\n将递归删除文件夹内的所有内容。此操作无法撤销。",
+            "{host}\n{paths}{more}\nAll folder contents will be deleted recursively. This cannot be undone."
+        );
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &tf!(
+                "确认删除 {count} 个远端项目？",
+                "Delete {count} remote items?"
+            ),
+            Some(&detail),
+            &[
+                gpui::PromptButton::cancel(tr("取消")),
+                gpui::PromptButton::new(tr("删除")),
+            ],
+            cx,
+        );
         let bridge = self.bridge.clone();
         cx.spawn(async move |this, cx| {
-            if answer.await != Ok(1) { return; }
+            if answer.await != Ok(1) {
+                return;
+            }
             let rt = bridge.rt.clone();
             let mut done = 0;
             for entry in entries {
                 let connection = bridge.clone();
-                let result = rt.spawn(async move { connection.delete_entry(&entry).await }).await;
+                let result = rt
+                    .spawn(async move { connection.delete_entry(&entry).await })
+                    .await;
                 let error = match result {
-                    Ok(Ok(())) => { done += 1; continue; }
+                    Ok(Ok(())) => {
+                        done += 1;
+                        continue;
+                    }
                     Ok(Err(e)) => e.to_string(),
                     Err(e) => e.to_string(),
                 };
                 let _ = this.update(cx, |app, cx| {
                     if Arc::ptr_eq(&bridge, &app.bridge) {
-                        app.set_status(tf!("已删除 {done}/{count}，操作停止：{error}", "Deleted {done}/{count}, stopped: {error}"), true, cx);
+                        app.set_status(
+                            tf!(
+                                "已删除 {done}/{count}，操作停止：{error}",
+                                "Deleted {done}/{count}, stopped: {error}"
+                            ),
+                            true,
+                            cx,
+                        );
                     }
                 });
                 return;
             }
             let _ = this.update(cx, |app, cx| {
-                if Arc::ptr_eq(&bridge, &app.bridge) { app.refresh_current(cx); }
+                if Arc::ptr_eq(&bridge, &app.bridge) {
+                    app.refresh_current(cx);
+                }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn share_link(&mut self, path: RemotePath, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
-        let Some(session) = self.bridge.current_session() else { return };
-        let answer = window.prompt(gpui::PromptLevel::Warning,
+        let Some(session) = self.bridge.current_session() else {
+            return;
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
             &tf!("复制限时下载链接", "Copy temporary download link"),
-            Some(&tf!("任何持有链接的人都可下载 {path}。临时凭证可能提前到期。",
-                "Anyone with the link can download {path}. Temporary credentials may expire sooner.")),
-            &[tr("取消"), &tf!("15 分钟","15 minutes"), &tf!("1 小时","1 hour"), &tf!("24 小时","24 hours")], cx);
+            Some(&tf!(
+                "任何持有链接的人都可下载 {path}。临时凭证可能提前到期。",
+                "Anyone with the link can download {path}. Temporary credentials may expire sooner."
+            )),
+            &[
+                tr("取消"),
+                &tf!("15 分钟", "15 minutes"),
+                &tf!("1 小时", "1 hour"),
+                &tf!("24 小时", "24 hours"),
+            ],
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let seconds = match answer.await {
-                Ok(1) => 900, Ok(2) => 3600, Ok(3) => 86400, _ => return,
+                Ok(1) => 900,
+                Ok(2) => 3600,
+                Ok(3) => 86400,
+                _ => return,
             };
             let _ = this.update(cx, |s, cx| match session.download_link(&path, seconds) {
                 Ok(link) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(link));
-                    s.set_status(tf!("已复制限时下载链接","Temporary download link copied"), false, cx);
+                    s.set_status(
+                        tf!("已复制限时下载链接", "Temporary download link copied"),
+                        false,
+                        cx,
+                    );
                 }
                 Err(e) => s.set_status(e.to_string(), true, cx),
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn preview_file(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
         self.context_menu = None;
         let bridge = Arc::clone(&self.bridge);
-        self.set_status(tf!("正在预览 {}...", "Previewing {}…", entry.name), false, cx);
+        self.set_status(
+            tf!("正在预览 {}...", "Previewing {}…", entry.name),
+            false,
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let path = entry.path.clone();
-            let title = tf!("快速预览: {} (前 64 KiB)", "Quick Look: {} (first 64 KiB)", entry.name);
+            let title = tf!(
+                "快速预览: {} (前 64 KiB)",
+                "Quick Look: {} (first 64 KiB)",
+                entry.name
+            );
             let rt = Arc::clone(&bridge.rt);
             let res = rt
                 .spawn(async move { bridge.preview_head(&path, 64 * 1024).await })
@@ -1072,7 +1174,15 @@ impl MySftpApp {
     fn compute_checksum(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
         self.context_menu = None;
         let bridge = Arc::clone(&self.bridge);
-        self.set_status(tf!("正在计算 {} SHA-256...", "Calculating SHA-256 for {}…", entry.name), false, cx);
+        self.set_status(
+            tf!(
+                "正在计算 {} SHA-256...",
+                "Calculating SHA-256 for {}…",
+                entry.name
+            ),
+            false,
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let path = entry.path.clone();
             let name = entry.name.clone();
@@ -1088,7 +1198,9 @@ impl MySftpApp {
                     });
                     app.set_status(tr("SHA-256 计算完成"), false, cx);
                 }
-                Ok(Err(e)) => app.set_status(tf!("计算失败: {e}", "Calculation failed: {e}"), true, cx),
+                Ok(Err(e)) => {
+                    app.set_status(tf!("计算失败: {e}", "Calculation failed: {e}"), true, cx)
+                }
                 Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
             });
         })
@@ -1098,7 +1210,15 @@ impl MySftpApp {
     fn compress_entry(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
         self.context_menu = None;
         let bridge = Arc::clone(&self.bridge);
-        self.set_status(tf!("正在远端打包 {}.tar.gz...", "Archiving {}.tar.gz on server…", entry.name), false, cx);
+        self.set_status(
+            tf!(
+                "正在远端打包 {}.tar.gz...",
+                "Archiving {}.tar.gz on server…",
+                entry.name
+            ),
+            false,
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let path = entry.path.clone();
             let rt = Arc::clone(&bridge.rt);
@@ -1121,7 +1241,11 @@ impl MySftpApp {
         self.context_menu = None;
         let bridge = Arc::clone(&self.bridge);
         let dest = self.browser.current_dir.clone();
-        self.set_status(tf!("正在远端解压 {}...", "Extracting {} on server…", entry.name), false, cx);
+        self.set_status(
+            tf!("正在远端解压 {}...", "Extracting {} on server…", entry.name),
+            false,
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let path = entry.path.clone();
             let rt = Arc::clone(&bridge.rt);
@@ -1133,7 +1257,9 @@ impl MySftpApp {
                     app.set_status(tr("解压完成"), false, cx);
                     app.refresh_current(cx);
                 }
-                Ok(Err(e)) => app.set_status(tf!("解压失败: {e}", "Extraction failed: {e}"), true, cx),
+                Ok(Err(e)) => {
+                    app.set_status(tf!("解压失败: {e}", "Extraction failed: {e}"), true, cx)
+                }
                 Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
             });
         })
@@ -1150,7 +1276,9 @@ impl MySftpApp {
                 Ok(Ok(Some(q))) => {
                     app.modal = Some(ModalState::Preview {
                         title: tr("远端文件系统配额").into(),
-                        content: tf!("总容量: {}\n已使用: {}\n可用空间: {}", "Capacity: {}\nUsed: {}\nAvailable: {}",
+                        content: tf!(
+                            "总容量: {}\n已使用: {}\n可用空间: {}",
+                            "Capacity: {}\nUsed: {}\nAvailable: {}",
                             theme::format_bytes(q.total_bytes),
                             theme::format_bytes(q.used_bytes),
                             theme::format_bytes(q.available_bytes),
@@ -1159,7 +1287,11 @@ impl MySftpApp {
                     cx.notify();
                 }
                 Ok(Ok(None)) => app.set_status(tr("服务端未返回磁盘配额信息"), false, cx),
-                Ok(Err(e)) => app.set_status(tf!("查询配额失败: {e}", "Could not read quota: {e}"), true, cx),
+                Ok(Err(e)) => app.set_status(
+                    tf!("查询配额失败: {e}", "Could not read quota: {e}"),
+                    true,
+                    cx,
+                ),
                 Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
             });
         })
@@ -1172,7 +1304,11 @@ impl MySftpApp {
             let rt = Arc::clone(&bridge.rt);
             let res = rt.spawn(async move { bridge.flush_mount(id).await }).await;
             let _ = this.update(cx, |app, cx| match res {
-                Ok(Ok(n)) => app.set_status(tf!("已强制回传 {n} 个修改文件", "Uploaded {n} changed files"), false, cx),
+                Ok(Ok(n)) => app.set_status(
+                    tf!("已强制回传 {n} 个修改文件", "Uploaded {n} changed files"),
+                    false,
+                    cx,
+                ),
                 Ok(Err(e)) => app.set_status(tf!("回传失败: {e}", "Upload failed: {e}"), true, cx),
                 Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
             });
@@ -1192,7 +1328,9 @@ impl MySftpApp {
                 app.mounts = app.bridge.mounted_folders_snapshot();
                 match res {
                     Ok(Ok(())) => app.set_status(tr("已卸载按需挂载目录"), false, cx),
-                    Ok(Err(e)) => app.set_status(tf!("卸载失败: {e}", "Unmount failed: {e}"), true, cx),
+                    Ok(Err(e)) => {
+                        app.set_status(tf!("卸载失败: {e}", "Unmount failed: {e}"), true, cx)
+                    }
                     Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
                 }
             });
@@ -1212,2278 +1350,152 @@ impl MySftpApp {
         self.bridge.editors.first().cloned()
     }
 
-    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let connected = self.bridge.current_session().is_some();
+    fn connect_button(&self, connected: bool, cx: &Context<Self>) -> impl IntoElement {
+        let (id, label) = if self.connecting {
+            ("btn-connecting", tr("连接中..."))
+        } else if connected && is_path_address(self.quick_connect_input.read(cx).value()) {
+            ("btn-open-path", tr("前往目录"))
+        } else if connected {
+            ("btn-connect", tr("重新连接"))
+        } else {
+            ("btn-connect", tr("连接"))
+        };
+        action_btn(
+            id,
+            label,
+            if connected {
+                theme::bg_active()
+            } else {
+                theme::accent_cyan()
+            },
+            cx.listener(|this, _, window, cx| {
+                let val = this.quick_connect_input.read(cx).value().to_string();
+                this.connect_from_uri(&val, window, cx);
+            }),
+        )
+    }
+
+    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let caps = self.bridge.current_capabilities();
         let cur_dir = self.browser.current_dir.clone();
         let default_ed = self.default_folder_editor();
-
         div()
             .id("file-toolbar")
             .overflow_x_scroll()
             .flex_none()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .h(px(48.))
-            .px(px(12.))
+            .gap(px(4.))
+            .h(px(50.))
+            .px(px(14.))
             .bg(theme::bg_surface())
-            .border_b_1()
-            .border_color(theme::border())
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
                     .flex_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(220.))
-                            .child(self.quick_connect_input.clone()),
-                    )
-                    .child(small_btn(
-                        "bookmarks",
-                        tr("书签"),
-                        cx.listener(|s, _, w, cx| {
-                            w.focus(&s.focus_handle, cx);
-                            s.toggle_bookmarks(cx);
-                        }),
-                    ))
-                    .when(!connected, |el| el.child(small_btn(
-                        "open-volume", tf!("挂载卷…","Mounted Folder…"),
-                        cx.listener(|s, _, _, cx| s.pick_volume(false, cx)),
-                    )).child(small_btn(
-                        "open-cryptomator", "Cryptomator…",
-                        cx.listener(|s, _, window, cx| s.cryptomator(window, cx)),
-                    )))
-                    .child(action_btn(
-                        "btn-connect",
-                        if self.connecting {
-                            tr("连接中...")
-                        } else if connected {
-                            tr("重新连接")
-                        } else {
-                            tr("连接")
-                        },
-                        theme::accent_cyan(),
-                        cx.listener(|this, _, window, cx| {
-                            let val = this.quick_connect_input.read(cx).value().to_string();
-                            this.connect_from_uri(&val, window, cx);
-                        }),
-                    ))
-                    .when(connected, |el| {
-                        el.child(small_btn(
-                            "btn-disconnect",
-                            tr("断开"),
-                            cx.listener(|this, _, _, cx| {
-                                if this.connecting {
-                                    return;
+                    .min_w(px(190.))
+                    .mr(px(4.))
+                    .child(self.quick_connect_input.clone()),
+            )
+            .child(self.connect_button(true, cx))
+            .child(small_btn(
+                "btn-disconnect",
+                tr("断开"),
+                cx.listener(|this, _, window, cx| {
+                    if this.connecting {
+                        return;
+                    }
+                    this.navigation += 1;
+                    this.bridge = this.bridge.new_connection("", None);
+                    this.connected_label = None;
+                    this.quick_connect_input
+                        .update(cx, |input, cx| input.connected(None, cx));
+                    window.focus(&this.quick_connect_input.focus_handle(cx), cx);
+                    this.browser.set_directory(RemotePath::root(), Vec::new());
+                    this.set_status(tr("已断开连接"), false, cx);
+                }),
+            ))
+            .child(tool_separator())
+            .child(small_btn(
+                "bookmarks",
+                tr("书签"),
+                cx.listener(|s, _, w, cx| {
+                    w.focus(&s.focus_handle, cx);
+                    s.toggle_bookmarks(cx);
+                }),
+            ))
+            .child(small_btn(
+                "btn-mkdir",
+                tr("文件夹"),
+                cx.listener(|this, _, _, cx| {
+                    let input = cx.new(|cx| TextInput::new("新文件夹名称", cx));
+                    this.modal = Some(ModalState::NewFolder { input });
+                    cx.notify();
+                }),
+            ))
+            .child(small_btn(
+                "btn-upload",
+                tr("上传"),
+                cx.listener(|this, _, _, cx| this.pick_and_upload_local_file(cx)),
+            ))
+            .when(caps.contains(Capabilities::REMOTE_EXEC), |el| {
+                el.child(small_btn(
+                    "btn-term",
+                    tr("终端"),
+                    cx.listener(|this, _, _, cx| {
+                        let dir = this.browser.current_dir.clone();
+                        match this.bridge.terminal_args(&dir) {
+                            Ok(args) => {
+                                if let Some(profile) = this.bridge.active_profile() {
+                                    cx.emit(OpenSshTerminal(args, profile, dir))
                                 }
-                                this.navigation += 1;
-                                this.bridge = this.bridge.new_connection("", None);
-                                this.connected_label = None;
-                                this.quick_connect_input
-                                    .update(cx, |input, cx| input.connected(None, cx));
-                                this.browser.set_directory(RemotePath::root(), Vec::new());
-                                this.set_status(tr("已断开连接"), false, cx);
-                            }),
-                        ))
+                            }
+                            Err(e) => this.set_status(
+                                tf!("打开终端失败: {e}", "Could not open terminal: {e}"),
+                                true,
+                                cx,
+                            ),
+                        }
                     }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .when(connected, |el| {
-                        el.child(small_btn(
-                            "btn-up",
-                            tr("上级"),
-                            cx.listener(|this, _, _, cx| this.go_up_dir(cx)),
-                        ))
-                        .child(small_btn(
-                            "btn-refresh",
-                            tr("刷新"),
-                            cx.listener(|this, _, _, cx| this.refresh_current(cx)),
-                        ))
-                        .child(small_btn(
-                            "btn-mkdir",
-                            tr("文件夹"),
-                            cx.listener(|this, _, _, cx| {
-                                let input = cx.new(|cx| TextInput::new("新文件夹名称", cx));
-                                this.modal = Some(ModalState::NewFolder { input });
-                                cx.notify();
-                            }),
-                        ))
-                        .child(small_btn(
-                            "btn-upload",
-                            tr("上传"),
-                            cx.listener(|this, _, _, cx| this.pick_and_upload_local_file(cx)),
-                        ))
-                        .when(caps.contains(Capabilities::REMOTE_EXEC), |el| {
-                            el.child(small_btn(
-                                "btn-term",
-                                tr("终端"),
-                                cx.listener(|this, _, _, cx| {
-                                    let dir = this.browser.current_dir.clone();
-                                    match this.bridge.terminal_args(&dir) {
-                                        Ok(args) => {
-                                            if let Some(profile) = this.bridge.active_profile() {
-                                                cx.emit(OpenSshTerminal(args, profile, dir))
-                                            }
-                                        }
-                                        Err(e) => {
-                                            this.set_status(tf!("打开终端失败: {e}", "Could not open terminal: {e}"), true, cx)
-                                        }
-                                    }
-                                }),
-                            ))
-                        })
-                        .when(caps.contains(Capabilities::QUOTA), |el| {
-                            el.child(small_btn(
-                                "btn-quota",
-                                tr("配额"),
-                                cx.listener(|this, _, _, cx| this.show_quota(cx)),
-                            ))
-                        })
-                        .when_some(default_ed, |el, ed| {
-                            let d = cur_dir.clone();
-                            el.child(small_btn(
-                                "btn-edit-cur-folder",
-                                tf!("按需编辑文件夹 ({})", "Edit Folder ({})", tr(&ed.name)),
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_folder_in_editor(d.clone(), ed.clone(), cx);
-                                }),
-                            ))
-                        })
-                    }),
-            )
-    }
-
-    fn render_protocol_header(
-        &self,
-        id: &'static str,
-        title: &'static str,
-        count: usize,
-        color: gpui::Rgba,
-        add_protocol: Option<ProtocolKind>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        div()
-            .mt(px(4.))
-            .mb(px(2.))
-            .px(px(6.))
-            .h(px(26.))
-            .w_full()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::text_secondary())
-                            .child(format!("{title} ({count})")),
-                    ),
-            )
-            .when_some(add_protocol, |el, proto| {
-                el.child(tiny_btn(
-                    id,
-                    tr("+ 新建"),
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_bookmark_modal(window, proto, None, None, cx);
+                ))
+            })
+            .when(caps.contains(Capabilities::QUOTA), |el| {
+                el.child(small_btn(
+                    "btn-quota",
+                    tr("配额"),
+                    cx.listener(|this, _, _, cx| this.show_quota(cx)),
+                ))
+            })
+            .when_some(default_ed, |el, ed| {
+                let d = cur_dir.clone();
+                el.child(small_btn(
+                    "btn-edit-cur-folder",
+                    tf!("按需编辑文件夹 ({})", "Edit Folder ({})", tr(&ed.name)),
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_folder_in_editor(d.clone(), ed.clone(), cx);
                     }),
                 ))
             })
     }
-
-    fn select_bookmark(&mut self, target: BookmarkTarget, clicks: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_delete.take().is_some() {
-            self.selected_bookmark = None;
-        } else if clicks == 2 && self.selected_bookmark == Some(target) {
-            self.connect_selected(cx);
-        } else {
-            w.focus(&self.focus_handle, cx);
-            self.selected_bookmark = Some(target);
-        }
-        cx.notify();
-    }
-
-    fn connect_selected(&mut self, cx: &mut Context<Self>) {
-        let profile = match self.selected_bookmark.take() {
-            Some(BookmarkTarget::Saved(id)) => self.bookmarks.sftp.iter().chain(&self.bookmarks.s3).chain(&self.bookmarks.ftp)
-                .find(|p| p.id == id).map(|p| (**p).clone()),
-            Some(BookmarkTarget::Alias(i)) => self.ssh_hosts.get(i).map(|h| SftpProfile::new(&h.alias)),
-            None => None,
-        };
-        if let Some(profile) = profile {
-            self.connect_profile(profile, cx);
-        }
-    }
-
-    fn render_bookmark_row(
-        &self,
-        bm: Arc<SftpProfile>,
-        current_id: Option<Uuid>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let base_title = if bm.nickname.is_empty() {
-            bm.host.clone()
-        } else {
-            bm.nickname.clone()
-        };
-        let (tag, color) = if bm.protocol == ProtocolKind::Ftp {
-            ("FTP", theme::accent_amber())
-        } else if bm.protocol.is_ftp() {
-            ("FTPS", theme::accent_green())
-        } else if bm.is_s3() {
-            ("S3", theme::accent_cyan())
-        } else {
-            ("SFTP", theme::badge_dir())
-        };
-        let active = current_id == Some(bm.id);
-        let sub = if bm.is_s3() {
-            let s3 = bm.s3_options();
-            match &s3.bucket {
-                Some(b) => format!("{}/{b} · {}", bm.host, s3.region),
-                None => format!("{}:{} · {}", bm.host, bm.effective_port(), s3.region),
-            }
-        } else {
-            bookmark::sftp_address(&bm)
-        };
-        let group_name = self.groups.catalog.members.get(&bm.id)
-            .and_then(|id| self.groups.catalog.names.iter().find(|(key,_)|key==id))
-            .map(|(_,name)|name.clone());
-        let target = BookmarkTarget::Saved(bm.id);
-        let bm_id = bm.id;
-        div()
-            .id(SharedString::from(format!("bm-{bm_id}")))
-            .w_full()
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(px(8.))
-            .flex_none()
-            .relative()
-            .when(active, |d| {
-                d.bg(theme::bg_selected()).child(selection_bar())
-            })
-            .cursor_pointer()
-            .border_1().border_color(gpui::transparent_black())
-            .when(self.selected_bookmark == Some(target), |d| d.border_color(theme::accent_cyan()))
-            .hover(|s| s.bg(theme::bg_hover()))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                this.select_bookmark(target, e.click_count, w, cx);
-            }))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::text_primary())
-                            .flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(10.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(color)
-                                    .child(tag),
-                            )
-                            .when(bm.ssh_key_only() || bm.ssh_login.is_some(), |d| d.child(
-                                div().id(SharedString::from(format!("bm-key-{bm_id}")))
-                                    .flex_none().flex().items_center()
-                                    .tooltip(crate::terminal::hint(tr(if bm.ssh_key_only() { "仅密钥 / 证书" } else { "已记住 SSH 密码" }).to_owned()))
-                                    .child((if bm.ssh_key_only() { Icon::Key } else { Icon::Lock }).view(13.).text_color(theme::accent_cyan()))))
-                            .child(div().min_w_0().truncate().child(base_title))
-                            .when_some(group_name, |d,name| d.child(div().max_w(px(112.)).truncate()
-                                .rounded(px(4.)).px(px(5.)).bg(theme::bg_selected())
-                                .text_color(theme::accent_cyan()).text_size(px(10.5)).child(name))),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::text_secondary())
-                            .font_family(theme::mono_font())
-                            .text_size(px(11.))
-                            .truncate()
-                            .child(sub),
-                    ),
-            )
-            .child(self.bookmark_actions(bm, cx))
-    }
-
-    fn render_ssh_host_row(
-        &self,
-        i: usize,
-        h: SshConfigHost,
-        active: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let target = BookmarkTarget::Alias(i);
-        let host_for_save = h.clone();
-        let sub = match (&h.user, &h.hostname) {
-            (Some(u), Some(hn)) => format!("{u}@{hn}"),
-            (_, Some(hn)) => hn.clone(),
-            (Some(u), None) => format!("{u}@{}", h.alias),
-            (None, None) => "SSH Alias".into(),
-        };
-        div()
-            .id(("ssh-host", i))
-            .px(px(10.))
-            .h(px(44.))
-            .flex_none()
-            .relative()
-            .pl(px(23.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .border_1().border_color(gpui::transparent_black())
-            .when(self.selected_bookmark == Some(target), |d| d.border_color(theme::accent_cyan()))
-            .hover(|s| s.bg(theme::bg_hover()))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                this.select_bookmark(target, e.click_count, w, cx);
-            }))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(8.))
-                    .top(px(18.))
-                    .child(theme::dot(active)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::text_primary())
-                            .truncate()
-                            .child(h.alias),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::text_secondary())
-                            .font_family(theme::mono_font())
-                            .text_size(px(11.))
-                            .truncate()
-                            .child(sub),
-                    ),
-            )
-            .child(tiny_btn(
-                SharedString::from(format!("save-ssh-{i}")),
-                tr("收藏"),
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.open_bookmark_modal(window, ProtocolKind::Sftp, None, Some(&host_for_save), cx);
-                }),
-            ))
-    }
-
-    fn render_bookmarks(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ftp_count = self.bookmarks.ftp.len();
-        let sftp_count = self.bookmarks.sftp.len();
-        let s3_count = self.bookmarks.s3.len();
-        let mounts = self.mounts.clone();
-        let watches = self.editor_watches.clone();
-        let default_ed = self.default_folder_editor();
-        let popup_height = (window.viewport_size().height - px(140.)).clamp(px(340.), px(580.));
-
-        let current = self.bridge.active_profile();
-        let current_id = current.as_ref().map(|p| p.id);
-        let current_host = current.as_ref().map(|p| p.host.clone());
-        let category = self.bookmark_category;
-        let ssh_count = if self.groups.filter == groups::Filter::All || category == BookmarkCategory::SshConfig {
-            self.ssh_hosts.len()
-        } else { 0 };
-        let total_count = sftp_count + ftp_count + s3_count + ssh_count;
-        let add_default_proto = match category {
-            BookmarkCategory::Ftp => ProtocolKind::Ftps,
-            BookmarkCategory::S3 => ProtocolKind::S3,
-            BookmarkCategory::Sftp | BookmarkCategory::SshConfig => ProtocolKind::Sftp,
-            BookmarkCategory::All => current
-                .as_ref()
-                .map(|p| p.protocol)
-                .unwrap_or(ProtocolKind::Sftp),
-        };
-
-        let mut groups = vec![
-            (BookmarkCategory::Sftp, sftp_count),
-            (BookmarkCategory::Ftp, ftp_count),
-            (BookmarkCategory::S3, s3_count),
-            (BookmarkCategory::SshConfig, ssh_count),
-        ];
-        groups.retain(|&(group, n)| group == category || (category == BookmarkCategory::All && n > 0));
-        let row_count = groups.iter().map(|(_, n)| n + 1).sum();
-        let list = if row_count == 0 {
-            div()
-                .p(px(18.))
-                .flex_1()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .items_center()
-                .gap(px(14.))
-                .child(Icon::Bookmark.view(32.).text_color(theme::accent_cyan()))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(theme::text_secondary())
-                        .child(tr("还没有书签。新建连接，或导入 JSON、CSV、.duck 文件。")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(small_btn(
-                            "empty-add-sftp",
-                            tr("+ 新建 SFTP 书签"),
-                            cx.listener(|this, _, window, cx| {
-                                this.open_bookmark_modal(
-                                    window,
-                                    ProtocolKind::Sftp,
-                                    None,
-                                    None,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(small_btn(
-                            "empty-add-ftp", tr("+ 新建 FTP 书签"),
-                            cx.listener(|this, _, w, cx| this.open_bookmark_modal(w, ProtocolKind::Ftps, None, None, cx)),
-                        ))
-                        .child(small_btn(
-                            "empty-add-s3",
-                            tr("+ 新建 S3 书签"),
-                            cx.listener(|this, _, window, cx| {
-                                this.open_bookmark_modal(
-                                    window,
-                                    ProtocolKind::S3,
-                                    None,
-                                    None,
-                                    cx,
-                                );
-                            }),
-                        )),
-                )
-                .into_any_element()
-        } else if groups.len() == 1 && groups[0].1 == 0 {
-            let message = match category {
-                BookmarkCategory::Ftp => tr("暂无 FTP 书签。点击「+ 新建」添加 FTP 或 FTPS 连接。"),
-                BookmarkCategory::Sftp => tr("暂无 SFTP 书签。点击右上角「+ 新建」添加，或从 SSH Config 收藏。"),
-                BookmarkCategory::S3 => tr("暂无 S3 书签。点击右上角「+ 新建」配置 AWS S3 或兼容对象存储。"),
-                _ => tr("未在 ~/.ssh/config 中发现可用主机别名。"),
-            };
-            div().flex_1().p(px(14.)).text_size(px(12.5)).text_color(theme::text_secondary())
-                .child(message).into_any_element()
-        } else {
-            uniform_list(("sidebar-hosts", category as usize), row_count,
-                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                    range.filter_map(|row| {
-                        let (group, count, item) = bookmark_row(&groups, row)?;
-                        let element = match (group, item) {
-                            (BookmarkCategory::Sftp, None) => this.render_protocol_header(
-                                "add-sftp-bm", tr("SFTP 书签"), count, theme::badge_dir(),
-                                Some(ProtocolKind::Sftp), cx).into_any_element(),
-                            (BookmarkCategory::Ftp, None) => this.render_protocol_header(
-                                "add-ftp-bm", "FTP / FTPS", count, theme::accent_green(),
-                                Some(ProtocolKind::Ftps), cx).into_any_element(),
-                            (BookmarkCategory::S3, None) => this.render_protocol_header(
-                                "add-s3-bm", tr("S3 对象存储"), count, theme::accent_cyan(),
-                                Some(ProtocolKind::S3), cx).into_any_element(),
-                            (BookmarkCategory::SshConfig, None) => this.render_protocol_header(
-                                "ssh-config-hdr", "~/.ssh/config", count, theme::accent_green(),
-                                None, cx).into_any_element(),
-                            (BookmarkCategory::SshConfig, Some(i)) => {
-                                let host = this.ssh_hosts.get(i)?;
-                                let active = current_host.as_deref() == Some(host.alias.as_str());
-                                this.render_ssh_host_row(i, host.clone(), active, cx).into_any_element()
-                            }
-                            (BookmarkCategory::Ftp, Some(i)) => this.render_bookmark_row(
-                                this.bookmarks.ftp.get(i)?.clone(), current_id, cx).into_any_element(),
-                            (BookmarkCategory::Sftp | BookmarkCategory::S3, Some(i)) => {
-                                let saved = if group == BookmarkCategory::S3 { &this.bookmarks.s3 } else { &this.bookmarks.sftp };
-                                this.render_bookmark_row(saved.get(i)?.clone(), current_id, cx).into_any_element()
-                            }
-                            (BookmarkCategory::All, _) => return None,
-                        };
-                        Some(div().w_full().h(px(56.)).px(px(10.)).flex().flex_col().justify_center().child(element))
-                    }).collect()
-                }),
-            ).flex_1().min_h_0().into_any_element()
-        };
-
-        let card = div()
-            .id("bookmarks-popup")
-            .w(px(520.))
-            .h(popup_height)
-            .rounded(px(12.))
-            .bg(theme::bg_sidebar())
-            .border_1()
-            .border_color(theme::border_strong())
-            .shadow_lg()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                // Bookmarks header
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.))
-                    .h(px(49.))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .flex().items_center().gap(px(8.))
-                            .child(Icon::Bookmark.view(16.).text_color(theme::accent_cyan()))
-                            .child(div().flex().flex_col()
-                                .child(tr("书签与连接"))
-                                .child(div().text_size(px(10.5)).font_weight(gpui::FontWeight::NORMAL)
-                                    .text_color(theme::text_secondary()).child(tr("双击或回车连接")))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.))
-                            .child(div().id("bm-import-tip").tooltip(crate::terminal::hint(tr("选择 JSON 或 CSV 书签文件").to_owned()))
-                                .child(tiny_btn("bm-import", tr("导入"), cx.listener(|s, _, _, cx| s.import_batch(cx)))))
-                            .when(category != BookmarkCategory::SshConfig, |d|
-                                d.child(div().id("bm-export-tip").tooltip(crate::terminal::hint(tr("按当前筛选导出 JSON 或 CSV").to_owned()))
-                                    .child(tiny_btn("bm-export", tr("导出"), cx.listener(|s, _, w, cx| s.export_batch(w, cx))))))
-                            .child(tiny_btn(
-                                "btn-import-duck",
-                                ".duck",
-                                cx.listener(|this, _, _, cx| this.pick_and_import_duck(cx)),
-                            ))
-                            .child(tiny_btn(
-                                "btn-add-bm",
-                                tr("+ 新建"),
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_bookmark_modal(window, add_default_proto, None, None, cx);
-                                }),
-                            ))
-                            .child(tiny_btn(
-                                "close-bookmarks",
-                                "×",
-                                cx.listener(|s, _, _, cx| s.toggle_bookmarks(cx)),
-                            )),
-                    ),
-            )
-            .child(
-                // Protocol category tabs
-                div()
-                    .h(px(34.))
-                    .flex_none()
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .bg(theme::bg_surface())
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(tab_btn(
-                        "bm-cat-all",
-                        tf!("全部 ({total_count})", "All ({total_count})"),
-                        category == BookmarkCategory::All,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::All;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "bm-cat-sftp",
-                        format!("SFTP ({})", sftp_count),
-                        category == BookmarkCategory::Sftp,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::Sftp;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "bm-cat-ftp",
-                        format!("FTP ({ftp_count})"),
-                        category == BookmarkCategory::Ftp,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::Ftp;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "bm-cat-s3",
-                        format!("S3 ({})", s3_count),
-                        category == BookmarkCategory::S3,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::S3;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "bm-cat-ssh",
-                        format!("SSH Config ({})", self.ssh_hosts.len()),
-                        category == BookmarkCategory::SshConfig,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::SshConfig;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .when(category != BookmarkCategory::SshConfig, |d| d.child(self.group_bar(cx)))
-            .when_some(self.exchange_notice.clone(), |d, (text, error)| {
-                let color = if error { theme::accent_red() } else { theme::accent_green() };
-                d.child(div().flex().flex_none().items_center().gap(px(8.)).px(px(12.)).py(px(6.))
-                    .bg(theme::tint(color, 0.08)).text_color(color).text_size(px(12.))
-                    .child(if error {Icon::File} else {Icon::Check}.view(14.))
-                    .child(div().flex_1().min_w_0().child(text))
-                    .child(tiny_btn("exchange-dismiss", "×", cx.listener(|s,_,_,cx| {
-                        s.exchange_notice = None;
-                        cx.notify();
-                    }))))
-            })
-            .child(list)
-            // Active Lazy Folder Mounts section
-            .child(
-                div()
-                    .id("mounts")
-                    .max_h(gpui::relative(0.45))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .p(px(10.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::accent_green())
-                            .child(tf!("按需编辑挂载 ({})", "Mounted Folders ({})", mounts.len())),
-                    )
-                    .when(mounts.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme::text_muted())
-                                .child(tr("右键文件夹选择「在本地编辑器打开」")),
-                        )
-                    })
-                    .children(
-                        mounts
-                            .into_iter()
-                            .map(|m| {
-                                let mid = m.id;
-                                let ed_opt = default_ed.clone();
-                                div()
-                                    .p(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(theme::bg_surface())
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme::text_primary())
-                                            .child(m.label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(theme::text_secondary())
-                                            .child(tf!("NFS:{} · 按需 {} 文件 ({}) · 待回传 {}", "NFS:{} · {} files ({}) · {} pending",
-                                                m.port,
-                                                m.metrics.hydrated_files,
-                                                theme::format_bytes(m.metrics.bytes_downloaded),
-                                                m.metrics.pending_dirty_files
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(4.))
-                                            .when_some(ed_opt, |el, ed| {
-                                                el.child(tiny_btn(
-                                                    SharedString::from(format!("open-mount-{mid}")),
-                                                    tr("打开"),
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        if let Err(e) = this
-                                                            .bridge
-                                                            .open_mount_in_editor(mid, &ed)
-                                                        {
-                                                            this.set_status(
-                                                                tf!("打开失败: {e}", "Could not open: {e}"),
-                                                                true,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    }),
-                                                ))
-                                            })
-                                            .child(tiny_btn(
-                                                SharedString::from(format!("flush-mount-{mid}")),
-                                                tr("回传"),
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.flush_mount(mid, cx);
-                                                }),
-                                            ))
-                                            .child(tiny_btn(
-                                                SharedString::from(format!("unmount-{mid}")),
-                                                tr("卸载"),
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.unmount_folder(mid, cx);
-                                                }),
-                                            )),
-                                    )
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    .when(!watches.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .mt(px(4.))
-                                .text_size(px(11.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::accent_blue())
-                                .child(tf!("单文件监听 ({})", "Watched Files ({})", watches.len())),
-                        )
-                        .children(watches.into_iter().map(|w| {
-                            let wid = w.id;
-                            let name = w.remote_path.file_name().unwrap_or("file").to_string();
-                            div()
-                                .px(px(8.))
-                                .py(px(5.))
-                                .rounded(px(5.))
-                                .bg(theme::bg_surface())
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(theme::text_primary())
-                                                .child(name),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(theme::text_muted())
-                                                .child(w.status),
-                                        ),
-                                )
-                                .child(tiny_btn(
-                                    SharedString::from(format!("stop-watch-{wid}")),
-                                    tr("停止"),
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.bridge.stop_editor_watch(wid);
-                                        this.editor_watches = this.bridge.editor_watches_snapshot();
-                                        cx.notify();
-                                    }),
-                                ))
-                        }))
-                    }),
-            );
-
-        div()
-            .id("bookmarks-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .bg(theme::modal_backdrop())
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| s.toggle_bookmarks(cx)),
-            )
-            .child(card)
-    }
-
-    fn render_file_browser(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let breadcrumbs = self.browser.breadcrumbs();
-        let depth = breadcrumbs.len();
-        let row_count = self.browser.visible_indices.len();
-        let connected = self.bridge.current_session().is_some();
-
-        div()
-            .flex_1()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(theme::bg_base())
-            .overflow_hidden()
-            // Navigation and sorting only apply to an open connection.
-            .when(connected, |d| d.child(
-                div()
-                    .h(px(40.))
-                    .flex_none()
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .bg(theme::bg_surface())
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .overflow_hidden()
-                            .child(Icon::Folder.view(15.).text_color(theme::badge_dir()))
-                            .children(breadcrumbs.into_iter().enumerate().map(|(i, (seg, p))| {
-                                div()
-                                    .id(("crumb", i))
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::bg_hover()))
-                                    .text_size(px(12.))
-                                    .text_color(theme::text_primary())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.navigate_to(p.clone(), cx);
-                                        }),
-                                    )
-                                    .when(i + 1 == depth, |d| {
-                                        d.font_weight(gpui::FontWeight::SEMIBOLD)
-                                    })
-                                    .child(if i < 2 { seg } else { format!("/ {seg}") })
-                            })),
-                    )
-                    .child(
-                        div()
-                            .w(px(220.))
-                            .flex_none()
-                            .relative()
-                            .child(self.filter_input.clone())
-                            .when(!self.browser.filter.is_empty(), |d| {
-                                d.child(div().absolute().top(px(3.)).right(px(4.)).child(tiny_btn(
-                                    "clear-filter",
-                                    "×",
-                                    cx.listener(|s, _, _, cx| {
-                                        s.filter_input.update(cx, |f, cx| f.clear(cx));
-                                        s.browser.set_filter(String::new());
-                                        cx.notify()
-                                    }),
-                                )))
-                            }),
-                    ),
-            )
-            // Column headers
-            .child(
-                div()
-                    .h(px(32.))
-                    .flex_none()
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .bg(theme::bg_surface())
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .text_size(px(11.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::text_secondary())
-                    .child(self.sort_header(tr("名称"), SortColumn::Name, true, cx))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(110.))
-                            .pr(px(16.))
-                            .text_right()
-                            .child(self.sort_header(tr("大小"), SortColumn::Size, false, cx)),
-                    )
-                    .child(div().flex_none().w(px(110.)).child(self.sort_header(
-                        tr("权限"),
-                        SortColumn::Permissions,
-                        false,
-                        cx,
-                    )))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(160.))
-                            .text_right()
-                            .child(self.sort_header(tr("修改时间"), SortColumn::Modified, false, cx)),
-                    ),
-            )
-            )
-            // Virtualized File List
-            .child(
-                div()
-                    .flex_1()
-                    .relative()
-                    .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            if this.bridge.current_session().is_some() {
-                                this.context_menu = Some(ContextMenuState {
-                                    position: ev.position,
-                                    target: ContextTarget::CurrentDir,
-                                });
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .when(!connected, |el| {
-                        if let Some(failure) = &self.s3_failure {
-                            return el.child(failure.panel(&self.bookmarks.s3, cx));
-                        }
-                        el.child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(10.))
-                                .child(div().size(px(62.)).rounded(px(18.))
-                                    .bg(theme::bg_selected()).border_1().border_color(theme::border_glow())
-                                    .flex().items_center().justify_center()
-                                    .child(Icon::Server.view(30.).text_color(theme::accent_cyan())))
-                                .child(
-                                    div()
-                                        .text_size(px(18.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::text_primary())
-                                        .child(tr("连接到服务器")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(theme::text_secondary())
-                                        .child(
-                                            tr("在上方输入 SFTP、FTP、FTPS 或 S3 地址，也可以从书签选择主机。"),
-                                        ),
-                                )
-                                .child(
-                                    div().mt(px(4.)).flex().gap(px(8.)).child(small_btn(
-                                        "empty-open-bookmarks",
-                                        tr("打开书签"),
-                                        cx.listener(|this, _, window, cx| {
-                                            window.focus(&this.focus_handle, cx);
-                                            this.toggle_bookmarks(cx);
-                                        }),
-                                    )).child(small_btn(
-                                        "new-ftp", tr("新建 FTP 连接"),
-                                        cx.listener(|this, _, w, cx| {
-                                            cx.stop_propagation();
-                                            this.bookmark_category = BookmarkCategory::Ftp;
-                                            this.toggle_bookmarks(cx);
-                                            this.open_bookmark_modal(w, ProtocolKind::Ftps, None, None, cx);
-                                        }),
-                                    )).child(small_btn(
-                                        "new-s3",
-                                        tr("新建 S3 连接"),
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.bookmark_category = BookmarkCategory::S3;
-                                            this.toggle_bookmarks(cx);
-                                            this.open_bookmark_modal(window, ProtocolKind::S3, None, None, cx);
-                                        }),
-                                    )),
-                                ),
-                        )
-                    })
-                    .when(connected, |el| {
-                        el.child(
-                            uniform_list(
-                                "sftp-file-list",
-                                row_count,
-                                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                                    range
-                                        .filter_map(|row_idx| {
-                                            let entry =
-                                                this.browser.visible_entry(row_idx)?.clone();
-                                            let is_selected = this.browser.is_selected(row_idx);
-                                            Some(this.render_file_row(
-                                                row_idx,
-                                                entry,
-                                                is_selected,
-                                                cx,
-                                            ))
-                                        })
-                                        .collect()
-                                }),
-                            )
-                            .size_full(),
-                        )
-                    }),
-            )
-    }
-
-    fn sort_header(
-        &self,
-        label: &'static str,
-        col: SortColumn,
-        flex_grow: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let arrow = if self.browser.sort_col == col {
-            match self.browser.sort_order {
-                SortOrder::Asc => " ▲",
-                SortOrder::Desc => " ▼",
-            }
-        } else {
-            ""
-        };
-        let mut d = div()
-            .id(("hdr", col as usize))
-            .when(!arrow.is_empty(), |d| d.text_color(theme::accent_cyan()))
-            .cursor_pointer()
-            .hover(|s| s.text_color(theme::text_primary()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.browser.toggle_sort(col);
-                    cx.notify();
-                }),
-            )
-            .child(format!("{label}{arrow}"));
-        if flex_grow {
-            d = d.flex_1();
-        }
-        d
-    }
-
-    fn render_file_row(
-        &self,
-        row_idx: usize,
-        entry: FileEntry,
-        is_selected: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let is_dir = entry.is_dir_or_link_to_dir();
-        let (icon, badge_color) = if entry.kind == FileKind::Symlink {
-            (Icon::Link, theme::badge_link())
-        } else if is_dir {
-            (Icon::Folder, theme::badge_dir())
-        } else {
-            (Icon::File, theme::text_secondary())
-        };
-
-        let display_name = match &entry.metadata.symlink_target {
-            Some(t) => format!("{} -> {t}", entry.name),
-            None => entry.name.clone(),
-        };
-        let size_str = if is_dir {
-            "—".to_string()
-        } else {
-            entry
-                .metadata
-                .size
-                .map(theme::format_bytes)
-                .unwrap_or_else(|| "—".into())
-        };
-        let perm_str = entry
-            .metadata
-            .permissions
-            .map(|p| p.symbolic_string())
-            .unwrap_or_else(|| "—".into());
-        let mtime_str = entry
-            .metadata
-            .mtime
-            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "—".into());
-
-        let entry_left = entry.clone();
-        let entry_right = entry.clone();
-        let default_file_ed = self.default_file_editor();
-
-        div()
-            .id(("file-row", row_idx))
-            .w_full()
-            .h(px(34.))
-            .relative()
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .when(is_selected, |el| {
-                el.bg(theme::bg_selected()).child(selection_bar())
-            })
-            .when(!is_selected, |el| el.hover(|s| s.bg(theme::bg_hover())))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus_handle, cx);
-                    this.context_menu = None;
-                    let keep_group = this.browser.is_selected(row_idx)
-                        && this.browser.selected.len() > 1 && !ev.modifiers.platform && !ev.modifiers.shift;
-                    if !keep_group {
-                        this.browser.select(row_idx, ev.modifiers.platform, ev.modifiers.shift);
-                    }
-                    this.drag_origin = (ev.click_count == 1 && !ev.modifiers.platform && !ev.modifiers.shift)
-                        .then_some((ev.position, row_idx));
-                    if ev.click_count >= 2 {
-                        if entry_left.is_dir_or_link_to_dir() {
-                            this.navigate_to(entry_left.path.clone(), cx);
-                        } else if let Some(ed) = default_file_ed.clone() {
-                            this.open_file_in_editor(entry_left.path.clone(), ed, cx);
-                        }
-                    } else {
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if !this.browser.is_selected(row_idx) {
-                        this.browser.select(row_idx, false, false);
-                    }
-                    this.context_menu = Some(ContextMenuState {
-                        position: ev.position,
-                        target: ContextTarget::Entry(entry_right.clone()),
-                    });
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .overflow_hidden()
-                    .child(icon.view(17.).text_color(badge_color))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .min_w_0()
-                            .text_color(theme::text_primary())
-                            .truncate()
-                            .when(!self.browser.filter.trim().is_empty(), |d| {
-                                d.text_color(theme::accent_cyan())
-                            })
-                            .child(display_name),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(110.))
-                    .pr(px(16.))
-                    .text_right()
-                    .text_size(px(12.))
-                    .font_family(theme::mono_font())
-                    .text_color(theme::text_secondary())
-                    .child(size_str),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(110.))
-                    .text_size(px(12.))
-                    .font_family(theme::mono_font())
-                    .text_color(theme::text_secondary())
-                    .when(entry.metadata.permissions.is_none(), |d| {
-                        d.text_color(theme::text_muted())
-                    })
-                    .child(perm_str),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(160.))
-                    .text_right()
-                    .text_size(px(12.))
-                    .font_family(theme::mono_font())
-                    .text_color(theme::text_muted())
-                    .child(mtime_str),
-            )
-            .into_any_element()
-    }
-
-    fn render_context_menu(
-        &self,
-        menu: &ContextMenuState,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let vp = window.viewport_size();
-        let left = menu.position.x.min((vp.width - px(260.)).max(px(8.)));
-        let top = (menu.position.y - px(38.)).min((vp.height - px(403.)).max(px(8.)));
-        let editors = self.bridge.editors.clone();
-        let caps = self.bridge.current_capabilities();
-
-        let mut panel = div()
-            .absolute()
-            .left(left)
-            .top(top)
-            .id("file-actions")
-            .max_h(vp.height - top - px(54.))
-            .overflow_y_scroll()
-            .w(px(250.))
-            .py(px(6.))
-            .rounded(px(8.))
-            .bg(theme::bg_elevated())
-            .border_1()
-            .border_color(theme::border_strong())
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-        if let ContextTarget::Entry(entry) = &menu.target {
-            let save_as = self.browser.selected.len() == 1 && !entry.is_dir_or_link_to_dir();
-            panel = panel.child(menu_item("save-as", if save_as { tf!("另存为…", "Save As…") }
-                else { tf!("下载到…","Download to…") }, None, cx.listener(|s, _, _, cx| {
-                    s.choose_download(s.browser.selected_entries(), cx);
-                })));
-        }
-        panel = panel.child(menu_item("limits", tf!("传输设置…","Transfer Settings…"), None,
-            cx.listener(|s, _, _, cx| limits::Limits::open(s, cx))));
-        panel = panel.child(menu_item("download-default", tf!("设置默认下载目录…","Set Download Folder…"),
-            None, cx.listener(|s, _, _, cx| s.choose_download(Vec::new(), cx)))).child(menu_divider());
-
-        if let ContextTarget::Entry(entry) = &menu.target {
-            if entry.is_file() && self.browser.selected.len() == 1 {
-                if self.bridge.active_profile().is_some_and(|p| p.is_s3()) {
-                    let path = entry.path.clone();
-                    panel = panel.child(menu_item("object-s3", tf!("对象属性与版本…","Object Properties and Versions…"), None,
-                        cx.listener(move |s, _, _, cx| object::Object::open(s, path.clone(), cx))));
-                    let path = entry.path.clone();
-                    panel = panel.child(menu_item("share-s3", tf!("复制限时下载链接…","Copy Temporary Download Link…"), None,
-                        cx.listener(move |s, _, w, cx| s.share_link(path.clone(), w, cx))));
-                }
-                panel = panel.child(menu_item("quick-look", tf!("快速查看    空格","Quick Look    Space"), None,
-                    cx.listener(|s, _, _, cx| s.quick_look(cx))));
-            }
-            panel = panel.child(menu_item("copy-across", tf!("复制到其他标签    ⌘C","Copy to Other Tab    ⌘C"), None,
-                cx.listener(|s, _, _, cx| s.copy_selection(cx))));
-        }
-        if cx.try_global::<relay::Clipboard>().is_some() {
-            panel = panel.child(menu_item("paste-across", tf!("粘贴到当前目录    ⌘V","Paste in Current Folder    ⌘V"), None,
-                cx.listener(|s, _, w, cx| s.paste_selection(w, cx))));
-        }
-        let sync_dir = match &menu.target {
-            ContextTarget::CurrentDir => Some(self.browser.current_dir.clone()),
-            ContextTarget::Entry(e) if self.browser.selected.len() == 1 && e.kind == FileKind::Directory => Some(e.path.clone()),
-            _ => None,
-        };
-        if let Some(dir) = sync_dir {
-            panel = panel.child(menu_item("sync-folder", tf!("同步目录…","Synchronize Folder…"), None,
-                cx.listener(move |s, _, w, cx| s.sync_folder(dir.clone(), w, cx))));
-        }
-        match &menu.target {
-            ContextTarget::Entry(_) if self.browser.selected.len() > 1 => {
-                let count = self.browser.selected.len();
-                panel = panel.child(menu_section_title(tf!("已选 {count} 项", "{count} selected")))
-                    .child(menu_item("batch-download", tf!("下载","Download"), None, cx.listener(|s, _, _, cx| {
-                        s.download_entries(s.browser.selected_entries(), None, cx);
-                    })))
-                    .child(menu_item("batch-move", tf!("移动到…", "Move to…"), None, cx.listener(|s, _, _, cx| {
-                        s.context_menu = None;
-                        let input = cx.new(|cx| TextInput::new("/path", cx));
-                        s.modal = Some(ModalState::MoveSelection { entries: s.browser.selected_entries(), input });
-                        cx.notify();
-                    })))
-                    .when(caps.contains(Capabilities::POSIX_PERMS), |d| d.child(menu_item(
-                        "batch-chmod", tr("修改权限 (chmod)"), None, cx.listener(|s, _, _, cx| {
-                            s.context_menu = None;
-                            s.modal = Some(ModalState::Chmod {
-                                paths: s.browser.selected_entries().into_iter().map(|e| e.path).collect(),
-                                input: cx.new(|cx| TextInput::new("755", cx)), recursive: false,
-                                dirs_only: false, files_only: false,
-                            });
-                            cx.notify();
-                        }))))
-                    .child(menu_item("batch-delete", tr("删除"), Some(theme::accent_red()), cx.listener(|s, _, w, cx| {
-                        s.confirm_delete(s.browser.selected_entries(), w, cx);
-                    })));
-            }
-
-            ContextTarget::Entry(entry) if entry.is_dir_or_link_to_dir() => {
-                let dir_path = entry.path.clone();
-                let entry_dl = entry.clone();
-                let entry_zip = entry.clone();
-                let entry_del = entry.clone();
-                let path_chmod = entry.path.clone();
-                let path_rename = entry.path.clone();
-                let path_copy = entry.path.clone();
-                let path_cp = entry.path.clone();
-                let path_clip = entry.path.as_str().to_string();
-
-                panel = panel.child(menu_section_title(tr("在本地编辑器打开文件夹 (按需下载)")));
-                for (i, ed) in editors
-                    .iter()
-                    .filter(|e| e.supports_folders)
-                    .take(5)
-                    .enumerate()
-                {
-                    let dp = dir_path.clone();
-                    let ed_c = ed.clone();
-                    panel = panel.child(menu_item(
-                        ("ctx-open-dir", i),
-                        tf!("用 {} 打开文件夹", "Open Folder in {}", tr(&ed.name)),
-                        Some(theme::accent_green()),
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_folder_in_editor(dp.clone(), ed_c.clone(), cx);
-                        }),
-                    ));
-                }
-                panel = panel
-                    .child(menu_divider())
-                    .child(menu_item(
-                        "ctx-enter-dir",
-                        tr("进入文件夹"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.navigate_to(dir_path.clone(), cx);
-                        }),
-                    ))
-                    .child(menu_item(
-                        "ctx-dl-dir",
-                        tf!("下载整个文件夹","Download Folder"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.download_entry(entry_dl.clone(), cx);
-                        }),
-                    ))
-                    .when(caps.contains(Capabilities::ARCHIVE), |el| {
-                        el.child(menu_item(
-                            "ctx-zip-dir",
-                            tr("远端压缩为 .tar.gz"),
-                            None,
-                            cx.listener(move |this, _, _, cx| {
-                                this.compress_entry(entry_zip.clone(), cx);
-                            }),
-                        ))
-                    })
-                    .child(menu_divider())
-                    .when(caps.contains(Capabilities::POSIX_PERMS), |el| {
-                        el.child(menu_item(
-                            "ctx-chmod-dir",
-                            tr("修改权限 (chmod)"),
-                            None,
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                let input =
-                                    cx.new(|cx| TextInput::new("755", cx).with_value("755"));
-                                this.modal = Some(ModalState::Chmod {
-                                    paths: vec![path_chmod.clone()],
-                                    input,
-                                    recursive: false,
-                                    dirs_only: false,
-                                    files_only: false,
-                                });
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(menu_item(
-                        "ctx-rename-dir",
-                        tr("重命名 / 移动"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let input = cx.new(|cx| {
-                                TextInput::new("新路径", cx).with_value(path_rename.as_str())
-                            });
-                            this.modal = Some(ModalState::Rename {
-                                from: path_rename.clone(),
-                                input,
-                            });
-                            cx.notify();
-                        }),
-                    ))
-                    .when(caps.contains(Capabilities::SERVER_COPY), |d| d.child(menu_item(
-                        "ctx-srvcp-dir",
-                        tr("服务端复制"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let input = cx.new(|cx| {
-                                TextInput::new("目标路径", cx)
-                                    .with_value(format!("{}_copy", path_cp.as_str()))
-                            });
-                            this.modal = Some(ModalState::ServerCopy {
-                                src: path_cp.clone(),
-                                recursive: true,
-                                input,
-                            });
-                            cx.notify();
-                        }),
-                    )))
-                    .child(menu_item(
-                        "ctx-copy-path-dir",
-                        tr("复制远程路径"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            let _ = &path_copy;
-                            cx.write_to_clipboard(ClipboardItem::new_string(path_clip.clone()));
-                            this.context_menu = None;
-                            this.set_status(tr("已复制路径到剪贴板"), false, cx);
-                        }),
-                    ))
-                    .child(menu_divider())
-                    .child(menu_item(
-                        "ctx-del-dir",
-                        tr("删除文件夹"),
-                        Some(theme::accent_red()),
-                        cx.listener(move |this, _, window, cx| {
-                            this.confirm_delete(vec![entry_del.clone()], window, cx);
-                        }),
-                    ));
-            }
-            ContextTarget::Entry(entry) => {
-                let fpath = entry.path.clone();
-                let entry_prev = entry.clone();
-                let entry_dl = entry.clone();
-                let entry_sha = entry.clone();
-                let entry_zip = entry.clone();
-                let entry_unzip = entry.clone();
-                let entry_del = entry.clone();
-                let path_chmod = entry.path.clone();
-                let path_rename = entry.path.clone();
-                let path_cp = entry.path.clone();
-                let path_clip = entry.path.as_str().to_string();
-                let lower_name = entry.name.to_lowercase();
-                let is_archive = lower_name.ends_with(".tar.gz")
-                    || lower_name.ends_with(".tgz")
-                    || lower_name.ends_with(".zip")
-                    || lower_name.ends_with(".tar");
-
-                panel = panel.child(menu_section_title(tr("在本地编辑器编辑 (保存自动回传)")));
-                for (i, ed) in editors.iter().take(5).enumerate() {
-                    let fp = fpath.clone();
-                    let ed_c = ed.clone();
-                    panel = panel.child(menu_item(
-                        ("ctx-open-file", i),
-                        tf!("用 {} 编辑", "Edit in {}", tr(&ed.name)),
-                        Some(theme::accent_blue()),
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_file_in_editor(fp.clone(), ed_c.clone(), cx);
-                        }),
-                    ));
-                }
-                panel = panel
-                    .child(menu_divider())
-                    .child(menu_item(
-                        "ctx-preview",
-                        tr("快速预览 (前 64 KiB)"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.preview_file(entry_prev.clone(), cx);
-                        }),
-                    ))
-                    .child(menu_item(
-                        "ctx-dl-file",
-                        tf!("下载","Download"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.download_entry(entry_dl.clone(), cx);
-                        }),
-                    ))
-                    .child(menu_item(
-                        "ctx-sha",
-                        tr("计算 SHA-256 校验和"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.compute_checksum(entry_sha.clone(), cx);
-                        }),
-                    ))
-                    .when(caps.contains(Capabilities::ARCHIVE), |el| {
-                        el.child(menu_item(
-                            "ctx-zip-file",
-                            tr("远端压缩为 .tar.gz"),
-                            None,
-                            cx.listener(move |this, _, _, cx| {
-                                this.compress_entry(entry_zip.clone(), cx);
-                            }),
-                        ))
-                        .when(is_archive, |el| {
-                            el.child(menu_item(
-                                "ctx-unzip",
-                                tr("远端解压到当前目录"),
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.uncompress_entry(entry_unzip.clone(), cx);
-                                }),
-                            ))
-                        })
-                    })
-                    .child(menu_divider())
-                    .when(caps.contains(Capabilities::POSIX_PERMS), |el| {
-                        el.child(menu_item(
-                            "ctx-chmod-file",
-                            tr("修改权限 (chmod)"),
-                            None,
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                let input =
-                                    cx.new(|cx| TextInput::new("644", cx).with_value("644"));
-                                this.modal = Some(ModalState::Chmod {
-                                    paths: vec![path_chmod.clone()],
-                                    input,
-                                    recursive: false,
-                                    dirs_only: false,
-                                    files_only: false,
-                                });
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(menu_item(
-                        "ctx-rename-file",
-                        tr("重命名 / 移动"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let input = cx.new(|cx| {
-                                TextInput::new("新路径", cx).with_value(path_rename.as_str())
-                            });
-                            this.modal = Some(ModalState::Rename {
-                                from: path_rename.clone(),
-                                input,
-                            });
-                            cx.notify();
-                        }),
-                    ))
-                    .when(caps.contains(Capabilities::SERVER_COPY), |d| d.child(menu_item(
-                        "ctx-srvcp-file",
-                        tr("服务端复制"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let input = cx.new(|cx| {
-                                TextInput::new("目标路径", cx)
-                                    .with_value(format!("{}.copy", path_cp.as_str()))
-                            });
-                            this.modal = Some(ModalState::ServerCopy {
-                                src: path_cp.clone(),
-                                recursive: false,
-                                input,
-                            });
-                            cx.notify();
-                        }),
-                    )))
-                    .child(menu_item(
-                        "ctx-copy-path-file",
-                        tr("复制远程路径"),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(path_clip.clone()));
-                            this.context_menu = None;
-                            this.set_status(tr("已复制路径到剪贴板"), false, cx);
-                        }),
-                    ))
-                    .child(menu_divider())
-                    .child(menu_item(
-                        "ctx-del-file",
-                        tr("删除文件"),
-                        Some(theme::accent_red()),
-                        cx.listener(move |this, _, window, cx| {
-                            this.confirm_delete(vec![entry_del.clone()], window, cx);
-                        }),
-                    ));
-            }
-            ContextTarget::CurrentDir => {
-                let cur_dir = self.browser.current_dir.clone();
-                panel = panel.child(menu_section_title(tr("当前文件夹操作")));
-                for (i, ed) in editors
-                    .iter()
-                    .filter(|e| e.supports_folders)
-                    .take(4)
-                    .enumerate()
-                {
-                    let dp = cur_dir.clone();
-                    let ed_c = ed.clone();
-                    panel = panel.child(menu_item(
-                        ("ctx-cur-dir", i),
-                        tf!("在 {} 中打开当前文件夹 (按需下载)", "Open Folder in {} (On Demand)", tr(&ed.name)),
-                        Some(theme::accent_green()),
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_folder_in_editor(dp.clone(), ed_c.clone(), cx);
-                        }),
-                    ));
-                }
-                panel = panel
-                    .child(menu_divider())
-                    .child(menu_item(
-                        "ctx-new-dir",
-                        tr("新建文件夹"),
-                        None,
-                        cx.listener(|this, _, _, cx| {
-                            this.context_menu = None;
-                            let input = cx.new(|cx| TextInput::new("新文件夹名称", cx));
-                            this.modal = Some(ModalState::NewFolder { input });
-                            cx.notify();
-                        }),
-                    ))
-                    .child(menu_item(
-                        "ctx-new-file",
-                        tr("新建空文件"),
-                        None,
-                        cx.listener(|this, _, _, cx| {
-                            this.context_menu = None;
-                            let input = cx.new(|cx| TextInput::new("新文件名称", cx));
-                            this.modal = Some(ModalState::NewFile { input });
-                            cx.notify();
-                        }),
-                    ))
-                    .child(menu_item(
-                        "ctx-upload-here",
-                        tr("上传本地文件..."),
-                        None,
-                        cx.listener(|this, _, _, cx| this.pick_and_upload_local_file(cx)),
-                    ))
-                    .child(menu_item(
-                        "ctx-refresh-here",
-                        tr("刷新目录"),
-                        None,
-                        cx.listener(|this, _, _, cx| this.refresh_current(cx)),
-                    ));
-            }
-        }
-
-        div()
-            .id("context-overlay")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.context_menu = None;
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    this.context_menu = None;
-                    cx.notify();
-                }),
-            )
-            .child(panel)
-    }
-
-    fn render_modal(&self, modal: &ModalState, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let card = match modal {
-            ModalState::Limits(l) => l.render(cx),
-            ModalState::Search(entries) => Self::search_results(entries.len(), cx),
-            ModalState::Object(o) => o.render(cx),
-            ModalState::Sync(r) => r.render(cx),
-            ModalState::HostKey { prompt, .. } => {
-                let is_changed = matches!(prompt.status, HostKeyStatus::Changed { .. });
-                let title = if is_changed {
-                    tr("警告：远端主机指纹已变更！")
-                } else {
-                    tr("未知 SSH 主机指纹确认")
-                };
-                div()
-                    .w(px(460.))
-                    .p(px(18.))
-                    .rounded(px(10.))
-                    .bg(theme::bg_elevated())
-                    .border_1()
-                    .border_color(if is_changed {
-                        theme::accent_red()
-                    } else {
-                        theme::border_strong()
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(if is_changed {
-                                theme::accent_red()
-                            } else {
-                                theme::text_primary()
-                            })
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::text_secondary())
-                            .child(tf!("主机: {}:{}\n算法: {}\n指纹: {}", "Host: {}:{}\nAlgorithm: {}\nFingerprint: {}",
-                                prompt.host,
-                                prompt.port,
-                                prompt.algorithm,
-                                prompt.fingerprint_sha256
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(small_btn(
-                                "hk-reject",
-                                tr("拒绝"),
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(ModalState::HostKey {
-                                        reply: Some(tx), ..
-                                    }) = this.modal.take()
-                                    {
-                                        let _ = tx.send(HostKeyDecision::Reject);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(small_btn(
-                                "hk-once",
-                                tr("仅本次信任"),
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(ModalState::HostKey {
-                                        reply: Some(tx), ..
-                                    }) = this.modal.take()
-                                    {
-                                        let _ = tx.send(HostKeyDecision::AcceptOnce);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_btn(
-                                "hk-save",
-                                tr("信任并保存到 known_hosts"),
-                                theme::accent_green(),
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(ModalState::HostKey {
-                                        reply: Some(tx), ..
-                                    }) = this.modal.take()
-                                    {
-                                        let _ = tx.send(HostKeyDecision::AcceptAndSave);
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-            }
-            ModalState::Password {
-                protocol,
-                username,
-                host,
-                input,
-                ..
-            } => modal_card(
-                tf!("输入密码 ({username}@{host})", "Password for {username}@{host}"),
-                div().flex().flex_col().gap(px(10.))
-                    .when(protocol.is_ftp(), |d| d.child(ftp_notice(*protocol)))
-                    .child(field(Icon::Lock, tr("密码"), input)),
-                tr("取消"),
-                tr("确认"),
-                cx.listener(|this, _, w, cx| this.finish_password(false, w, cx)),
-                cx.listener(|this, _, w, cx| this.finish_password(true, w, cx)),
-            ),
-            ModalState::Passphrase {
-                key_path, input, ..
-            } => modal_card(
-                tf!("解锁私钥口令 ({key_path})", "Unlock Private Key ({key_path})"),
-                field(Icon::Key, tr("私钥口令"), input),
-                tr("取消"),
-                tr("解锁"),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::Passphrase {
-                        reply: Some(tx), ..
-                    }) = this.modal.take()
-                    {
-                        let _ = tx.send(None);
-                    }
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::Passphrase { input, reply, .. }) = this.modal.take() {
-                        let val = input.read(cx).value().to_string();
-                        if let Some(tx) = reply {
-                            let _ = tx.send(Some(val));
-                        }
-                    }
-                    cx.notify();
-                }),
-            ),
-            ModalState::KeyboardInteractive {
-                name,
-                instructions,
-                prompts,
-                inputs,
-                ..
-            } => modal_card(
-                if name.is_empty() {
-                    tr("多因素认证 (Keyboard-Interactive)").to_string()
-                } else {
-                    name.clone()
-                },
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .when(!instructions.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::text_secondary())
-                                .child(instructions.clone()),
-                        )
-                    })
-                    .children(prompts.iter().zip(inputs.iter()).map(|(p, inp)| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme::text_secondary())
-                                    .child(p.prompt.clone()),
-                            )
-                            .child(inp.clone())
-                    })),
-                tr("取消"),
-                tr("提交"),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::KeyboardInteractive {
-                        reply: Some(tx), ..
-                    }) = this.modal.take()
-                    {
-                        let _ = tx.send(None);
-                    }
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::KeyboardInteractive { inputs, reply, .. }) =
-                        this.modal.take()
-                    {
-                        let ans: Vec<String> = inputs
-                            .iter()
-                            .map(|i| i.read(cx).value().to_string())
-                            .collect();
-                        if let Some(tx) = reply {
-                            let _ = tx.send(Some(ans));
-                        }
-                    }
-                    cx.notify();
-                }),
-            ),
-            ModalState::NewFolder { input } => modal_card(
-                tr("新建远端文件夹"),
-                field(Icon::Folder, tr("新文件夹名称"), input),
-                tr("取消"),
-                tr("创建"),
-                cx.listener(|this, _, _, cx| {
-                    this.modal = None;
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::NewFolder { input }) = this.modal.take() {
-                        let name = input.read(cx).value().trim().to_string();
-                        if !name.is_empty() {
-                            let target = this.browser.current_dir.join(name);
-                            let bridge = Arc::clone(&this.bridge);
-                            cx.spawn(async move |this, cx| {
-                                let rt = Arc::clone(&bridge.rt);
-                                let res =
-                                    rt.spawn(async move { bridge.mkdir(&target).await }).await;
-                                let _ = this.update(cx, |app, cx| match res {
-                                    Ok(Ok(())) => app.refresh_current(cx),
-                                    Ok(Err(e)) => {
-                                        app.set_status(tf!("创建失败: {e}", "Could not create: {e}"), true, cx)
-                                    }
-                                    Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
-                                });
-                            })
-                            .detach();
-                        }
-                    }
-                    cx.notify();
-                }),
-            ),
-            ModalState::NewFile { input } => modal_card(
-                tr("新建远端空文件"),
-                field(Icon::File, tr("新文件名称"), input),
-                tr("取消"),
-                tr("创建"),
-                cx.listener(|this, _, _, cx| {
-                    this.modal = None;
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::NewFile { input }) = this.modal.take() {
-                        let name = input.read(cx).value().trim().to_string();
-                        if !name.is_empty() {
-                            let target = this.browser.current_dir.join(name);
-                            let bridge = Arc::clone(&this.bridge);
-                            cx.spawn(async move |this, cx| {
-                                let rt = Arc::clone(&bridge.rt);
-                                let res =
-                                    rt.spawn(async move { bridge.touch(&target).await }).await;
-                                let _ = this.update(cx, |app, cx| match res {
-                                    Ok(Ok(())) => app.refresh_current(cx),
-                                    Ok(Err(e)) => {
-                                        app.set_status(tf!("创建失败: {e}", "Could not create: {e}"), true, cx)
-                                    }
-                                    Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
-                                });
-                            })
-                            .detach();
-                        }
-                    }
-                    cx.notify();
-                }),
-            ),
-            ModalState::Rename { .. } => {
-                let input = match modal {
-                    ModalState::Rename { input, .. } => input.clone(),
-                    _ => unreachable!(),
-                };
-                modal_card(
-                    tr("重命名 / 移动"),
-                    field(Icon::Folder, tr("新路径"), &input),
-                    tr("取消"),
-                    tr("确定"),
-                    cx.listener(|this, _, _, cx| {
-                        this.modal = None;
-                        cx.notify();
-                    }),
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(ModalState::Rename { from, input }) = this.modal.take() {
-                            let to_s = input.read(cx).value().trim().to_string();
-                            if !to_s.is_empty() {
-                                let to = RemotePath::new(to_s);
-                                let bridge = Arc::clone(&this.bridge);
-                                cx.spawn(async move |this, cx| {
-                                    let rt = Arc::clone(&bridge.rt);
-                                    let res = rt
-                                        .spawn(async move { bridge.rename(&from, &to).await })
-                                        .await;
-                                    let _ = this.update(cx, |app, cx| match res {
-                                        Ok(Ok(())) => app.refresh_current(cx),
-                                        Ok(Err(e)) => {
-                                            app.set_status(tf!("重命名失败: {e}", "Rename failed: {e}"), true, cx)
-                                        }
-                                        Err(e) => {
-                                            app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx)
-                                        }
-                                    });
-                                })
-                                .detach();
-                            }
-                        }
-                        cx.notify();
-                    }),
-                )
-            }
-            ModalState::ServerCopy { input, .. } => modal_card(
-                tr("服务端直接复制"),
-                field(Icon::Folder, tr("目标路径"), input),
-                tr("取消"),
-                tr("复制"),
-                cx.listener(|this, _, _, cx| {
-                    this.modal = None;
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::ServerCopy {
-                        src,
-                        recursive,
-                        input,
-                    }) = this.modal.take()
-                    {
-                        let dst_s = input.read(cx).value().trim().to_string();
-                        if !dst_s.is_empty() {
-                            let dst = RemotePath::new(dst_s);
-                            let bridge = Arc::clone(&this.bridge);
-                            cx.spawn(async move |this, cx| {
-                                let rt = Arc::clone(&bridge.rt);
-                                let res = rt
-                                    .spawn(async move {
-                                        bridge.server_copy(&src, &dst, recursive).await
-                                    })
-                                    .await;
-                                let _ = this.update(cx, |app, cx| match res {
-                                    Ok(Ok(())) => app.refresh_current(cx),
-                                    Ok(Err(e)) => {
-                                        app.set_status(tf!("复制失败: {e}", "Copy failed: {e}"), true, cx)
-                                    }
-                                    Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
-                                });
-                            })
-                            .detach();
-                        }
-                    }
-                    cx.notify();
-                }),
-            ),
-            ModalState::MoveSelection { entries, input } => modal_card(
-                tf!("移动 {} 项到远端目录", "Move {} items to remote folder", entries.len()), field(Icon::Folder, tr("目标路径"), input),
-                tr("取消"), tr("确定"),
-                cx.listener(|s, _, _, cx| { s.modal = None; cx.notify(); }),
-                cx.listener(|s, _, _, cx| {
-                    let Some(ModalState::MoveSelection { entries, input }) = s.modal.take() else { return };
-                    let target = RemotePath::new(input.read(cx).value().trim());
-                    if !target.is_absolute() {
-                        s.set_status(tf!("请输入绝对目录路径", "Enter an absolute folder path"), true, cx);
-                        return;
-                    }
-                    let bridge = s.bridge.clone();
-                    cx.spawn(async move |this, cx| {
-                        let rt = bridge.rt.clone();
-                        let result = rt.spawn(async move { bridge.move_entries(&entries, &target).await }).await;
-                        let _ = this.update(cx, |app, cx| match result {
-                            Ok(Ok(())) => app.refresh_current(cx),
-                            Ok(Err(e)) => app.set_status(e.to_string(), true, cx),
-                            Err(e) => app.set_status(e.to_string(), true, cx),
-                        });
-                    }).detach();
-                    cx.notify();
-                }),
-            ),
-            ModalState::Chmod {
-                paths,
-                input,
-                recursive,
-                dirs_only,
-                files_only,
-            } => {
-                let rec = *recursive;
-                let do_only = *dirs_only;
-                let fo_only = *files_only;
-                modal_card(
-                    tf!("修改权限（{} 项）", "Permissions ({} items)", paths.len()),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(field(Icon::Lock, tr("权限"), input))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(toggle_pill(
-                                    "chk-rec",
-                                    tr("递归子目录"),
-                                    rec,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(ModalState::Chmod { recursive, .. }) =
-                                            &mut this.modal
-                                        {
-                                            *recursive = !*recursive;
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toggle_pill(
-                                    "chk-dirs",
-                                    tr("仅目录"),
-                                    do_only,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(ModalState::Chmod {
-                                            dirs_only,
-                                            files_only,
-                                            ..
-                                        }) = &mut this.modal
-                                        {
-                                            *dirs_only = !*dirs_only;
-                                            if *dirs_only {
-                                                *files_only = false;
-                                            }
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toggle_pill(
-                                    "chk-files",
-                                    tr("仅文件"),
-                                    fo_only,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(ModalState::Chmod {
-                                            dirs_only,
-                                            files_only,
-                                            ..
-                                        }) = &mut this.modal
-                                        {
-                                            *files_only = !*files_only;
-                                            if *files_only {
-                                                *dirs_only = false;
-                                            }
-                                        }
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                    tr("取消"),
-                    tr("应用"),
-                    cx.listener(|this, _, _, cx| {
-                        this.modal = None;
-                        cx.notify();
-                    }),
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(ModalState::Chmod {
-                            paths,
-                            input,
-                            recursive,
-                            dirs_only,
-                            files_only,
-                        }) = this.modal.take()
-                        {
-                            let raw_mode = input.read(cx).value().trim().to_string();
-                            match u32::from_str_radix(&raw_mode, 8) {
-                                Ok(mode @ 0..=0o7777) => {
-                                    let bridge = Arc::clone(&this.bridge);
-                                    let opts = ChmodOptions {
-                                        mode,
-                                        recursive,
-                                        dirs_only,
-                                        files_only,
-                                    };
-                                    cx.spawn(async move |this, cx| {
-                                        let rt = Arc::clone(&bridge.rt);
-                                        let res = rt
-                                            .spawn(async move {
-                                                for path in paths {
-                                                    bridge.chmod(&path, opts).await?;
-                                                }
-                                                Ok::<_, core_model::CoreError>(())
-                                            })
-                                            .await;
-                                        let _ = this.update(cx, |app, cx| match res {
-                                            Ok(Ok(())) => app.refresh_current(cx),
-                                            Ok(Err(e)) => {
-                                                app.set_status(tf!("chmod 失败: {e}", "chmod failed: {e}"), true, cx)
-                                            }
-                                            Err(e) => {
-                                                app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx)
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                }
-                                _ => this.set_status(tr("无效八进制权限（如 755）"), true, cx),
-                            }
-                        }
-                        cx.notify();
-                    }),
-                )
-            }
-            ModalState::SaveBookmark(form) => form.render(window, cx),
-            ModalState::Preview { title, content } => div()
-                .w(px(640.))
-                .max_h(px(480.))
-                .p(px(16.))
-                .rounded(px(10.))
-                .bg(theme::bg_elevated())
-                .border_1()
-                .border_color(theme::border_strong())
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::text_primary())
-                        .child(title.clone()),
-                )
-                .child(
-                    div()
-                        .id("preview-scroll")
-                        .flex_1()
-                        .max_h(px(360.))
-                        .overflow_y_scroll()
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(theme::bg_base())
-                        .text_size(px(12.))
-                        .text_color(theme::text_secondary())
-                        .child(content.clone()),
-                )
-                .child(div().flex().justify_end().child(action_btn(
-                    "prev-close",
-                    tr("关闭"),
-                    theme::accent_cyan(),
-                    cx.listener(|this, _, _, cx| {
-                        this.modal = None;
-                        cx.notify();
-                    }),
-                ))),
-        };
-
-        div()
-            .id("modal-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .bg(theme::modal_backdrop())
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(card)
-    }
 }
 
 impl Focusable for MySftpApp {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.connected_label.is_none()
+            && !self.has_overlay()
+            && self.s3_failure.is_none()
+            && !self.connecting
+        {
+            self.quick_connect_input.focus_handle(cx)
+        } else {
+            self.focus_handle.clone()
+        }
     }
 }
 
 impl Render for MySftpApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let context_menu = self.context_menu.clone();
+        let connected = self.bridge.current_session().is_some();
 
         div()
             .id(("file-browser", cx.entity_id()))
@@ -3496,7 +1508,29 @@ impl Render for MySftpApp {
             .text_color(theme::text_primary())
             .font_family(".SystemUIFont")
             .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, window, cx| {
-                if matches!(s.modal, Some(ModalState::Password { .. })) && matches!(e.keystroke.key.as_str(), "escape" | "enter") {
+                if e.keystroke.key == "escape" && !s.has_overlay() {
+                    let path = s.path_input.focus_handle(cx).is_focused(window);
+                    let address = s.quick_connect_input.focus_handle(cx).is_focused(window);
+                    if path || address {
+                        let input = if path {
+                            &s.path_input
+                        } else {
+                            &s.quick_connect_input
+                        };
+                        if input.read(cx).composing() {
+                            return;
+                        }
+                        if address && s.connected_label.is_some() {
+                            input.update(cx, |input, cx| input.clear(cx));
+                        }
+                        window.focus(&s.focus_handle, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if matches!(s.modal, Some(ModalState::Password { .. }))
+                    && matches!(e.keystroke.key.as_str(), "escape" | "enter")
+                {
                     s.finish_password(e.keystroke.key == "enter", window, cx);
                     cx.stop_propagation();
                     return;
@@ -3511,8 +1545,13 @@ impl Render for MySftpApp {
                     cx.stop_propagation();
                     return;
                 }
-                if e.keystroke.key == "enter" && s.bookmarks_open && s.modal.is_none()
-                    && s.pending_delete.is_none() && s.selected_bookmark.is_some() && s.focus_handle.is_focused(window) {
+                if e.keystroke.key == "enter"
+                    && s.bookmarks_open
+                    && s.modal.is_none()
+                    && s.pending_delete.is_none()
+                    && s.selected_bookmark.is_some()
+                    && s.focus_handle.is_focused(window)
+                {
                     s.connect_selected(cx);
                     cx.stop_propagation();
                     return;
@@ -3522,25 +1561,31 @@ impl Render for MySftpApp {
                     cx.stop_propagation();
                     return;
                 }
-                if e.keystroke.key == "escape" && let Some(task) = s.search.take() {
+                if e.keystroke.key == "escape"
+                    && let Some(task) = s.search.take()
+                {
                     task.abort();
                     s.set_status(tr("已取消"), false, cx);
                     cx.stop_propagation();
                     return;
                 }
                 if !s.has_overlay() && s.focus_handle.is_focused(window) {
-                    if e.keystroke.modifiers.platform && e.keystroke.key == "a" {
+                    let mods = e.keystroke.modifiers;
+                    let plain_cmd = mods.platform && !mods.control && !mods.alt && !mods.shift;
+                    if plain_cmd && e.keystroke.key == "a" {
                         s.browser.select_all();
-                    } else if e.keystroke.modifiers.platform && e.keystroke.key == "c" {
+                    } else if plain_cmd && e.keystroke.key == "c" {
                         s.copy_selection(cx);
-                    } else if e.keystroke.modifiers.platform && e.keystroke.key == "v" {
+                    } else if plain_cmd && e.keystroke.key == "v" {
                         s.paste_selection(window, cx);
-                    } else if e.keystroke.key == "space" {
+                    } else if !mods.platform && e.keystroke.key == "space" {
                         s.quick_look(cx);
                     } else if e.keystroke.key == "escape" {
                         s.browser.clear_selection();
                         s.context_menu = None;
-                    } else { return; }
+                    } else {
+                        return;
+                    }
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -3550,48 +1595,55 @@ impl Render for MySftpApp {
                 }
             }))
             .on_mouse_move(cx.listener(|s, event: &gpui::MouseMoveEvent, window, _| {
-                let Some((origin, _)) = s.drag_origin else { return };
+                let Some((origin, _)) = s.drag_origin else {
+                    return;
+                };
                 if event.pressed_button != Some(MouseButton::Left) || s.has_overlay() {
                     s.drag_origin = None;
-                } else if (event.position.x - origin.x).abs() + (event.position.y - origin.y).abs() >= px(5.) {
+                } else if (event.position.x - origin.x).abs() + (event.position.y - origin.y).abs()
+                    >= px(5.)
+                {
                     s.drag_origin = None;
                     #[cfg(target_os = "macos")]
                     crate::finder::start(window, s.bridge.clone(), s.browser.selected_entries());
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| {
-                if let Some((_, row)) = s.drag_origin.take() && s.browser.selected.len() > 1 {
-                    s.browser.select(row, false, false);
-                    cx.notify();
-                }
-            }))
-            .child(self.render_toolbar(cx))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    if let Some((_, row)) = s.drag_origin.take()
+                        && s.browser.selected.len() > 1
+                    {
+                        s.browser.select(row, false, false);
+                        cx.notify();
+                    }
+                }),
+            )
+            .when(connected, |d| d.child(self.render_toolbar(cx)))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .relative()
-                    .child(
-                        div()
-                            .id("file-viewport")
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .drag_over::<gpui::ExternalPaths>(|s, _, _, _| {
-                                s.border_2().border_color(theme::accent_cyan())
-                            })
-                            .on_drop(cx.listener(|s, paths: &gpui::ExternalPaths, _, cx| {
-                                s.upload_local_paths(paths.paths().to_vec(), cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .size_full()
-                                    .min_w(px(644.))
-                                    .child(self.render_file_browser(cx)),
-                            ),
-                    ),
+                div().flex_1().min_h_0().flex().relative().child(
+                    div()
+                        .id("file-viewport")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .drag_over::<gpui::ExternalPaths>(|s, _, _, _| {
+                            s.border_2().border_color(theme::accent_cyan())
+                        })
+                        .on_drop(cx.listener(|s, paths: &gpui::ExternalPaths, _, cx| {
+                            s.upload_local_paths(paths.paths().to_vec(), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .size_full()
+                                .when(connected, |d| {
+                                    d.min_w(px(600.))
+                                        .child(self.render_file_browser(window, cx))
+                                })
+                                .when(!connected, |d| d.child(self.connection_start(cx))),
+                        ),
+                ),
             )
             // Status bar
             .child(
@@ -3605,10 +1657,35 @@ impl Render for MySftpApp {
                     .bg(theme::bg_surface())
                     .border_t_1()
                     .border_color(theme::border())
-                    .text_size(px(11.))
-                    .when(!self.browser.selected.is_empty(), |d| d.child(
-                        div().mr(px(12.)).text_color(theme::accent_cyan())
-                            .child(tf!("已选 {} 项","{} selected", self.browser.selected.len()))))
+                    .text_size(px(12.))
+                    .gap(px(6.))
+                    .when(!connected, |d| {
+                        d.child(tiny_btn(
+                            "open-volume",
+                            tf!("挂载卷…", "Mounted Folder…"),
+                            cx.listener(|s, _, _, cx| s.pick_volume(false, cx)),
+                        ))
+                        .child(tiny_btn(
+                            "open-cryptomator",
+                            "Cryptomator…",
+                            cx.listener(|s, _, window, cx| s.cryptomator(window, cx)),
+                        ))
+                        .when(!self.status_message.is_empty(), |d| {
+                            d.child(tool_separator())
+                        })
+                    })
+                    .when(!self.browser.selected.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .mr(px(12.))
+                                .text_color(theme::accent_cyan())
+                                .child(tf!(
+                                    "已选 {} 项",
+                                    "{} selected",
+                                    self.browser.selected.len()
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .text_color(if self.status_is_error {
@@ -3617,7 +1694,11 @@ impl Render for MySftpApp {
                                 theme::text_secondary()
                             })
                             .id("transfer-status-message")
-                            .tooltip(crate::terminal::hint(tr(&self.status_message).to_owned()))
+                            .when(!self.status_message.is_empty(), |d| {
+                                d.tooltip(crate::terminal::hint(
+                                    tr(&self.status_message).to_owned(),
+                                ))
+                            })
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -3629,17 +1710,32 @@ impl Render for MySftpApp {
                             Some(l) => tf!("已连接 · {l}", "Connected · {l}"),
                             None => tr("未连接").to_owned(),
                         };
-                        div().id("transfer-connection").flex_none().flex().items_center()
-                            .pl(px(10.)).ml(px(10.)).border_l_1().border_color(theme::border_strong())
-                            .gap(px(6.)).tooltip(crate::terminal::hint(label.clone()))
-                            .child(theme::dot(self.connected_label.is_some()).flex_none()
-                                .when(self.connecting, |d|d.bg(theme::accent_amber())))
-                            .child(div().max_w(px(210.)).truncate().text_color(theme::text_primary()).child(label))
+                        div()
+                            .id("transfer-connection")
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .ml(px(12.))
+                            .gap(px(6.))
+                            .tooltip(crate::terminal::hint(label.clone()))
+                            .child(
+                                theme::dot(self.connected_label.is_some())
+                                    .flex_none()
+                                    .when(self.connecting, |d| d.bg(theme::accent_amber())),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(210.))
+                                    .truncate()
+                                    .text_color(theme::text_primary())
+                                    .child(label),
+                            )
                     }),
             )
-            .when(self.bookmarks_open && !matches!(self.modal, Some(ModalState::SaveBookmark(_))), |el| {
-                el.child(self.render_bookmarks(window, cx))
-            })
+            .when(
+                self.bookmarks_open && !matches!(self.modal, Some(ModalState::SaveBookmark(_))),
+                |el| el.child(self.render_bookmarks(window, cx)),
+            )
             .when_some(context_menu, |el, menu| {
                 el.child(self.render_context_menu(&menu, window, cx))
             })
@@ -3651,16 +1747,42 @@ impl Render for MySftpApp {
 
 fn ftp_notice(protocol: ProtocolKind) -> gpui::Div {
     let plain = protocol == ProtocolKind::Ftp;
-    let color = if plain { theme::accent_amber() } else { theme::accent_green() };
+    let color = if plain {
+        theme::accent_amber()
+    } else {
+        theme::accent_green()
+    };
     let message = match protocol {
         ProtocolKind::Ftp => tr("FTP 不加密，用户名、密码和文件均明文传输。建议使用 FTPS。"),
-        ProtocolKind::FtpsImplicit => tr("隐式 FTPS · 从连接开始使用 TLS，校验证书。默认端口 990。"),
+        ProtocolKind::FtpsImplicit => {
+            tr("隐式 FTPS · 从连接开始使用 TLS，校验证书。默认端口 990。")
+        }
         _ => tr("显式 FTPS · 登录前要求 TLS，校验证书。默认端口 21。"),
     };
-    div().flex().gap(px(8.)).items_center().p(px(9.)).rounded(px(6.))
-        .text_size(px(12.)).text_color(color).bg(theme::tint(color, 0.08))
-        .child(if plain { Icon::Globe } else { Icon::Lock }.view(15.).text_color(color))
+    div()
+        .flex()
+        .gap(px(8.))
+        .items_center()
+        .p(px(9.))
+        .rounded(px(6.))
+        .text_size(px(12.))
+        .text_color(color)
+        .bg(theme::tint(color, 0.08))
+        .child(
+            if plain { Icon::Globe } else { Icon::Lock }
+                .view(15.)
+                .text_color(color),
+        )
         .child(div().flex_1().child(message))
+}
+
+fn tool_separator() -> gpui::Div {
+    div()
+        .flex_none()
+        .w(px(1.))
+        .h(px(16.))
+        .mx(px(6.))
+        .bg(theme::border())
 }
 
 fn selection_bar() -> gpui::Div {
@@ -3672,6 +1794,7 @@ fn selection_bar() -> gpui::Div {
         .w(px(2.))
         .bg(theme::accent_cyan())
 }
+
 fn action_btn(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -3679,7 +1802,20 @@ fn action_btn(
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let text = label.into();
-    let disabled = text.as_ref() == tr("连接中...");
+    let disabled = id == "btn-connecting";
+    let foreground = if bg == theme::accent_cyan() {
+        theme::on_accent()
+    } else {
+        theme::text_primary()
+    };
+    let icon = match id {
+        "btn-connect" | "btn-connecting" => Some(Icon::Connect),
+        "btn-open-path" => Some(Icon::Folder),
+        "edit-failed-s3" => Some(Icon::Edit),
+        "bookmark-save" => Some(Icon::Check),
+        "btn-add-bm" => Some(Icon::Plus),
+        _ => None,
+    };
     div()
         .id(id)
         .flex_none()
@@ -3689,23 +1825,22 @@ fn action_btn(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
-        .text_size(px(12.))
+        .rounded(px(7.))
+        .text_size(px(13.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .gap(px(6.))
         .bg(bg)
-        .text_color(theme::bg_base())
-        .when(bg == theme::accent_green(), |d| {
-            d.bg(theme::tint(bg, 0.12))
-                .border_1().border_color(theme::tint(bg, 0.5)).text_color(bg)
+        .text_color(foreground)
+        .when_some(icon, |d, icon| {
+            d.child(icon.view(15.).text_color(foreground))
         })
-        .when(id == "btn-connect", |d| d.child(Icon::Connect.view(15.).text_color(theme::bg_base())))
-        .when(id == "edit-failed-s3", |d| d.child(Icon::Edit.view(15.).text_color(theme::bg_base())))
-        .when(id == "bookmark-save", |d| d.child(Icon::Check.view(15.).text_color(theme::bg_base())))
         .when(disabled, |d| d.opacity(0.42))
-        .when(!disabled, |d| d.cursor_pointer()
-            .hover(|s| s.opacity(0.88)).active(|s| s.opacity(0.75))
-            .on_mouse_down(MouseButton::Left, on_click))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.opacity(0.88))
+                .active(|s| s.opacity(0.75))
+                .on_mouse_down(MouseButton::Left, on_click)
+        })
         .child(text)
 }
 
@@ -3716,23 +1851,26 @@ fn small_btn(
 ) -> impl IntoElement {
     let icon = match id {
         "bookmarks" | "empty-open-bookmarks" => Some(Icon::Bookmark),
-        "open-volume" | "btn-quota" => Some(Icon::Drive),
-        "open-cryptomator" => Some(Icon::Lock),
+        "btn-quota" => Some(Icon::Drive),
         "btn-disconnect" => Some(Icon::Disconnect),
         "btn-up" => Some(Icon::Up),
         "btn-refresh" => Some(Icon::Refresh),
         "btn-mkdir" => Some(Icon::NewFolder),
         "btn-upload" => Some(Icon::Upload),
         "btn-term" => Some(Icon::Terminal),
-        "new-ftp" => Some(Icon::Server),
-        "new-s3" => Some(Icon::Cloud),
         "btn-edit-cur-folder" => Some(Icon::Edit),
         _ => None,
     };
     let label = label.into();
-    let compact = icon.is_some() && !matches!(id, "empty-open-bookmarks" | "new-ftp" | "new-s3");
+    let compact = icon.is_some() && id != "empty-open-bookmarks";
+    let highlight = if id == "btn-disconnect" {
+        theme::accent_red()
+    } else {
+        theme::accent_cyan()
+    };
     div()
-        .id(id).group("file-tool")
+        .id(id)
+        .group("file-tool")
         .flex_none()
         .whitespace_nowrap()
         .h(px(32.))
@@ -3740,24 +1878,25 @@ fn small_btn(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
-        .bg(theme::bg_elevated())
-        .border_1()
-        .border_color(theme::border_strong())
-        .text_size(px(12.))
+        .rounded(px(7.))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme::text_primary())
         .cursor_pointer()
-        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_glow()))
-        .active(|s| s.opacity(0.85))
+        .hover(move |s| s.bg(theme::bg_hover()).text_color(highlight))
+        .active(|s| s.opacity(0.8))
         .on_mouse_down(MouseButton::Left, on_click)
-        .gap(px(5.))
-        .when_some(icon, |d, icon| d.child(icon.view(16.)
-            .group_hover("file-tool", |i| i.text_color(if id == "btn-disconnect" {
-                theme::accent_red()
-            } else { theme::accent_cyan() }))
-            .when(id == "btn-edit-cur-folder", |i| i.text_color(theme::accent_green()))))
+        .gap(px(6.))
+        .when_some(icon, |d, icon| {
+            d.child(
+                icon.view(17.)
+                    .group_hover("file-tool", move |i| i.text_color(highlight)),
+            )
+        })
         .when(compact, |d| {
-            d.w(px(32.)).px(px(0.)).tooltip(crate::terminal::hint(label.clone()))
+            d.w(px(32.))
+                .px(px(0.))
+                .tooltip(crate::terminal::hint(label.clone()))
         })
         .when(!compact, |d| d.child(label))
 }
@@ -3773,14 +1912,12 @@ pub(crate) fn tiny_btn(
         .whitespace_nowrap()
         .px(px(6.))
         .py(px(2.))
-        .rounded(px(4.))
-        .bg(theme::bg_elevated())
-        .border_1()
-        .border_color(theme::border_strong())
-        .text_size(px(10.5))
+        .rounded(px(5.))
+        .bg(theme::tint(theme::text_primary(), 0.055))
+        .text_size(px(12.))
         .text_color(theme::text_secondary())
         .cursor_pointer()
-        .hover(|s| s.bg(theme::bg_selected()).border_color(theme::border_glow()).text_color(theme::accent_cyan()))
+        .hover(|s| s.bg(theme::bg_selected()).text_color(theme::accent_cyan()))
         .active(|s| s.opacity(0.8))
         .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
             cx.stop_propagation();
@@ -3804,15 +1941,16 @@ pub(crate) fn tab_btn(
         .h_full()
         .flex()
         .items_center()
+        .text_size(px(13.))
+        .text_color(theme::text_secondary())
+        .border_b_2()
+        .border_color(gpui::transparent_black())
         .when(active, |d| {
-            d.border_b_2().border_color(theme::accent_cyan())
+            d.border_color(theme::accent_cyan())
+                .text_color(theme::text_primary())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
         })
-        .text_size(px(11.5))
-        .text_color(if active {
-            theme::text_primary()
-        } else {
-            theme::text_muted()
-        })
+        .hover(|s| s.text_color(theme::accent_cyan()))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, on_click)
         .child(label.into())
@@ -3829,14 +1967,16 @@ fn toggle_pill(
         .px(px(8.))
         .py(px(4.))
         .rounded(px(6.))
-        .bg(theme::bg_base())
-        .border_1()
-        .border_color(theme::border_strong())
-        .text_size(px(11.5))
+        .text_size(px(12.))
         .text_color(theme::text_secondary())
-        .when(active, |d| d.bg(theme::bg_selected()).border_color(theme::border_glow())
-            .text_color(theme::accent_cyan()).font_weight(gpui::FontWeight::SEMIBOLD))
-        .hover(|s| s.border_color(theme::accent_cyan()))
+        .when(active, |d| {
+            d.bg(theme::bg_selected())
+                .text_color(theme::accent_cyan())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+        })
+        .when(!active, |d| {
+            d.hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+        })
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, on_click)
         .child(label.into())
@@ -3846,7 +1986,7 @@ fn menu_section_title(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .px(px(10.))
         .py(px(4.))
-        .text_size(px(10.5))
+        .text_size(px(12.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme::text_muted())
         .child(label.into())
@@ -3867,7 +2007,8 @@ fn menu_item(
         .flex_none()
         .px(px(10.))
         .py(px(5.))
-        .text_size(px(12.))
+        .rounded(px(6.))
+        .text_size(px(13.))
         .text_color(accent.unwrap_or_else(theme::text_primary))
         .cursor_pointer()
         .hover(|s| s.bg(theme::bg_hover()))
@@ -3889,10 +2030,36 @@ fn field(icon: Icon, label: &'static str, input: &Entity<TextInput>) -> gpui::Di
                 .text_color(theme::text_secondary())
                 .text_size(px(12.))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .child(icon.view(14.).text_color(theme::accent_cyan()))
+                .child(icon.view(14.).text_color(theme::text_muted()))
                 .child(label),
         )
         .child(input.clone())
+}
+
+fn modal_header(
+    title: impl Into<SharedString>,
+    close_id: &'static str,
+    on_close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    let title = title.into();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(12.))
+        .text_color(theme::text_primary())
+        .child(
+            div()
+                .id("modal-title")
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(16.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .tooltip(crate::terminal::hint(title.clone()))
+                .child(title),
+        )
+        .child(crate::icons::popup_close(close_id).on_mouse_down(MouseButton::Left, on_close))
 }
 
 fn modal_card(
@@ -3903,8 +2070,11 @@ fn modal_card(
     on_cancel: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_ok: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
+    // Both controls must also resolve pending authentication requests.
+    let cancel = std::rc::Rc::new(on_cancel);
+    let close = cancel.clone();
     div()
-        .w(px(440.))
+        .w(px(460.))
         .p(px(20.))
         .rounded(px(14.))
         .shadow_lg()
@@ -3914,20 +2084,18 @@ fn modal_card(
         .flex()
         .flex_col()
         .gap(px(12.))
-        .child(
-            div()
-                .text_size(px(14.))
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::text_primary())
-                .child(title.into()),
-        )
+        .child(modal_header(title, "modal-close", move |ev, w, cx| {
+            close(ev, w, cx)
+        }))
         .child(body)
         .child(
             div()
                 .flex()
                 .justify_end()
                 .gap(px(8.))
-                .child(small_btn("modal-cancel", cancel_label, on_cancel))
+                .child(small_btn("modal-cancel", cancel_label, move |ev, w, cx| {
+                    cancel(ev, w, cx)
+                }))
                 .child(action_btn(
                     "modal-ok",
                     ok_label,
@@ -3937,8 +2105,34 @@ fn modal_card(
         )
 }
 
+fn sftp_location(raw: &str) -> Result<SftpProfile, String> {
+    let url = Url::parse(raw).map_err(|e| tf!("无效 URI: {e}", "Invalid URI: {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| tr("URI 缺少主机名").to_owned())?;
+    let mut profile = SftpProfile::new(host);
+    profile.port = url.port();
+    if !url.username().is_empty() {
+        profile.username = Some(url.username().to_owned());
+    }
+    if !url.path().is_empty() && url.path() != "/" {
+        // Url percent-encodes even unescaped Unicode and spaces. SFTP expects
+        // the literal remote file name. Never decode a plain directory entry.
+        let invalid = || tf!("无效的目录路径", "Invalid folder path");
+        let path = percent_encoding::percent_decode_str(url.path())
+            .decode_utf8()
+            .map_err(|_| invalid())?;
+        if path.chars().any(char::is_control) {
+            return Err(invalid());
+        }
+        profile.default_path = Some(path.into_owned());
+    }
+    Ok(profile)
+}
+
 fn same_endpoint(current: &SftpProfile, target: &SftpProfile) -> bool {
-    current.protocol == ProtocolKind::Sftp && target.protocol == ProtocolKind::Sftp
+    current.protocol == ProtocolKind::Sftp
+        && target.protocol == ProtocolKind::Sftp
         && current.host.eq_ignore_ascii_case(&target.host)
         && current.port == target.port
         && current.username == target.username
@@ -3973,6 +2167,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sftp_address_decodes_a_typed_or_pasted_directory_once() {
+        for uri in [
+            "sftp://alice@host:2222/发布 资料",
+            "ssh://alice@host:2222/发布%20资料",
+        ] {
+            let profile = sftp_location(uri).unwrap();
+            assert_eq!(profile.host, "host");
+            assert_eq!(profile.port, Some(2222));
+            assert_eq!(profile.username.as_deref(), Some("alice"));
+            assert_eq!(profile.default_path.as_deref(), Some("/发布 资料"));
+        }
+        assert_eq!(
+            sftp_location("sftp://host/a%2520b")
+                .unwrap()
+                .default_path
+                .as_deref(),
+            Some("/a%20b")
+        );
+        assert!(sftp_location("sftp://host/%00").is_err());
+        assert!(sftp_location("sftp://host/%FF").is_err());
+    }
+
+    #[test]
     fn bookmark_rows_follow_filtered_group_headers() {
         use BookmarkCategory::*;
         let groups = [(Sftp, 2), (S3, 1), (SshConfig, 3)];
@@ -3999,7 +2216,10 @@ mod tests {
             assert_eq!(index, (row - start).checked_sub(1));
             assert!(index.is_none_or(|i| i < count));
         }
-        assert_eq!(bookmark_row(&groups, 2003), Some((SshConfig, 1000, Some(999))));
+        assert_eq!(
+            bookmark_row(&groups, 2003),
+            Some((SshConfig, 1000, Some(999)))
+        );
         assert_eq!(bookmark_row(&groups, 2004), None);
     }
 

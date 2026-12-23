@@ -128,48 +128,87 @@ impl AppStore {
     }
 
     pub fn upsert_bookmark(&self, profile: &SftpProfile) -> CoreResult<()> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         Self::write_bookmark(&conn, profile)
     }
 
-    pub fn save_grouped_bookmark(&self, profile: &SftpProfile, group: Option<i64>) -> CoreResult<()> {
-        let mut conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+    pub fn save_grouped_bookmark(
+        &self,
+        profile: &SftpProfile,
+        group: Option<i64>,
+    ) -> CoreResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let tx = conn.transaction().map_err(sql_err)?;
         Self::write_bookmark(&tx, profile)?;
         let id = profile.id.to_string();
-        tx.execute("DELETE FROM bookmark_members WHERE bookmark_id=?1", [&id]).map_err(sql_err)?;
+        tx.execute("DELETE FROM bookmark_members WHERE bookmark_id=?1", [&id])
+            .map_err(sql_err)?;
         if let Some(group) = group {
-            tx.execute("INSERT INTO bookmark_members (bookmark_id,group_id) VALUES (?1,?2)",
-                       params![id, group]).map_err(sql_err)?;
+            tx.execute(
+                "INSERT INTO bookmark_members (bookmark_id,group_id) VALUES (?1,?2)",
+                params![id, group],
+            )
+            .map_err(sql_err)?;
         }
         tx.commit().map_err(sql_err)
     }
 
     /// Import new profiles and group membership together. Never overwrite an existing ID.
     pub fn import_bookmarks(&self, rows: &[(SftpProfile, Option<String>)]) -> CoreResult<()> {
-        let mut conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let tx = conn.transaction().map_err(sql_err)?;
         for (profile, group) in rows {
             let id = profile.id.to_string();
-            if tx.query_row("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE id=?1)", [&id], |r| r.get::<_, bool>(0)).map_err(sql_err)? {
+            if tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE id=?1)",
+                    [&id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(sql_err)?
+            {
                 return Err(CoreError::Store("Bookmark already exists".into()));
             }
             Self::write_bookmark(&tx, profile)?;
             if let Some(name) = group {
                 let name = checked_group_name(name)?;
-                tx.execute("INSERT INTO bookmark_groups(name) VALUES (?1) ON CONFLICT(name) DO NOTHING", [name]).map_err(sql_err)?;
-                tx.execute("INSERT INTO bookmark_members (bookmark_id, group_id)
-                            SELECT ?1, id FROM bookmark_groups WHERE name=?2", params![id, name]).map_err(sql_err)?;
+                tx.execute(
+                    "INSERT INTO bookmark_groups(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+                    [name],
+                )
+                .map_err(sql_err)?;
+                tx.execute(
+                    "INSERT INTO bookmark_members (bookmark_id, group_id)
+                            SELECT ?1, id FROM bookmark_groups WHERE name=?2",
+                    params![id, name],
+                )
+                .map_err(sql_err)?;
             }
         }
         tx.commit().map_err(sql_err)
     }
 
     pub fn bookmark_groups(&self) -> CoreResult<BookmarkGroups> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let mut groups = BookmarkGroups::default();
-        let mut stmt = conn.prepare("SELECT g.id,g.name,m.bookmark_id FROM bookmark_groups g
-            LEFT JOIN bookmark_members m ON m.group_id=g.id ORDER BY g.name COLLATE NOCASE").map_err(sql_err)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT g.id,g.name,m.bookmark_id FROM bookmark_groups g
+            LEFT JOIN bookmark_members m ON m.group_id=g.id ORDER BY g.name COLLATE NOCASE",
+            )
+            .map_err(sql_err)?;
         let mut rows = stmt.query([]).map_err(sql_err)?;
         while let Some(row) = rows.next().map_err(sql_err)? {
             let id = row.get(0).map_err(sql_err)?;
@@ -177,7 +216,10 @@ impl AppStore {
                 groups.names.push((id, row.get(1).map_err(sql_err)?));
             }
             if let Some(key) = row.get::<_, Option<String>>(2).map_err(sql_err)? {
-                groups.members.insert(Uuid::parse_str(&key).map_err(|e| CoreError::Store(e.to_string()))?, id);
+                groups.members.insert(
+                    Uuid::parse_str(&key).map_err(|e| CoreError::Store(e.to_string()))?,
+                    id,
+                );
             }
         }
         Ok(groups)
@@ -185,21 +227,36 @@ impl AppStore {
 
     pub fn save_group(&self, id: Option<i64>, name: &str) -> CoreResult<i64> {
         let name = checked_group_name(name)?;
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         if let Some(id) = id {
-            if conn.execute("UPDATE bookmark_groups SET name=?1 WHERE id=?2", params![name,id]).map_err(sql_err)? == 0 {
+            if conn
+                .execute(
+                    "UPDATE bookmark_groups SET name=?1 WHERE id=?2",
+                    params![name, id],
+                )
+                .map_err(sql_err)?
+                == 0
+            {
                 return Err(CoreError::Store("Group no longer exists".into()));
             }
             Ok(id)
         } else {
-            conn.execute("INSERT INTO bookmark_groups(name) VALUES (?1)", [name]).map_err(sql_err)?;
+            conn.execute("INSERT INTO bookmark_groups(name) VALUES (?1)", [name])
+                .map_err(sql_err)?;
             Ok(conn.last_insert_rowid())
         }
     }
 
     pub fn delete_group(&self, id: i64) -> CoreResult<()> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
-        conn.execute("DELETE FROM bookmark_groups WHERE id=?1", [id]).map_err(sql_err)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
+        conn.execute("DELETE FROM bookmark_groups WHERE id=?1", [id])
+            .map_err(sql_err)?;
         Ok(())
     }
 
@@ -232,7 +289,10 @@ impl AppStore {
     }
 
     pub fn get_bookmark(&self, id: Uuid) -> CoreResult<Option<SftpProfile>> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let json: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM bookmarks WHERE id = ?1",
@@ -250,7 +310,10 @@ impl AppStore {
     }
 
     pub fn find_bookmark_by_name(&self, query: &str) -> CoreResult<Option<SftpProfile>> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let json: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM bookmarks WHERE nickname = ?1 OR host = ?1 LIMIT 1",
@@ -268,7 +331,10 @@ impl AppStore {
     }
 
     pub fn list_bookmarks(&self) -> CoreResult<Vec<SftpProfile>> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let mut stmt = conn
             .prepare("SELECT payload_json FROM bookmarks ORDER BY nickname COLLATE NOCASE ASC")
             .map_err(sql_err)?;
@@ -301,9 +367,15 @@ impl AppStore {
     }
 
     pub fn delete_bookmark(&self, id: Uuid) -> CoreResult<bool> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let changed = conn
-            .execute("DELETE FROM bookmarks WHERE id = ?1", params![id.to_string()])
+            .execute(
+                "DELETE FROM bookmarks WHERE id = ?1",
+                params![id.to_string()],
+            )
             .map_err(sql_err)?;
         Ok(changed > 0)
     }
@@ -313,7 +385,10 @@ impl AppStore {
             .map_err(|e| CoreError::Store(e.to_string()))?;
         let state_str =
             serde_json::to_string(&record.state).map_err(|e| CoreError::Store(e.to_string()))?;
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         conn.execute(
             "INSERT INTO transfer_journal
                 (id, bookmark_id, direction, state, local_path, remote_path, total_bytes, transferred_bytes, error, created_at, updated_at)
@@ -345,16 +420,23 @@ impl AppStore {
     }
 
     pub fn retire_interrupted(&self, id: TransferId) -> CoreResult<()> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         conn.execute(
             r#"DELETE FROM transfer_journal WHERE id = ?1 AND state != '"completed"'"#,
             params![id.to_string()],
-        ).map_err(sql_err)?;
+        )
+        .map_err(sql_err)?;
         Ok(())
     }
 
     pub fn list_transfers(&self, only_resumable: bool) -> CoreResult<Vec<TransferRecord>> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let sql = if only_resumable {
             "SELECT id, bookmark_id, direction, state, local_path, remote_path, total_bytes, transferred_bytes, error, created_at, updated_at
              FROM transfer_journal
@@ -433,10 +515,7 @@ impl AppStore {
     }
 
     pub fn get_transfer(&self, id: TransferId) -> CoreResult<Option<TransferRecord>> {
-        Ok(self
-            .list_transfers(false)?
-            .into_iter()
-            .find(|t| t.id == id))
+        Ok(self.list_transfers(false)?.into_iter().find(|t| t.id == id))
     }
 
     pub fn record_history(
@@ -448,7 +527,10 @@ impl AppStore {
         remote_path: &RemotePath,
     ) -> CoreResult<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         conn.execute(
             "INSERT INTO history (bookmark_id, host, port, username, remote_path, visited_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -466,7 +548,10 @@ impl AppStore {
     }
 
     pub fn recent_history(&self, limit: usize) -> CoreResult<Vec<HistoryEntry>> {
-        let conn = self.conn.lock().map_err(|e| CoreError::Store(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, bookmark_id, host, port, username, remote_path, visited_at
@@ -562,7 +647,12 @@ mod tests {
         assert_eq!(loaded.port, Some(2222));
 
         assert_eq!(store.search_bookmarks("web").unwrap().len(), 1);
-        assert!(store.find_bookmark_by_name("Production Web").unwrap().is_some());
+        assert!(
+            store
+                .find_bookmark_by_name("Production Web")
+                .unwrap()
+                .is_some()
+        );
         assert!(store.delete_bookmark(p1.id).unwrap());
         assert!(store.get_bookmark(p1.id).unwrap().is_none());
     }
@@ -605,8 +695,14 @@ mod tests {
 
         let loaded = store.get_bookmark(s3_bm.id).unwrap().unwrap();
         assert!(loaded.is_s3());
-        assert_eq!(loaded.s3_options().signature_version, core_model::S3SignatureVersion::V2);
-        assert_eq!(loaded.s3_options().list_api_version, core_model::S3ListApiVersion::V1);
+        assert_eq!(
+            loaded.s3_options().signature_version,
+            core_model::S3SignatureVersion::V2
+        );
+        assert_eq!(
+            loaded.s3_options().list_api_version,
+            core_model::S3ListApiVersion::V1
+        );
         assert_eq!(loaded.effective_port(), 8443);
 
         // Simulate legacy SFTP JSON stored before protocol/s3 fields existed

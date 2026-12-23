@@ -93,7 +93,8 @@ impl RunningMockServer {
             .expect("bind loopback");
         let addr = listener.local_addr().unwrap();
 
-        let root_path = std::fs::canonicalize(root_dir.path()).unwrap_or_else(|_| root_dir.path().to_path_buf());
+        let root_path = std::fs::canonicalize(root_dir.path())
+            .unwrap_or_else(|_| root_dir.path().to_path_buf());
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             let mut srv = MockSshServer { cfg, root_path };
@@ -194,7 +195,9 @@ impl Handler for MockSshHandler {
             self.pubkey_passed = true;
             if self.cfg.require_pubkey_and_mfa {
                 return Ok(Auth::Reject {
-                    proceed_with_methods: Some(MethodSet::from(&[MethodKind::KeyboardInteractive][..])),
+                    proceed_with_methods: Some(MethodSet::from(
+                        &[MethodKind::KeyboardInteractive][..],
+                    )),
                     partial_success: true,
                 });
             }
@@ -304,10 +307,8 @@ impl Handler for MockSshHandler {
         if name == "sftp" {
             if let Some(channel) = self.channels.remove(&channel_id) {
                 session.channel_success(channel_id)?;
-                let handler = MockSftpHandler::new(
-                    self.root_path.clone(),
-                    self.cfg.simulate_short_reads,
-                );
+                let handler =
+                    MockSftpHandler::new(self.root_path.clone(), self.cfg.simulate_short_reads);
                 russh_sftp::server::run(channel.into_stream(), handler).await;
                 return Ok(());
             }
@@ -435,8 +436,7 @@ impl SftpHandler for MockSftpHandler {
         ver.extensions.insert(extensions::FSYNC.into(), "1".into());
         ver.extensions
             .insert(extensions::STATVFS.into(), "2".into());
-        ver.extensions
-            .insert(extensions::LIMITS.into(), "1".into());
+        ver.extensions.insert(extensions::LIMITS.into(), "1".into());
         ver.extensions
             .insert(extensions::EXPAND_PATH.into(), "1".into());
         Ok(ver)
@@ -467,7 +467,8 @@ impl SftpHandler for MockSftpHandler {
         }
 
         let h = self.alloc_handle();
-        self.handles.insert(h.clone(), OpenResource::File(file, path));
+        self.handles
+            .insert(h.clone(), OpenResource::File(file, path));
         Ok(Handle { id, handle: h })
     }
 
@@ -595,7 +596,8 @@ impl SftpHandler for MockSftpHandler {
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let h = self.alloc_handle();
-        self.handles.insert(h.clone(), OpenResource::Dir(entries, 0));
+        self.handles
+            .insert(h.clone(), OpenResource::Dir(entries, 0));
         Ok(Handle { id, handle: h })
     }
 
@@ -711,40 +713,40 @@ impl SftpHandler for MockSftpHandler {
                     max_write_len: 65536,
                     max_open_handles: 64,
                 };
-                let encoded = ser::to_bytes(&lim)
-                    .map_err(|_| StatusReply::new(StatusCode::Failure))?;
+                let encoded =
+                    ser::to_bytes(&lim).map_err(|_| StatusReply::new(StatusCode::Failure))?;
                 Ok(Packet::ExtendedReply(ExtendedReply {
                     id,
                     data: encoded.to_vec(),
                 }))
             }
             extensions::POSIX_RENAME => {
-                let ext: PosixRenameExtension =
-                    de::from_bytes(&mut bytes).map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
+                let ext: PosixRenameExtension = de::from_bytes(&mut bytes)
+                    .map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
                 let old = self.resolve(&ext.oldpath);
                 let new = self.resolve(&ext.newpath);
                 std::fs::rename(old, new).map_err(io_to_status)?;
                 Ok(Packet::Status(ok_status(id)))
             }
             extensions::HARDLINK => {
-                let ext: HardlinkExtension =
-                    de::from_bytes(&mut bytes).map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
+                let ext: HardlinkExtension = de::from_bytes(&mut bytes)
+                    .map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
                 let old = self.resolve(&ext.oldpath);
                 let new = self.resolve(&ext.newpath);
                 std::fs::hard_link(old, new).map_err(io_to_status)?;
                 Ok(Packet::Status(ok_status(id)))
             }
             extensions::FSYNC => {
-                let ext: FsyncExtension =
-                    de::from_bytes(&mut bytes).map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
+                let ext: FsyncExtension = de::from_bytes(&mut bytes)
+                    .map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
                 if let Some(OpenResource::File(file, _)) = self.handles.get(&ext.handle) {
                     file.sync_all().map_err(io_to_status)?;
                 }
                 Ok(Packet::Status(ok_status(id)))
             }
             extensions::STATVFS => {
-                let _ext: StatvfsExtension =
-                    de::from_bytes(&mut bytes).map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
+                let _ext: StatvfsExtension = de::from_bytes(&mut bytes)
+                    .map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
                 let vfs = Statvfs {
                     block_size: 4096,
                     fragment_size: 4096,
@@ -758,16 +760,16 @@ impl SftpHandler for MockSftpHandler {
                     flags: 0,
                     name_max: 255,
                 };
-                let encoded = ser::to_bytes(&vfs)
-                    .map_err(|_| StatusReply::new(StatusCode::Failure))?;
+                let encoded =
+                    ser::to_bytes(&vfs).map_err(|_| StatusReply::new(StatusCode::Failure))?;
                 Ok(Packet::ExtendedReply(ExtendedReply {
                     id,
                     data: encoded.to_vec(),
                 }))
             }
             extensions::EXPAND_PATH => {
-                let ext: ExpandPathExtension =
-                    de::from_bytes(&mut bytes).map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
+                let ext: ExpandPathExtension = de::from_bytes(&mut bytes)
+                    .map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
                 let expanded = if ext.path == "~" || ext.path.starts_with("~/") {
                     let rest = ext.path.trim_start_matches('~').trim_start_matches('/');
                     if rest.is_empty() {
@@ -831,10 +833,14 @@ fn metadata_to_attrs(meta: &std::fs::Metadata) -> FileAttributes {
 fn apply_attrs(path: &Path, attrs: &FileAttributes) -> Result<(), StatusReply> {
     if let Some(perm) = attrs.permissions {
         #[cfg(unix)]
-        std::fs::set_permissions(path, Permissions::from_mode(perm & 0o7777)).map_err(io_to_status)?;
+        std::fs::set_permissions(path, Permissions::from_mode(perm & 0o7777))
+            .map_err(io_to_status)?;
     }
     if attrs.atime.is_some() || attrs.mtime.is_some() {
-        let f = OpenOptions::new().write(true).open(path).map_err(io_to_status)?;
+        let f = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(io_to_status)?;
         let mut times = std::fs::FileTimes::new();
         if let Some(a) = attrs.atime {
             times = times.set_accessed(UNIX_EPOCH + std::time::Duration::from_secs(u64::from(a)));

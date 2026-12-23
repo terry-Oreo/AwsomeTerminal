@@ -1,5 +1,5 @@
-use crate::i18n::tr;
 use super::{Action, Pane, Workspace, links, session::special_key};
+use crate::i18n::tr;
 use alacritty_terminal::{
     grid::Scroll,
     index::{Column, Line, Point, Side},
@@ -186,7 +186,10 @@ impl Workspace {
             if let Some(s) = self.search.as_mut() {
                 s.match_count = 0;
             }
-            self.error = Some(tf!("未找到   {query}▏     Esc 退出", "No matches   {query}▏     Esc Close"));
+            self.error = Some(tf!(
+                "未找到   {query}▏     Esc 退出",
+                "No matches   {query}▏     Esc Close"
+            ));
         }
     }
 
@@ -201,12 +204,7 @@ impl Workspace {
         }
     }
 
-    fn handle_copy_mode_key(
-        &mut self,
-        ks: &gpui::Keystroke,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn handle_copy_mode_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         let key = ks.key.as_str();
         let m = ks.modifiers;
         let Some(pane) = self.current() else {
@@ -218,10 +216,6 @@ impl Workspace {
             return false;
         }
         if m.platform {
-            if key == "c" && m.shift {
-                self.action(Action::CopyMode, w, cx);
-                return true;
-            }
             return false;
         }
         let mut copied: Option<String> = None;
@@ -357,6 +351,22 @@ impl Workspace {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let m = ks.modifiers;
+        if let Some(panel) = &self.operations {
+            if panel.input.read(cx).composing() {
+                return;
+            }
+            if (m.platform || m.control) && key == "v" && self.reject_command_paste(cx) {
+                w.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if key == "escape" || (m.platform && key == "w") {
+                self.dismiss_operations(w, cx);
+                w.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.rename.is_some() || self.tab_menu.is_some() {
             if self.tab_key(ks, w, cx) {
                 cx.stop_propagation();
@@ -390,12 +400,9 @@ impl Workspace {
             }
             return;
         }
-        if m.platform && self.cycle_tab(ks, w, cx) {
-            cx.stop_propagation();
-            w.prevent_default();
-            return;
-        }
-        if self.search.is_some() && self.marked.is_empty() {
+        let shortcut = self.prefs.shortcuts.action(ks, self.show_files);
+        let plain_cmd = m.platform && !m.alt && !m.control && !m.shift && !m.function;
+        if self.search.is_some() && self.marked.is_empty() && shortcut.is_none() {
             match key {
                 "escape" => {
                     self.search = None;
@@ -436,7 +443,7 @@ impl Workspace {
                 return;
             }
         }
-        if !self.show_files && self.marked.is_empty() && self.handle_copy_mode_key(ks, w, cx) {
+        if !self.show_files && self.marked.is_empty() && self.handle_copy_mode_key(ks, cx) {
             cx.stop_propagation();
             w.prevent_default();
             return;
@@ -446,7 +453,7 @@ impl Workspace {
             && !m.control
             && !(m.platform && m.alt)
             && matches!(key, "left" | "right")
-            && (!m.platform || self.prefs.shortcuts.action(ks, false).is_none())
+            && shortcut.is_none()
             && let Some(pane) = self.current()
             && pane.active_remote().is_none()
             && !pane.exited
@@ -460,50 +467,16 @@ impl Workspace {
             return;
         }
         if m.platform {
-            let action = if let Some(action) = self.prefs.shortcuts.action(ks, self.show_files) {
+            let action = if let Some(action) = shortcut {
                 action
             } else {
                 match key {
-                    "," => Action::Settings,
+                    "," if plain_cmd => Action::Settings,
                     "i" if m.alt && !m.shift && !m.control => Action::DebugMode,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if plain_cmd => {
                         Action::Select(key.parse::<usize>().unwrap() - 1)
                     }
-                    "s" if m.alt && !m.shift && !m.control => Action::Sidebar,
-                    _ if self.show_files => return,
-                    "g" if m.shift => Action::Tool(super::tools::Tool::Global),
-                    "i" if m.shift => Action::Tool(super::tools::Tool::Integrate),
-                    "p" if m.shift => Action::Tool(super::tools::Tool::Dirs),
-                    "h" if m.shift => Action::Tool(super::tools::Tool::PasteHistory),
-                    "v" if m.shift => {
-                        let text = cx
-                            .read_from_clipboard()
-                            .and_then(|c| c.text())
-                            .unwrap_or_default();
-                        self.start_paste_edit(text);
-                        cx.notify();
-                        cx.stop_propagation();
-                        w.prevent_default();
-                        return;
-                    }
-                    "c" if m.shift => Action::CopyMode,
-                    "up" if m.shift => Action::PromptPrev,
-                    "down" if m.shift => Action::PromptNext,
-                    "l" if m.shift => Action::SelectOutput,
-                    "r" => Action::Tool(super::tools::Tool::History),
-                    ";" => Action::Tool(super::tools::Tool::Complete),
-                    "enter" => Action::Maximize,
-                    "o" if m.shift => Action::RemoteFiles,
-                    "[" | "]" if !m.shift && !self.tabs.is_empty() => {
-                        let tab = &mut self.tabs[self.active];
-                        let len = tab.panes.len();
-                        tab.active = (tab.active + if key == "]" { 1 } else { len - 1 }) % len;
-                        Action::Select(self.active)
-                    }
-                    "=" | "+" => Action::Zoom(1),
-                    "-" => Action::Zoom(-1),
-                    "0" => Action::ResetZoom,
-                    "c" | "v" | "a" | "k" => {
+                    "c" | "v" | "a" if plain_cmd && !self.show_files => {
                         let Some(pane) = self.current_mut() else {
                             return;
                         };
@@ -536,7 +509,7 @@ impl Workspace {
                                 );
                                 term.selection = Some(sel);
                             }
-                            _ => pane.session.input("\x0c".into()),
+                            _ => unreachable!(),
                         }
                         cx.notify();
                         cx.stop_propagation();
@@ -735,11 +708,19 @@ impl Workspace {
 
 impl Workspace {
     fn composition(&self, window: &Window) -> &str {
-        if window.window_handle() == self.main_window { &self.marked } else { &self.settings_marked }
+        if window.window_handle() == self.main_window {
+            &self.marked
+        } else {
+            &self.settings_marked
+        }
     }
 
     fn composition_mut(&mut self, window: &Window) -> &mut String {
-        if window.window_handle() == self.main_window { &mut self.marked } else { &mut self.settings_marked }
+        if window.window_handle() == self.main_window {
+            &mut self.marked
+        } else {
+            &mut self.settings_marked
+        }
     }
 }
 
@@ -768,8 +749,13 @@ impl EntityInputHandler for Workspace {
             reversed: false,
         })
     }
-    fn marked_text_range(&self, window: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        (!self.composition(window).is_empty()).then(|| 0..self.composition(window).encode_utf16().count())
+    fn marked_text_range(
+        &self,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        (!self.composition(window).is_empty())
+            .then(|| 0..self.composition(window).encode_utf16().count())
     }
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composition_mut(window).clear();
@@ -790,10 +776,13 @@ impl EntityInputHandler for Workspace {
         }
         self.reset_blink(cx);
         self.marked.clear();
+        if self.operations.is_some() {
+            return;
+        }
         if self.rename.is_some() {
             self.rename_input(text);
         } else if self.tool.is_some() {
-            self.tool_input(text);
+            self.tool_input(text, cx);
         } else if self.search.is_some() {
             self.append_query(text);
         } else if !self.show_files
@@ -813,10 +802,8 @@ impl EntityInputHandler for Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if window.window_handle() != self.main_window && self
-            .settings
-            .as_ref()
-            .is_some_and(|s| s.font.is_none() && s.editing_field.is_none())
+        if window.window_handle() != self.main_window
+            && self.settings.as_ref().is_some_and(|s| !s.editing_text())
         {
             return;
         }
@@ -833,7 +820,10 @@ impl EntityInputHandler for Workspace {
         if window.window_handle() != self.main_window {
             return self.settings.as_ref()?.input_bounds;
         }
-        self.rename.as_ref().map(|edit| edit.bounds).or_else(|| self.current().map(|p| p.cursor))
+        self.rename
+            .as_ref()
+            .map(|edit| edit.bounds)
+            .or_else(|| self.current().map(|p| p.cursor))
     }
     fn character_index_for_point(
         &mut self,
@@ -881,36 +871,39 @@ mod tests {
         parser.advance(&mut term, b"Hello World foo 123\r\n");
 
         let mut re_ci = RegexSearch::new(&build_search_pattern("hello", false, false)).unwrap();
-        assert!(term
-            .search_next(
+        assert!(
+            term.search_next(
                 &mut re_ci,
                 Point::new(Line(0), Column(0)),
                 alacritty_terminal::index::Direction::Right,
                 Side::Left,
                 None
             )
-            .is_some());
+            .is_some()
+        );
         let mut re_cs = RegexSearch::new(&build_search_pattern("hello", false, true)).unwrap();
-        assert!(term
-            .search_next(
+        assert!(
+            term.search_next(
                 &mut re_cs,
                 Point::new(Line(0), Column(0)),
                 alacritty_terminal::index::Direction::Right,
                 Side::Left,
                 None
             )
-            .is_none());
+            .is_none()
+        );
 
         let mut re_rx = RegexSearch::new(&build_search_pattern(r"foo \d+", true, true)).unwrap();
-        assert!(term
-            .search_next(
+        assert!(
+            term.search_next(
                 &mut re_rx,
                 Point::new(Line(0), Column(0)),
                 alacritty_terminal::index::Direction::Right,
                 Side::Left,
                 None
             )
-            .is_some());
+            .is_some()
+        );
 
         term.toggle_vi_mode();
         assert!(term.mode().contains(TermMode::VI));

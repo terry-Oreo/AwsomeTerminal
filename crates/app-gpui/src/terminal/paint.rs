@@ -307,7 +307,10 @@ impl Pane {
             window.paint_quad(fill(
                 Bounds::new(
                     self.cursor.origin,
-                    size(cell.width * unicode_width::UnicodeWidthStr::width(marked) as f32, cell.height),
+                    size(
+                        cell.width * unicode_width::UnicodeWidthStr::width(marked) as f32,
+                        cell.height,
+                    ),
                 ),
                 rgb(scheme.base),
             ));

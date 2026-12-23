@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 const ITERM_FONT: &str = "Hack Nerd Font Mono";
 pub(super) const CURSORS: [&str; 4] = ["跟随程序", "方块", "竖线", "下划线"];
 pub(super) const IMAGES: [&str; 3] = ["填满", "适应", "拉伸"];
-pub(super) const SCROLLBACK_STEPS: [usize; 7] = [1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 200_000];
+pub(super) const SCROLLBACK_STEPS: [usize; 7] =
+    [1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 200_000];
 
 fn default_name() -> String {
     "配置".into()
@@ -404,12 +405,17 @@ mod tests {
         assert_eq!(p.profiles[0].scheme, 3);
         assert_eq!(p.selected, 1);
         assert_eq!(p.scheme, theme::ITERM);
-        assert_eq!((p.font_size, p.percent(), p.cursor, p.blink), (12, 5, 1, true));
+        assert_eq!(
+            (p.font_size, p.percent(), p.cursor, p.blink),
+            (12, 5, 1, true)
+        );
         p.resolve_fonts(&["Menlo".into()]);
         assert_eq!(p.font, "Menlo");
         assert_eq!(p.alternate, "Menlo");
         p.selected = 0;
-        let p = Preferences::decode(&serde_json::to_vec(&p).unwrap()).unwrap().upgrade_themes();
+        let p = Preferences::decode(&serde_json::to_vec(&p).unwrap())
+            .unwrap()
+            .upgrade_themes();
         assert_eq!((p.profiles.len(), p.selected, p.font_size), (2, 0, 16));
         assert_eq!(Preferences::default().upgrade_themes().profiles.len(), 3);
     }
@@ -421,7 +427,9 @@ mod tests {
             r#"{"profiles":[{},{"blink":false}],"selected":1}"#,
             r#"{"profiles":[{"blink":false}],"themed_profiles":true}"#,
         ] {
-            let p = Preferences::decode(data.as_bytes()).unwrap().upgrade_themes();
+            let p = Preferences::decode(data.as_bytes())
+                .unwrap()
+                .upgrade_themes();
             assert!(!p.blink);
         }
         assert!(Preferences::default().blink);
@@ -446,6 +454,58 @@ mod tests {
     }
 
     #[test]
+    fn profile_change_updates_history_on_all_existing_panes() {
+        use super::super::{Layout, Pane, Session, Tab};
+        use alacritty_terminal::{grid::Dimensions, vte::ansi::Processor};
+        use std::{io::Write, os::unix::net::UnixStream};
+        let mut prefs = Preferences::default();
+        prefs.profiles[0].scrollback = 1000;
+        let remote = prefs.remote_default_index();
+        prefs.profiles[remote].scrollback = 50000;
+        let mut tab = Tab {
+            profile: 0,
+            name: None,
+            panes: vec![],
+            active: 0,
+            layout: Layout::Pane(0),
+        };
+        for id in 0..2 {
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(&0u32.to_be_bytes()).unwrap();
+            let (session, mut rx) =
+                Session::connect(uuid::Uuid::new_v4(), stream, false, prefs.scrollback).unwrap();
+            rx.blocking_recv().unwrap();
+            tab.panes.push(Pane {
+                event_owner: Default::default(),
+                id,
+                session,
+                mcp: None,
+                shell: Default::default(),
+                remote: None,
+                inferred_remote: None,
+                saved_local_profile: None,
+                title: String::new(),
+                exited: false,
+                bounds: Default::default(),
+                cursor: Default::default(),
+                wheel: 0.,
+                mouse_down: None,
+            });
+        }
+        tab.apply_profile(remote, &prefs);
+        for pane in &tab.panes {
+            let mut term = pane.session.term.lock();
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut *term, &b"line\r\n".repeat(2000));
+            assert!(term.grid().history_size() > 1900);
+        }
+        tab.apply_profile(0, &prefs);
+        for pane in &tab.panes {
+            assert_eq!(pane.session.term.lock().grid().history_size(), 1000);
+        }
+    }
+
+    #[test]
     fn dynamic_profiles_and_match_rules() {
         let mut p = Preferences::default();
         let idx = p.add_profile();
@@ -457,12 +517,18 @@ mod tests {
         let decoded = Preferences::decode(&serde_json::to_vec(&p).unwrap()).unwrap();
         assert_eq!(decoded.profiles[idx].scrollback, 1_000);
         assert_eq!(decoded.matching_profile(Some("prod-db-1"), None), Some(idx));
-        assert_eq!(decoded.matching_profile(Some("api.INTERNAL"), None), Some(idx));
+        assert_eq!(
+            decoded.matching_profile(Some("api.INTERNAL"), None),
+            Some(idx)
+        );
         assert_eq!(
             decoded.matching_profile(None, Some(Path::new("/srv/app/logs"))),
             Some(idx)
         );
-        assert_eq!(decoded.matching_profile(Some("dev-box"), Some(Path::new("/tmp"))), None);
+        assert_eq!(
+            decoded.matching_profile(Some("dev-box"), Some(Path::new("/tmp"))),
+            None
+        );
 
         let mut p = decoded;
         assert!(p.remove_profile(idx));

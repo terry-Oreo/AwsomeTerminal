@@ -16,9 +16,8 @@ pub async fn load_identity(
     preset_passphrase: Option<&str>,
     interaction: &dyn InteractionHandler,
 ) -> CoreResult<LoadedIdentity> {
-    let content = std::fs::read_to_string(path).map_err(|e| {
-        CoreError::Config(format!("failed to read key {}: {e}", path.display()))
-    })?;
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| CoreError::Config(format!("failed to read key {}: {e}", path.display())))?;
 
     let key = match decode_secret_key(&content, None) {
         Ok(k) => k,
@@ -31,10 +30,7 @@ pub async fn load_identity(
                             .prompt_passphrase(&path.to_string_lossy())
                             .await?;
                         decode_secret_key(&content, Some(&prompt_pass)).map_err(|e| {
-                            CoreError::AuthFailed(format!(
-                                "decrypt key {}: {e}",
-                                path.display()
-                            ))
+                            CoreError::AuthFailed(format!("decrypt key {}: {e}", path.display()))
                         })?
                     }
                 }

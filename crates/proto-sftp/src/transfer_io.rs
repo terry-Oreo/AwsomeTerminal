@@ -153,7 +153,11 @@ async fn pipelined_download_inner(
     limiter: Option<Arc<dyn RateLimiter>>,
     cancel: CancellationToken,
 ) -> CoreResult<u64> {
-    let attrs = raw.fstat(handle.clone()).await.map_err(map_sftp_error)?.attrs;
+    let attrs = raw
+        .fstat(handle.clone())
+        .await
+        .map_err(map_sftp_error)?
+        .attrs;
     let total_size = attrs.size;
     if let Some(sz) = total_size {
         metrics.set_total_bytes(sz);
@@ -300,10 +304,12 @@ pub async fn pipelined_upload(
     metrics.set_total_bytes(local_size);
     metrics.set_bytes_transferred(offset);
 
-    let mut flags = OpenFlags::WRITE | OpenFlags::CREATE;
-    if offset == 0 {
-        flags |= OpenFlags::TRUNCATE;
-    }
+    // New uploads and staging files must never truncate a concurrently created file.
+    let flags = if offset == 0 {
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE
+    } else {
+        OpenFlags::WRITE
+    };
 
     let mut attrs = FileAttributes::default();
     if let Some(m) = mode {
@@ -329,12 +335,18 @@ pub async fn pipelined_upload(
     )
     .await;
 
-    if res.is_ok() && tuning.supports_fsync {
-        let _ = raw.fsync(handle.clone()).await;
-    }
+    let sync_res = if res.is_ok() && tuning.supports_fsync {
+        raw.fsync(handle.clone())
+            .await
+            .map(|_| ())
+            .map_err(map_sftp_error)
+    } else {
+        Ok(())
+    };
     let close_res = raw.close(handle).await;
 
     let uploaded = res?;
+    sync_res?;
     close_res.map_err(map_sftp_error)?;
     Ok(uploaded)
 }

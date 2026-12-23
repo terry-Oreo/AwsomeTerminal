@@ -402,7 +402,7 @@ mod tests {
     ) -> (
         std::process::Child,
         Session,
-        tokio::sync::mpsc::UnboundedReceiver<alacritty_terminal::event::Event>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::terminal::session::SessionEvent>,
     ) {
         let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/app-gpui");
         launch

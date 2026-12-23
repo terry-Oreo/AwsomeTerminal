@@ -24,6 +24,32 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+fn download_etag(metadata: &FileMetadata) -> Option<&str> {
+    metadata
+        .checksum
+        .as_deref()
+        .filter(|tag| !tag.is_empty() && !tag.starts_with("W/") && !tag.contains('"'))
+}
+
+fn validate_content_range(
+    response: &reqwest::Response,
+    start: u64,
+    end: u64,
+    size: u64,
+) -> CoreResult<()> {
+    let expected = format!("bytes {start}-{end}/{size}");
+    if response.status() != StatusCode::PARTIAL_CONTENT
+        || response
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            != Some(&expected)
+    {
+        return Err(CoreError::Protocol("S3 range mismatch".into()));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum S3Target {
     ServiceRoot,
@@ -40,7 +66,10 @@ pub struct S3SessionHandle {
 
 impl S3SessionHandle {
     pub fn from_client(client: Arc<S3Client>) -> Self {
-        Self { client, upload_cache: dirs::cache_dir().map(|p| p.join("MySftp/s3-uploads")) }
+        Self {
+            client,
+            upload_cache: dirs::cache_dir().map(|p| p.join("MySftp/s3-uploads")),
+        }
     }
 
     pub fn with_upload_cache(mut self, root: std::path::PathBuf) -> Self {
@@ -48,19 +77,30 @@ impl S3SessionHandle {
         self
     }
 
-    pub async fn properties(&self, path: &RemotePath) -> CoreResult<crate::client::properties::Properties> {
+    pub async fn properties(
+        &self,
+        path: &RemotePath,
+    ) -> CoreResult<crate::client::properties::Properties> {
         let S3Target::Object { bucket, key } = self.resolve_target(path)? else {
             return Err(CoreError::InvalidPath(path.to_string()));
         };
         self.client.properties(&bucket, &key).await
     }
 
-    pub async fn update_object(&self, path: &RemotePath, old: &crate::client::properties::Properties,
-        storage: &str, metadata: &std::collections::BTreeMap<String, String>, version: Option<&str>) -> CoreResult<()> {
+    pub async fn update_object(
+        &self,
+        path: &RemotePath,
+        old: &crate::client::properties::Properties,
+        storage: &str,
+        metadata: &std::collections::BTreeMap<String, String>,
+        version: Option<&str>,
+    ) -> CoreResult<()> {
         let S3Target::Object { bucket, key } = self.resolve_target(path)? else {
             return Err(CoreError::InvalidPath(path.to_string()));
         };
-        self.client.update_object(&bucket, &key, old, storage, metadata, version).await
+        self.client
+            .update_object(&bucket, &key, old, storage, metadata, version)
+            .await
     }
 
     pub fn config(&self) -> &ResolvedS3Config {
@@ -160,7 +200,9 @@ impl S3SessionHandle {
 
     async fn delete_tree(&self, path: &RemotePath, directory_only: bool) -> CoreResult<u64> {
         match self.resolve_target(path)? {
-            S3Target::ServiceRoot => Err(CoreError::InvalidPath("cannot remove service root".into())),
+            S3Target::ServiceRoot => {
+                Err(CoreError::InvalidPath("cannot remove service root".into()))
+            }
             S3Target::Bucket(bucket) => {
                 let keys = self.list_all_object_keys(&bucket, "").await?;
                 let deleted = self.client.delete_objects_batch(&bucket, &keys).await?;
@@ -169,7 +211,9 @@ impl S3SessionHandle {
             }
             S3Target::Object { bucket, key } => {
                 // A prefix and a standalone key with the same name can coexist.
-                let keys = self.list_all_object_keys(&bucket, &format!("{key}/")).await?;
+                let keys = self
+                    .list_all_object_keys(&bucket, &format!("{key}/"))
+                    .await?;
                 if keys.is_empty() {
                     if directory_only {
                         return Err(CoreError::NotFound(path.to_string()));
@@ -214,9 +258,14 @@ impl S3SessionHandle {
         match self.client.head_object(&sb, &sk, false).await {
             Ok(_) => {
                 if moving {
-                    let (page, _) = self.client.list_objects_page(&sb, &format!("{sk}/"), None, 1, None).await?;
+                    let (page, _) = self
+                        .client
+                        .list_objects_page(&sb, &format!("{sk}/"), None, 1, None)
+                        .await?;
                     if !page.contents.is_empty() {
-                        return Err(CoreError::InvalidPath("ambiguous object and directory name".into()));
+                        return Err(CoreError::InvalidPath(
+                            "ambiguous object and directory name".into(),
+                        ));
                     }
                 }
                 self.client.copy_object(&sb, &sk, &db, &dk).await?;
@@ -230,17 +279,22 @@ impl S3SessionHandle {
         }
 
         if !recursive {
-            return Err(CoreError::NotFound(format!("source object not found: {src}")));
+            return Err(CoreError::NotFound(format!(
+                "source object not found: {src}"
+            )));
         }
 
         let src_prefix = format!("{}/", sk.trim_end_matches('/'));
         let dst_prefix = format!("{}/", dk.trim_end_matches('/'));
-        if sb == db && (dst_prefix.starts_with(&src_prefix) || src_prefix.starts_with(&dst_prefix)) {
+        if sb == db && (dst_prefix.starts_with(&src_prefix) || src_prefix.starts_with(&dst_prefix))
+        {
             return Err(CoreError::InvalidPath("overlapping S3 prefixes".into()));
         }
         let keys = self.list_all_object_keys(&sb, &src_prefix).await?;
         if keys.is_empty() {
-            return Err(CoreError::NotFound(format!("source prefix not found: {src}")));
+            return Err(CoreError::NotFound(format!(
+                "source prefix not found: {src}"
+            )));
         }
 
         let mut futs = FuturesUnordered::new();
@@ -287,10 +341,25 @@ impl S3SessionHandle {
         let concurrency = self.client.cfg.multipart_concurrency.max(1);
         let total_parts = file_size.div_ceil(part_size as u64).max(1) as u32;
 
-        let mut checkpoint = self.upload_cache.as_ref().map(|root|
-            crate::checkpoint::Checkpoint::open(root, self.config(), bucket, key, local, file_size, part_size)
-        ).transpose()?;
-        let previous = checkpoint.as_mut().map(|c| std::mem::take(&mut c.parts)).unwrap_or_default();
+        let mut checkpoint = self
+            .upload_cache
+            .as_ref()
+            .map(|root| {
+                crate::checkpoint::Checkpoint::open(
+                    root,
+                    self.config(),
+                    bucket,
+                    key,
+                    local,
+                    file_size,
+                    part_size,
+                )
+            })
+            .transpose()?;
+        let previous = checkpoint
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.parts))
+            .unwrap_or_default();
         let saved = checkpoint.as_ref().and_then(|c| c.upload.clone());
         let init = match saved {
             Some(id) => Ok(id),
@@ -298,7 +367,9 @@ impl S3SessionHandle {
         };
         let upload_id = match init {
             Ok(id) => {
-                if let Some(c) = checkpoint.as_mut() && c.upload.is_none() {
+                if let Some(c) = checkpoint.as_mut()
+                    && c.upload.is_none()
+                {
                     if let Err(e) = c.begin(&id) {
                         c.clear();
                         let _ = self.client.abort_multipart(bucket, key, &id).await;
@@ -308,10 +379,15 @@ impl S3SessionHandle {
                 id
             }
             Err(CoreError::Unsupported(_)) => {
-                if let Some(c) = &checkpoint { c.clear(); }
-                return self.client.put_object_from_file_single(
-                    bucket, key, local, file_size, metrics, limiter, cancel,
-                ).await;
+                if let Some(c) = &checkpoint {
+                    c.clear();
+                }
+                return self
+                    .client
+                    .put_object_from_file_single(
+                        bucket, key, local, file_size, metrics, limiter, cancel,
+                    )
+                    .await;
             }
             Err(e) => return Err(e),
         };
@@ -351,7 +427,9 @@ impl S3SessionHandle {
                 .map_err(|e| CoreError::Other(format!("multipart read join: {e}")))??;
 
                 let hash = crate::signer::sha256_hex(&buf);
-                if let Some((expected, etag)) = cached && expected == hash {
+                if let Some((expected, etag)) = cached
+                    && expected == hash
+                {
                     m.add_bytes(len as u64);
                     return Ok::<_, CoreError>((part_num, etag, None));
                 }
@@ -391,8 +469,11 @@ impl S3SessionHandle {
         .await;
 
         if let Err(err) = upload_res {
-            if checkpoint.is_none() || matches!(err, CoreError::Cancelled | CoreError::NotFound(_)) {
-                if let Some(c) = &checkpoint { c.clear(); }
+            if checkpoint.is_none() || matches!(err, CoreError::Cancelled | CoreError::NotFound(_))
+            {
+                if let Some(c) = &checkpoint {
+                    c.clear();
+                }
                 let _ = self.client.abort_multipart(bucket, key, &upload_id).await;
             }
             return Err(err);
@@ -404,11 +485,15 @@ impl S3SessionHandle {
             .complete_multipart(bucket, key, &upload_id, &completed)
             .await
         {
-            if let Some(c) = &checkpoint { c.clear(); }
+            if let Some(c) = &checkpoint {
+                c.clear();
+            }
             let _ = self.client.abort_multipart(bucket, key, &upload_id).await;
             return Err(err);
         }
-        if let Some(c) = &checkpoint { c.clear(); }
+        if let Some(c) = &checkpoint {
+            c.clear();
+        }
 
         Ok(file_size)
     }
@@ -483,10 +568,8 @@ impl ProtocolSession for S3SessionHandle {
                                 },
                             });
                             if buf.len() >= batch_size {
-                                let batch = std::mem::replace(
-                                    &mut buf,
-                                    Vec::with_capacity(batch_size),
-                                );
+                                let batch =
+                                    std::mem::replace(&mut buf, Vec::with_capacity(batch_size));
                                 if tx.send(Ok(batch)).await.is_err() {
                                     return Ok(());
                                 }
@@ -551,10 +634,8 @@ impl ProtocolSession for S3SessionHandle {
                                     metadata: FileMetadata::default(),
                                 });
                                 if buf.len() >= batch_size {
-                                    let batch = std::mem::replace(
-                                        &mut buf,
-                                        Vec::with_capacity(batch_size),
-                                    );
+                                    let batch =
+                                        std::mem::replace(&mut buf, Vec::with_capacity(batch_size));
                                     if tx.send(Ok(batch)).await.is_err() {
                                         return Ok(());
                                     }
@@ -592,15 +673,16 @@ impl ProtocolSession for S3SessionHandle {
                                         },
                                     });
                                 } else {
-                                    let rel_name = obj
-                                        .key
-                                        .strip_prefix(&prefix)
-                                        .unwrap_or(&obj.key);
+                                    let rel_name =
+                                        obj.key.strip_prefix(&prefix).unwrap_or(&obj.key);
                                     if rel_name.is_empty() {
                                         continue;
                                     }
                                     let entry_path = if fixed_bucket.is_some() {
-                                        RemotePath::new(format!("/{}", obj.key.trim_start_matches('/')))
+                                        RemotePath::new(format!(
+                                            "/{}",
+                                            obj.key.trim_start_matches('/')
+                                        ))
                                     } else {
                                         RemotePath::new(format!(
                                             "/{bucket}/{}",
@@ -622,10 +704,8 @@ impl ProtocolSession for S3SessionHandle {
                                 }
 
                                 if buf.len() >= batch_size {
-                                    let batch = std::mem::replace(
-                                        &mut buf,
-                                        Vec::with_capacity(batch_size),
-                                    );
+                                    let batch =
+                                        std::mem::replace(&mut buf, Vec::with_capacity(batch_size));
                                     if tx.send(Ok(batch)).await.is_err() {
                                         return Ok(());
                                     }
@@ -732,7 +812,9 @@ impl ProtocolSession for S3SessionHandle {
                 // Older endpoints may ignore conditional PUT. Check first as well.
                 match self.client.head_object(&bucket, &key, false).await {
                     Ok(_) => Err(CoreError::AlreadyExists(path.to_string())),
-                    Err(CoreError::NotFound(_)) => self.client.create_empty_object(&bucket, &key).await,
+                    Err(CoreError::NotFound(_)) => {
+                        self.client.create_empty_object(&bucket, &key).await
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -744,7 +826,9 @@ impl ProtocolSession for S3SessionHandle {
 
     async fn mkdir(&self, path: &RemotePath, _mode: Option<u32>) -> CoreResult<()> {
         match self.resolve_target(path)? {
-            S3Target::ServiceRoot => Err(CoreError::InvalidPath("cannot mkdir service root".into())),
+            S3Target::ServiceRoot => {
+                Err(CoreError::InvalidPath("cannot mkdir service root".into()))
+            }
             S3Target::Bucket(bucket) => self.client.create_bucket(&bucket).await,
             S3Target::Object { bucket, key } => {
                 let marker = format!("{}/", key.trim_end_matches('/'));
@@ -835,15 +919,21 @@ impl ProtocolSession for S3SessionHandle {
     }
 
     async fn symlink(&self, _link_path: &RemotePath, _target: &str) -> CoreResult<()> {
-        Err(CoreError::Unsupported("S3 does not support symlinks".into()))
+        Err(CoreError::Unsupported(
+            "S3 does not support symlinks".into(),
+        ))
     }
 
     async fn readlink(&self, _path: &RemotePath) -> CoreResult<String> {
-        Err(CoreError::Unsupported("S3 does not support symlinks".into()))
+        Err(CoreError::Unsupported(
+            "S3 does not support symlinks".into(),
+        ))
     }
 
     async fn hardlink(&self, _existing: &RemotePath, _new_link: &RemotePath) -> CoreResult<()> {
-        Err(CoreError::Unsupported("S3 does not support hardlinks".into()))
+        Err(CoreError::Unsupported(
+            "S3 does not support hardlinks".into(),
+        ))
     }
 
     async fn chmod(&self, _path: &RemotePath, _opts: ChmodOptions) -> CoreResult<()> {
@@ -852,8 +942,15 @@ impl ProtocolSession for S3SessionHandle {
         ))
     }
 
-    async fn chown(&self, _path: &RemotePath, _uid: Option<u32>, _gid: Option<u32>) -> CoreResult<()> {
-        Err(CoreError::Unsupported("S3 does not support POSIX chown".into()))
+    async fn chown(
+        &self,
+        _path: &RemotePath,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+    ) -> CoreResult<()> {
+        Err(CoreError::Unsupported(
+            "S3 does not support POSIX chown".into(),
+        ))
     }
 
     async fn set_timestamps(
@@ -872,27 +969,57 @@ impl ProtocolSession for S3SessionHandle {
     }
 
     async fn read_range(&self, path: &RemotePath, offset: u64, len: usize) -> CoreResult<Bytes> {
+        self.read_range_at(path, offset, len, None).await
+    }
+
+    async fn read_range_at(
+        &self,
+        path: &RemotePath,
+        offset: u64,
+        len: usize,
+        metadata: Option<&FileMetadata>,
+    ) -> CoreResult<Bytes> {
         if len == 0 {
             return Ok(Bytes::new());
         }
+        let etag = metadata.and_then(download_etag);
+        if metadata.is_some() && etag.is_none() {
+            // TransferManager restarts from zero for Unsupported.
+            return Err(CoreError::Unsupported(
+                "S3 resume requires a strong ETag".into(),
+            ));
+        }
         let S3Target::Object { bucket, key } = self.resolve_target(path)? else {
-            return Err(CoreError::InvalidPath("read_range requires an object".into()));
+            return Err(CoreError::InvalidPath(
+                "read_range requires an object".into(),
+            ));
         };
         let end = offset.saturating_add(len as u64).saturating_sub(1);
         let resp = match self
             .client
-            .get_object_response(&bucket, &key, Some((offset, Some(end))))
+            .get_object_at(&bucket, &key, Some((offset, Some(end))), etag)
             .await
         {
             Ok(r) => r,
-            Err(CoreError::Protocol(msg)) if msg.contains("416") || msg.contains("InvalidRange") => {
+            Err(CoreError::Protocol(msg))
+                if msg.contains("416") || msg.contains("InvalidRange") =>
+            {
                 return Ok(Bytes::new());
             }
             Err(e) => return Err(e),
         };
+        if resp.status() == StatusCode::PARTIAL_CONTENT
+            && let Some(size) = metadata.and_then(|m| m.size)
+        {
+            validate_content_range(&resp, offset, end, size)?;
+        }
         // Some endpoints ignore Range. Retain only the requested slice, even
         // when validating a small prefix of a multi-gigabyte object.
-        let mut skip = if resp.status() == StatusCode::PARTIAL_CONTENT { 0 } else { offset };
+        let mut skip = if resp.status() == StatusCode::PARTIAL_CONTENT {
+            0
+        } else {
+            offset
+        };
         let mut stream = resp.bytes_stream();
         let mut data = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -920,6 +1047,32 @@ impl ProtocolSession for S3SessionHandle {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
+        let entry = self.stat(remote).await?;
+        self.download_to_file_at(
+            remote,
+            local,
+            offset,
+            metrics,
+            limiter,
+            cancel,
+            &entry.metadata,
+        )
+        .await
+    }
+
+    async fn download_to_file_at(
+        &self,
+        remote: &RemotePath,
+        local: &Path,
+        offset: u64,
+        metrics: Arc<TransferMetrics>,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+        metadata: &FileMetadata,
+    ) -> CoreResult<u64> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let S3Target::Object { bucket, key } = self.resolve_target(remote)? else {
             return Err(CoreError::InvalidPath(
                 "download_to_file requires an object key".into(),
@@ -932,8 +1085,15 @@ impl ProtocolSession for S3SessionHandle {
             }
         }
 
-        let head = self.client.head_object(&bucket, &key, false).await?;
-        let total_size = head.size;
+        let total_size = metadata
+            .size
+            .ok_or_else(|| CoreError::InvalidPath(remote.to_string()))?;
+        let etag = download_etag(metadata);
+        if offset > 0 && etag.is_none() {
+            return Err(CoreError::Unsupported(
+                "S3 resume requires a strong ETag".into(),
+            ));
+        }
         metrics.set_total_bytes(total_size);
         metrics.set_bytes_transferred(offset.min(total_size));
 
@@ -952,45 +1112,48 @@ impl ProtocolSession for S3SessionHandle {
         // Limit buffering to four 4 MiB parts and never combine object revisions.
         const SEGMENT: u64 = 4 * 1024 * 1024;
         let parallel = self.client.cfg.multipart_concurrency.clamp(1, 4);
-        if total_size > self.client.cfg.multipart_threshold && total_size - offset > SEGMENT
-            && parallel > 1 && let Some(etag) = head.etag.as_deref()
+        if total_size > self.client.cfg.multipart_threshold
+            && total_size - offset > SEGMENT
+            && parallel > 1
+            && etag.is_some()
         {
             let ranges = (offset..total_size).step_by(SEGMENT as usize);
-            let mut parts = futures::stream::iter(ranges).map(|start| {
-                let end = (start.saturating_add(SEGMENT) - 1).min(total_size - 1);
-                let (bucket, key) = (&bucket, &key);
-                let (metrics, cancel, limiter) = (&metrics, &cancel, &limiter);
-                async move {
-                    metrics.wait_ready(cancel).await?;
-                    let response = self.client.get_object_response(bucket, key, Some((start, Some(end)))).await?;
-                    if response.status() == StatusCode::OK {
-                        return Ok::<_, CoreError>(None);
-                    }
-                    let header = |k: &str| response.headers().get(k).and_then(|v| v.to_str().ok());
-                    if response.status() != StatusCode::PARTIAL_CONTENT
-                        || header("content-range") != Some(format!("bytes {start}-{end}/{total_size}").as_str())
-                        || header("etag").map(|s| s.trim_matches('"')) != Some(etag)
-                    {
-                        return Err(CoreError::Protocol("S3 range or object revision changed".into()));
-                    }
-                    let expected = (end - start + 1) as usize;
-                    let mut data = Vec::with_capacity(expected);
-                    let mut stream = response.bytes_stream();
-                    while let Some(chunk) = stream.next().await {
+            let mut parts = futures::stream::iter(ranges)
+                .map(|start| {
+                    let end = (start.saturating_add(SEGMENT) - 1).min(total_size - 1);
+                    let (bucket, key) = (&bucket, &key);
+                    let (metrics, cancel, limiter) = (&metrics, &cancel, &limiter);
+                    async move {
                         metrics.wait_ready(cancel).await?;
-                        let chunk = chunk.map_err(map_reqwest_error)?;
-                        if data.len() + chunk.len() > expected {
-                            return Err(CoreError::Protocol("oversized S3 range".into()));
+                        let response = self
+                            .client
+                            .get_object_at(bucket, key, Some((start, Some(end))), etag)
+                            .await?;
+                        if response.status() == StatusCode::OK {
+                            return Ok::<_, CoreError>(None);
                         }
-                        if let Some(lim) = limiter { lim.acquire(chunk.len(), cancel).await?; }
-                        data.extend_from_slice(&chunk);
+                        validate_content_range(&response, start, end, total_size)?;
+                        let expected = (end - start + 1) as usize;
+                        let mut data = Vec::with_capacity(expected);
+                        let mut stream = response.bytes_stream();
+                        while let Some(chunk) = stream.next().await {
+                            metrics.wait_ready(cancel).await?;
+                            let chunk = chunk.map_err(map_reqwest_error)?;
+                            if data.len() + chunk.len() > expected {
+                                return Err(CoreError::Protocol("oversized S3 range".into()));
+                            }
+                            if let Some(lim) = limiter {
+                                lim.acquire(chunk.len(), cancel).await?;
+                            }
+                            data.extend_from_slice(&chunk);
+                        }
+                        if data.len() != expected {
+                            return Err(CoreError::Protocol("truncated S3 range".into()));
+                        }
+                        Ok(Some(data))
                     }
-                    if data.len() != expected {
-                        return Err(CoreError::Protocol("truncated S3 range".into()));
-                    }
-                    Ok(Some(data))
-                }
-            }).buffered(parallel);
+                })
+                .buffered(parallel);
             let mut written = 0;
             while let Some(part) = parts.next().await {
                 let Some(data) = part? else {
@@ -1011,19 +1174,20 @@ impl ProtocolSession for S3SessionHandle {
         }
 
         let range = (offset > 0).then_some((offset, None));
-        let resp = match self
-            .client
-            .get_object_response(&bucket, &key, range)
-            .await
-        {
+        let resp = match self.client.get_object_at(&bucket, &key, range, etag).await {
             Ok(r) => r,
-            Err(CoreError::Protocol(msg)) if offset > 0 && (msg.contains("416") || msg.contains("InvalidRange")) => {
+            Err(CoreError::Protocol(msg))
+                if offset > 0 && (msg.contains("416") || msg.contains("InvalidRange")) =>
+            {
                 return Ok(0);
             }
             Err(e) => return Err(e),
         };
 
         let status = resp.status();
+        if status == StatusCode::PARTIAL_CONTENT {
+            validate_content_range(&resp, offset, total_size - 1, total_size)?;
+        }
         let mut to_skip = if offset > 0 && status == StatusCode::OK {
             offset
         } else {
@@ -1087,7 +1251,9 @@ impl ProtocolSession for S3SessionHandle {
         };
 
         if offset != 0 {
-            return Err(CoreError::Unsupported("S3 PUT must start at offset zero".into()));
+            return Err(CoreError::Unsupported(
+                "S3 PUT must start at offset zero".into(),
+            ));
         }
         let file_size = std::fs::metadata(local)?.len();
         metrics.set_total_bytes(file_size);
@@ -1095,28 +1261,14 @@ impl ProtocolSession for S3SessionHandle {
         if file_size > self.client.cfg.multipart_threshold {
             return self
                 .upload_multipart_from_file(
-                    &bucket,
-                    &key,
-                    local,
-                    file_size,
-                    metrics,
-                    limiter,
-                    cancel,
+                    &bucket, &key, local, file_size, metrics, limiter, cancel,
                 )
                 .await;
         }
 
         let uploaded = self
             .client
-            .put_object_from_file_single(
-                &bucket,
-                &key,
-                local,
-                file_size,
-                metrics,
-                limiter,
-                cancel,
-            )
+            .put_object_from_file_single(&bucket, &key, local, file_size, metrics, limiter, cancel)
             .await?;
         Ok(uploaded)
     }
@@ -1330,12 +1482,7 @@ impl ProtocolSession for S3SessionHandle {
     }
 }
 
-fn matches_find_query(
-    name: &str,
-    kind: FileKind,
-    size: Option<u64>,
-    query: &FindQuery,
-) -> bool {
+fn matches_find_query(name: &str, kind: FileKind, size: Option<u64>, query: &FindQuery) -> bool {
     if let Some(req_kind) = query.kind {
         if req_kind != kind {
             return false;

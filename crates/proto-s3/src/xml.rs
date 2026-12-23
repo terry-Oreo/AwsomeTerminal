@@ -125,12 +125,14 @@ pub fn parse_error_xml(body: &[u8]) -> Option<S3ErrorBody> {
                         "Message" => err.message.push_str(&val),
                         "Region" => err.region.get_or_insert_with(String::new).push_str(&val),
                         "Endpoint" => err.endpoint.get_or_insert_with(String::new).push_str(&val),
-                        "BucketName" => {
-                            err.bucket_name
-                                .get_or_insert_with(String::new)
-                                .push_str(&val)
-                        }
-                        "RequestId" => err.request_id.get_or_insert_with(String::new).push_str(&val),
+                        "BucketName" => err
+                            .bucket_name
+                            .get_or_insert_with(String::new)
+                            .push_str(&val),
+                        "RequestId" => err
+                            .request_id
+                            .get_or_insert_with(String::new)
+                            .push_str(&val),
                         _ => {}
                     }
                 }
@@ -283,22 +285,19 @@ pub fn parse_list_objects_xml(body: &[u8]) -> CoreResult<ListObjectsPage> {
                             "Name" => page.name.get_or_insert_with(String::new).push_str(&val),
                             "Prefix" => page.prefix.get_or_insert_with(String::new).push_str(&val),
                             "Marker" => page.marker.get_or_insert_with(String::new).push_str(&val),
-                            "NextMarker" => {
-                                page.next_marker
-                                    .get_or_insert_with(String::new)
-                                    .push_str(&val)
-                            }
-                            "NextContinuationToken" => {
-                                page.next_continuation_token
-                                    .get_or_insert_with(String::new)
-                                    .push_str(&val)
-                            }
+                            "NextMarker" => page
+                                .next_marker
+                                .get_or_insert_with(String::new)
+                                .push_str(&val),
+                            "NextContinuationToken" => page
+                                .next_continuation_token
+                                .get_or_insert_with(String::new)
+                                .push_str(&val),
                             "IsTruncated" => is_truncated_raw.push_str(&val),
-                            "EncodingType" => {
-                                page.encoding_type
-                                    .get_or_insert_with(String::new)
-                                    .push_str(&val)
-                            }
+                            "EncodingType" => page
+                                .encoding_type
+                                .get_or_insert_with(String::new)
+                                .push_str(&val),
                             _ => {}
                         }
                     }
@@ -660,14 +659,17 @@ mod tests {
         assert!(del.contains("<Quiet>true</Quiet>"));
         assert!(del.contains("<Key>a&amp;b&lt;1&gt;.txt</Key>"));
 
-        let comp = build_complete_multipart_xml(&[(1, "abc".into()), (2, "\"def\"".into())]).unwrap();
+        let comp =
+            build_complete_multipart_xml(&[(1, "abc".into()), (2, "\"def\"".into())]).unwrap();
         assert!(comp.contains("<PartNumber>1</PartNumber>"));
         assert!(comp.contains("<ETag>abc</ETag>"));
         assert!(comp.contains("<ETag>def</ETag>"));
 
         assert_eq!(build_create_bucket_xml("us-east-1"), None);
-        assert!(build_create_bucket_xml("ap-northeast-1")
-            .unwrap()
-            .contains("<LocationConstraint>ap-northeast-1</LocationConstraint>"));
+        assert!(
+            build_create_bucket_xml("ap-northeast-1")
+                .unwrap()
+                .contains("<LocationConstraint>ap-northeast-1</LocationConstraint>")
+        );
     }
 }

@@ -12,7 +12,7 @@ const EDIT_HOOK: &str = include_str!("line-edit.sh");
 const SSH_HOOK: &str = include_str!("ssh-hook.sh");
 const COMMON: &str = r#"_ms_emit() { local x; x=$(printf '%s' "$2" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;OreoTerm/%s/%s\007' "$1" "$x"; }"#;
 const ZSH: &str = r#"_ms_before() { [[ "$1" == ' '* ]] || _ms_emit cmd "$1"; }; _ms_prompt() { local rc=$?; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; autoload -Uz add-zsh-hook; add-zsh-hook preexec _ms_before; add-zsh-hook precmd _ms_prompt"#;
-const BASH: &str = r#"_ms_prompt() { local rc=$? line; line=$(HISTTIMEFORMAT= builtin history 1); if [[ -n "${_ms_last+x}" && "$line" != "$_ms_last" ]]; then _ms_emit cmd "$(builtin fc -ln -1 | sed 's/^[[:space:]]*//')"; fi; _ms_last=$line; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; PROMPT_COMMAND="_ms_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}""#;
+const BASH: &str = r#"_ms_prompt() { local rc=$? line; line=$(HISTTIMEFORMAT= builtin history 1); if [[ -n "${_ms_last+x}" && "$line" != "$_ms_last" ]]; then _ms_emit cmd-post "$(builtin fc -ln -1 | sed 's/^[[:space:]]*//')"; fi; _ms_last=$line; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; PROMPT_COMMAND="_ms_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}""#;
 const FISH: &str = r#"function _ms_emit; set -l x (printf '%s' "$argv[2]" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;OreoTerm/%s/%s\007' "$argv[1]" "$x"; end; function _ms_preexec --on-event fish_preexec; _ms_emit cmd "$argv[1]"; end; function _ms_postexec --on-event fish_postexec; set -l rc $status; _ms_emit host "$USER@"(hostname -s 2>/dev/null || hostname); _ms_emit $rc "$PWD"; end"#;
 
 pub fn integration() -> String {
@@ -214,7 +214,8 @@ pub fn parse_ssh_command(cmd: &str) -> Option<ParsedSsh> {
             } else if let Some((key, val)) = value.split_once(['=', ' ', '\t'])
                 && key.eq_ignore_ascii_case("ProxyJump")
             {
-                proxy_jump.get_or_insert_with(|| val.trim_start_matches([' ', '\t', '=']).to_owned());
+                proxy_jump
+                    .get_or_insert_with(|| val.trim_start_matches([' ', '\t', '=']).to_owned());
             }
             i += 1;
             continue;
@@ -288,7 +289,7 @@ pub struct PromptMark {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellEvent {
-    Cmd(String),
+    Cmd(String, bool),
     Host { user: String, host: String },
     Prompt { status: i32, cwd: PathBuf },
 }
@@ -330,13 +331,13 @@ impl ShellState {
         if text.chars().any(char::is_control) {
             return None;
         }
-        if kind == "cmd" {
+        if matches!(kind, "cmd" | "cmd-post") {
             self.busy = true;
             let cmd = text.trim();
             if !cmd.is_empty() && !cmd.contains("_ms_emit") {
                 self.cmd_started = Some((Instant::now(), cmd.to_owned()));
                 self.records.command(&text);
-                return Some(ShellEvent::Cmd(cmd.to_owned()));
+                return Some(ShellEvent::Cmd(cmd.to_owned(), kind == "cmd-post"));
             }
             return None;
         } else if kind == "host" {
@@ -398,11 +399,16 @@ impl ShellState {
         self.prompts.retain(|m| m.prompt_line >= topmost);
     }
 
-    pub fn mark_command(&mut self, cursor_line: i32, cmd: String) {
+    pub fn mark_command(&mut self, cursor_line: i32, cmd: String, after_output: bool) {
         if let Some(last) = self.prompts.last_mut()
             && last.cmd_line.is_none()
         {
-            last.cmd_line = Some(cursor_line);
+            // Bash PROMPT_COMMAND reports the command after it has finished.
+            last.cmd_line = Some(if after_output {
+                last.prompt_line
+            } else {
+                cursor_line.max(last.prompt_line)
+            });
             last.cmd = cmd;
         } else {
             self.prompts.push(PromptMark {
@@ -474,7 +480,7 @@ mod tests {
         let mut s = ShellState::default();
         assert_eq!(
             s.observe("OreoTerm/cmd/6c73"),
-            Some(ShellEvent::Cmd("ls".into()))
+            Some(ShellEvent::Cmd("ls".into(), false))
         );
         assert!(s.busy);
         assert_eq!(s.records.commands, ["ls"]);
@@ -540,7 +546,7 @@ mod tests {
     fn prompt_marks_shift_navigate_and_select_output() {
         let mut s = ShellState::default();
         s.mark_prompt(0, 0, "/tmp".into());
-        s.mark_command(0, "echo hi".into());
+        s.mark_command(0, "echo hi".into(), false);
         s.mark_prompt(4, 0, "/tmp".into());
         s.shift_lines(2, -100);
         assert_eq!(s.prev_prompt(2), Some(-2));

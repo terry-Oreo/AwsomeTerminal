@@ -353,9 +353,16 @@ enum BookmarkCmd {
         #[arg(long)]
         secret_key: Option<String>,
     },
-    Remove { name: String },
-    ImportDuck { file: PathBuf },
-    ExportDuck { name: String, file: PathBuf },
+    Remove {
+        name: String,
+    },
+    ImportDuck {
+        file: PathBuf,
+    },
+    ExportDuck {
+        name: String,
+        file: PathBuf,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -755,7 +762,11 @@ async fn main() -> Result<()> {
                 let rec = manager
                     .download_file(session.as_ref(), &rpath, &local, &opts, limiter, cancel)
                     .await?;
-                println!("Downloaded {} bytes to {}", rec.transferred_bytes, rec.local_path.display());
+                println!(
+                    "Downloaded {} bytes to {}",
+                    rec.transferred_bytes,
+                    rec.local_path.display()
+                );
             }
         }
         Commands::Put {
@@ -785,7 +796,10 @@ async fn main() -> Result<()> {
                 let rec = manager
                     .upload_file(session.as_ref(), &local, &rpath, &opts, limiter, cancel)
                     .await?;
-                println!("Uploaded {} bytes to {}", rec.transferred_bytes, rec.remote_path);
+                println!(
+                    "Uploaded {} bytes to {}",
+                    rec.transferred_bytes, rec.remote_path
+                );
             }
         }
         Commands::Sync {
@@ -804,16 +818,15 @@ async fn main() -> Result<()> {
                 dry_run,
             };
             let plan = plan_sync(session.as_ref(), &local, &rpath, &opts).await?;
-            let report = execute_sync(
-                session.as_ref(),
-                &manager,
-                &plan,
-                &opts,
-                limiter,
-                cancel,
-            )
-            .await?;
+            let report =
+                execute_sync(session.as_ref(), &manager, &plan, &opts, limiter, cancel).await?;
             println!("{report:?}");
+            if !dry_run && !report.conflicts.is_empty() {
+                bail!(
+                    "sync skipped {} conflicting or changed paths, review and retry",
+                    report.conflicts.len()
+                );
+            }
         }
         Commands::Mkdir {
             parents,
@@ -919,7 +932,9 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Checksum { algo, remote } => {
-            let sum = session.checksum(&RemotePath::new(remote), algo.into()).await?;
+            let sum = session
+                .checksum(&RemotePath::new(remote), algo.into())
+                .await?;
             println!("{sum}");
         }
         Commands::Find {
@@ -976,13 +991,8 @@ async fn main() -> Result<()> {
         Commands::Edit { remote } => {
             let rpath = resolve_path(&remote, default_remote.as_deref(), is_s3);
             let tmp = tempfile_dir()?;
-            let mut editor = ExternalEditorSession::start(
-                session.as_ref(),
-                &manager,
-                &rpath,
-                &tmp,
-            )
-            .await?;
+            let mut editor =
+                ExternalEditorSession::start(session.as_ref(), &manager, &rpath, &tmp).await?;
             println!(
                 "Editing {} locally at {} (watching for saves; Ctrl-C to stop)...",
                 rpath,
@@ -1044,7 +1054,9 @@ async fn main() -> Result<()> {
                 let req_l = req.to_lowercase();
                 editors
                     .into_iter()
-                    .find(|e| e.id.to_lowercase() == req_l || e.name.to_lowercase().contains(&req_l))
+                    .find(|e| {
+                        e.id.to_lowercase() == req_l || e.name.to_lowercase().contains(&req_l)
+                    })
                     .context(format!("editor `{req}` not found"))?
             } else {
                 editors
@@ -1177,7 +1189,9 @@ fn handle_bookmark_cmd(store: &AppStore, action: &BookmarkCmd) -> Result<()> {
             let proto: ProtocolKind = (*protocol).into();
             let mut p = match proto {
                 ProtocolKind::Sftp => SftpProfile::new(host),
-                ProtocolKind::Ftp | ProtocolKind::Ftps | ProtocolKind::FtpsImplicit => anyhow::bail!("Use OreoTerm File Transfer"),
+                ProtocolKind::Ftp | ProtocolKind::Ftps | ProtocolKind::FtpsImplicit => {
+                    anyhow::bail!("Use OreoTerm File Transfer")
+                }
                 ProtocolKind::S3 => SftpProfile::new_s3(host),
             };
             p.nickname = nickname.clone();
@@ -1294,10 +1308,7 @@ fn resolve_profile(
             (SftpProfile::new(target), S3Credentials::default())
         }
     } else if has_s3_flags {
-        let ep = cli
-            .s3_endpoint
-            .as_deref()
-            .unwrap_or("s3.amazonaws.com");
+        let ep = cli.s3_endpoint.as_deref().unwrap_or("s3.amazonaws.com");
         (SftpProfile::new_s3(ep), S3Credentials::default())
     } else {
         bail!("must specify --target <sftp://...|s3://...|host> or --bookmark <name>");

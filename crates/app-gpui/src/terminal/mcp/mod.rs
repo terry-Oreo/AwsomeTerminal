@@ -5,10 +5,10 @@ mod http;
 mod server;
 mod sessions;
 mod status;
-use status::Activity;
 pub(super) use config::Config;
 pub(super) use http::Endpoint;
 pub(super) use sessions::{Access, Grant};
+use status::Activity;
 
 use super::host;
 use serde::{Deserialize, Serialize};

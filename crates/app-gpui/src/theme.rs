@@ -144,11 +144,11 @@ pub static SCHEMES: [Scheme; 5] = [
         selected_text: 0,
         link: 0x328eee,
         bright_bold: true,
-        accent: 0x63ddea,
-        surface: 0x1d232c,
-        elevated: 0x252e39,
-        secondary: 0xb1c0d1,
-        muted: 0x91a1b5,
+        accent: 0x75dbca,
+        surface: 0x1e232a,
+        elevated: 0x282e37,
+        secondary: 0xc0cad6,
+        muted: 0x9ca9b9,
         light: false,
     },
 ];
@@ -194,19 +194,31 @@ pub fn bg_elevated() -> Rgba {
     rgb(active().elevated)
 }
 pub fn bg_hover() -> Rgba {
-    mix(bg_elevated(), accent_cyan(), 0.10)
+    mix(bg_surface(), text_primary(), 0.075)
+}
+pub fn bg_active() -> Rgba {
+    mix(
+        bg_surface(),
+        text_primary(),
+        if active().light { 0.09 } else { 0.125 },
+    )
 }
 pub fn bg_selected() -> Hsla {
     tint(accent_cyan(), 0.13).into()
 }
 pub fn border() -> Rgba {
-    mix(bg_surface(), text_primary(), 0.13)
+    mix(bg_surface(), text_primary(), 0.11)
 }
 pub fn border_strong() -> Rgba {
     mix(bg_surface(), text_primary(), 0.24)
 }
 pub fn text_primary() -> Rgba {
-    rgb(active().foreground)
+    let color = rgb(active().foreground);
+    if active().light {
+        color
+    } else {
+        mix(color, rgb(0xffffff), 0.22)
+    }
 }
 pub fn text_secondary() -> Rgba {
     rgb(active().secondary)
@@ -216,6 +228,9 @@ pub fn text_muted() -> Rgba {
 }
 pub fn accent_cyan() -> Rgba {
     rgb(active().accent)
+}
+pub fn on_accent() -> Rgba {
+    rgb(if active().light { 0xffffff } else { 0x0c191c })
 }
 pub fn border_glow() -> Rgba {
     tint(accent_cyan(), 0.62)
@@ -274,7 +289,7 @@ pub fn gradient() -> gpui::Background {
     gpui::linear_gradient(
         90.,
         gpui::linear_color_stop(accent_cyan(), 0.),
-        gpui::linear_color_stop(accent_blue(), 1.),
+        gpui::linear_color_stop(mix(accent_cyan(), accent_blue(), 0.30), 1.),
     )
 }
 pub fn dot(active: bool) -> gpui::Div {
@@ -329,6 +344,8 @@ mod tests {
                 }
             }
             assert!(contrast(rgb(colors.selected_text), rgb(colors.selection)) >= 4.5);
+            assert!(contrast(on_accent(), accent_cyan()) >= 4.5);
+            assert!(contrast(text_primary(), bg_active()) >= 4.5);
         }
         activate(ITERM);
     }

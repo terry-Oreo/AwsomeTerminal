@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use core_model::{CoreError, CoreResult, FileEntry, FileKind, RemotePath};
 use core_proto::{ChmodOptions, ProtocolSession, TransferMetrics};
 use nfsserve::nfs::{
-    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_atime,
-    set_gid3, set_mode3, set_mtime, set_size3, set_uid3, specdata3,
+    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_atime, set_gid3,
+    set_mode3, set_mtime, set_size3, set_uid3, specdata3,
 };
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use std::collections::HashMap;
@@ -134,12 +134,21 @@ impl InodeStore {
             if let Some(node) = self.nodes.get(&existing_id) {
                 let mut m = node.meta.lock().unwrap();
                 m.kind = effective_kind(entry);
-                m.size = entry.metadata.size.unwrap_or(if m.kind == FileKind::Directory { 4096 } else { 0 });
-                m.mode = entry
+                m.size = entry
                     .metadata
-                    .permissions
-                    .map(|p| p.mode_bits())
-                    .unwrap_or(if m.kind == FileKind::Directory { 0o755 } else { 0o644 });
+                    .size
+                    .unwrap_or(if m.kind == FileKind::Directory {
+                        4096
+                    } else {
+                        0
+                    });
+                m.mode = entry.metadata.permissions.map(|p| p.mode_bits()).unwrap_or(
+                    if m.kind == FileKind::Directory {
+                        0o755
+                    } else {
+                        0o644
+                    },
+                );
                 m.uid = entry.metadata.uid.unwrap_or(default_uid);
                 m.gid = entry.metadata.gid.unwrap_or(default_gid);
                 m.atime = entry
@@ -170,11 +179,13 @@ impl InodeStore {
                     .metadata
                     .size
                     .unwrap_or(if kind == FileKind::Directory { 4096 } else { 0 }),
-                mode: entry
-                    .metadata
-                    .permissions
-                    .map(|p| p.mode_bits())
-                    .unwrap_or(if kind == FileKind::Directory { 0o755 } else { 0o644 }),
+                mode: entry.metadata.permissions.map(|p| p.mode_bits()).unwrap_or(
+                    if kind == FileKind::Directory {
+                        0o755
+                    } else {
+                        0o644
+                    },
+                ),
                 uid: entry.metadata.uid.unwrap_or(default_uid),
                 gid: entry.metadata.gid.unwrap_or(default_gid),
                 atime: entry
@@ -199,7 +210,13 @@ impl InodeStore {
         id
     }
 
-    fn insert_local_file(&mut self, parent_id: fileid3, path: RemotePath, mode: u32, local_path: PathBuf) -> fileid3 {
+    fn insert_local_file(
+        &mut self,
+        parent_id: fileid3,
+        path: RemotePath,
+        mode: u32,
+        local_path: PathBuf,
+    ) -> fileid3 {
         if let Some(&old_id) = self.path_to_id.get(&path) {
             self.nodes.remove(&old_id);
         }
@@ -292,10 +309,14 @@ impl SftpNfsVfs {
     pub(crate) fn save_recovery_index(&self) -> CoreResult<()> {
         let entries: Vec<_> = {
             let store = self.0.store.lock().unwrap();
-            store.nodes.values().filter_map(|node| {
-                let meta = node.meta.lock().unwrap();
-                (meta.kind == FileKind::File).then(|| (meta.id, meta.remote_path.clone()))
-            }).collect()
+            store
+                .nodes
+                .values()
+                .filter_map(|node| {
+                    let meta = node.meta.lock().unwrap();
+                    (meta.kind == FileKind::File).then(|| (meta.id, meta.remote_path.clone()))
+                })
+                .collect()
         };
         let mut index = String::new();
         for (id, remote) in entries {
@@ -319,7 +340,11 @@ impl SftpNfsInner {
     }
 
     /// Refreshes a directory's child metadata from SFTP (without downloading any file contents).
-    async fn refresh_dir_children(&self, dirid: fileid3, force: bool) -> Result<Vec<fileid3>, nfsstat3> {
+    async fn refresh_dir_children(
+        &self,
+        dirid: fileid3,
+        force: bool,
+    ) -> Result<Vec<fileid3>, nfsstat3> {
         let dir_node = self
             .store
             .lock()
@@ -352,9 +377,7 @@ impl SftpNfsInner {
                 continue;
             }
             let cid = store.upsert_entry(entry, self.default_uid, self.default_gid);
-            store
-                .negative_cache
-                .remove(&(dirid, entry.name.clone()));
+            store.negative_cache.remove(&(dirid, entry.name.clone()));
             child_ids.push(cid);
         }
         child_ids.sort_unstable();
@@ -638,9 +661,7 @@ impl NFSFileSystem for SftpNfsVfs {
             }
             Err(CoreError::NotFound(_)) => {
                 let mut store = self.0.store.lock().unwrap();
-                store
-                    .negative_cache
-                    .insert((dirid, name), Instant::now());
+                store.negative_cache.insert((dirid, name), Instant::now());
                 Err(nfsstat3::NFS3ERR_NOENT)
             }
             Err(e) => Err(core_to_nfs(e)),
@@ -780,7 +801,12 @@ impl NFSFileSystem for SftpNfsVfs {
         self.0.node_fattr(id)
     }
 
-    async fn read(&self, id: fileid3, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
+    async fn read(
+        &self,
+        id: fileid3,
+        offset: u64,
+        count: u32,
+    ) -> Result<(Vec<u8>, bool), nfsstat3> {
         let local_path = self.0.ensure_hydrated(id).await?;
         let file = File::open(&local_path).map_err(|_| nfsstat3::NFS3ERR_IO)?;
         let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1167,7 +1193,10 @@ impl NFSFileSystem for SftpNfsVfs {
                     }
                 }
                 // Flush immediately so target reflects atomic save promptly
-                self.0.flush_node(tid, Some(next_gen)).await.map_err(core_to_nfs)?;
+                self.0
+                    .flush_node(tid, Some(next_gen))
+                    .await
+                    .map_err(core_to_nfs)?;
                 tid
             } else {
                 // Rebind `from_node` in-place to `to_path`
@@ -1207,7 +1236,10 @@ impl NFSFileSystem for SftpNfsVfs {
                         }
                     }
                 }
-                self.0.flush_node(from_id, Some(next_gen)).await.map_err(core_to_nfs)?;
+                self.0
+                    .flush_node(from_id, Some(next_gen))
+                    .await
+                    .map_err(core_to_nfs)?;
                 from_id
             };
             let _ = target_id;

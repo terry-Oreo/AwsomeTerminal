@@ -200,3 +200,96 @@ async fn waiting_files_survive_reopen_and_keep_one_record_after_rename_or_cancel
     assert_eq!(interrupted.len(), 1);
     assert_eq!(interrupted[0].state, TransferState::Failed);
 }
+
+#[tokio::test]
+async fn failures_remain_retryable_after_a_hundred_successes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = manager().with_bookmark(Some(uuid::Uuid::new_v4()));
+    let remote = RemotePath::new("/report");
+    drop(mgr.queue_download(
+        &dir.path().join("missing"),
+        &remote,
+        CancellationToken::new(),
+    ));
+    let failure = mgr.activity(40)[0].1.clone();
+    assert_eq!(failure.state, TransferState::Failed);
+    for i in 0..100 {
+        mgr.download_file(
+            &Fake,
+            &remote,
+            &dir.path().join(i.to_string()),
+            &TransferOptions::default(),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(mgr.snapshot_all().len(), 41);
+    assert_eq!(mgr.activity(40)[0].1.id, failure.id);
+    mgr.retire_interrupted(failure.id).unwrap();
+    assert_eq!(mgr.activity(40).len(), 40);
+}
+
+#[tokio::test]
+async fn queued_folder_is_recoverable_before_enumeration_and_journals_no_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("queue.db");
+    let bookmark = uuid::Uuid::new_v4();
+    let store = Arc::new(core_store::AppStore::open(&db).unwrap());
+    let open_manager = || {
+        TransferManager::new(
+            2,
+            Some(store.clone()),
+            Arc::new(NonInteractiveHandler::strict()),
+        )
+        .with_bookmark(Some(bookmark))
+    };
+    let dest = dir.path().join("download");
+    drop(open_manager().queue_download_dir(&dest, &RemotePath::root(), CancellationToken::new()));
+    let reopened = core_store::AppStore::open(&db).unwrap();
+    let interrupted = reopened.list_transfers(true).unwrap();
+    assert_eq!(interrupted.len(), 1);
+    let root = &interrupted[0];
+    assert_eq!(root.direction, TransferDirection::DownloadDirectory);
+    assert_eq!(root.bookmark_id, Some(bookmark));
+    assert!(!dest.exists());
+    let mgr = open_manager();
+    let retry = mgr.retry(root.clone()).unwrap();
+    assert!(mgr.retry(root.clone()).is_err());
+    drop(retry);
+    assert_eq!(reopened.list_transfers(true).unwrap().len(), 1);
+    mgr.retry(root.clone())
+        .unwrap()
+        .run(&Fake, &TransferOptions::default(), None)
+        .await
+        .unwrap();
+    assert!(reopened.list_transfers(true).unwrap().is_empty());
+    assert_eq!(reopened.list_transfers(false).unwrap().len(), 1);
+    assert_eq!(std::fs::read(dest.join("report")).unwrap(), b"abcdef");
+}
+
+#[tokio::test]
+async fn batch_polls_jobs_concurrently_and_drains_started_siblings() {
+    let mgr = TransferManager::new(2, None, Arc::new(NonInteractiveHandler::strict()));
+    let rendezvous = tokio::sync::Barrier::new(2);
+    let jobs = (0..2)
+        .map(|n| {
+            let barrier = &rendezvous;
+            async move {
+                barrier.wait().await;
+                if n == 0 {
+                    Err(CoreError::Cancelled)
+                } else {
+                    Ok(n)
+                }
+            }
+        })
+        .collect();
+    let (done, error) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), mgr.run_batch(jobs))
+            .await
+            .unwrap();
+    assert_eq!(done, [1]);
+    assert!(matches!(error, Some(CoreError::Cancelled)));
+}

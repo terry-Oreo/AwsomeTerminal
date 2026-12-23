@@ -26,8 +26,13 @@ impl KnownHostsVerifier {
                 match self.interaction.verify_host_key(prompt).await? {
                     HostKeyDecision::AcceptOnce => Ok(true),
                     HostKeyDecision::AcceptAndSave => {
-                        learn_known_hosts_path(&self.host, self.port, &pubkey, &self.known_hosts_path)
-                            .map_err(|e| CoreError::Store(format!("learn_known_hosts: {e}")))?;
+                        learn_known_hosts_path(
+                            &self.host,
+                            self.port,
+                            &pubkey,
+                            &self.known_hosts_path,
+                        )
+                        .map_err(|e| CoreError::Store(format!("learn_known_hosts: {e}")))?;
                         Ok(true)
                     }
                     HostKeyDecision::Reject => Ok(false),
@@ -43,8 +48,13 @@ impl KnownHostsVerifier {
                 match self.interaction.verify_host_key(prompt).await? {
                     HostKeyDecision::AcceptOnce => Ok(true),
                     HostKeyDecision::AcceptAndSave => {
-                        learn_known_hosts_path(&self.host, self.port, &pubkey, &self.known_hosts_path)
-                            .map_err(|e| CoreError::Store(format!("learn_known_hosts: {e}")))?;
+                        learn_known_hosts_path(
+                            &self.host,
+                            self.port,
+                            &pubkey,
+                            &self.known_hosts_path,
+                        )
+                        .map_err(|e| CoreError::Store(format!("learn_known_hosts: {e}")))?;
                         Ok(true)
                     }
                     HostKeyDecision::Reject => Err(CoreError::HostKeyChanged {

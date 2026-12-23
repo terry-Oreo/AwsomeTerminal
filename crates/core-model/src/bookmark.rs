@@ -270,9 +270,9 @@ impl SftpProfile {
             ProtocolKind::Sftp => self.port.unwrap_or(22),
             ProtocolKind::Ftp | ProtocolKind::Ftps => self.port.unwrap_or(21),
             ProtocolKind::FtpsImplicit => self.port.unwrap_or(990),
-            ProtocolKind::S3 => self.port.unwrap_or_else(|| {
-                if self.s3_options().use_tls { 443 } else { 80 }
-            }),
+            ProtocolKind::S3 => self
+                .port
+                .unwrap_or_else(|| if self.s3_options().use_tls { 443 } else { 80 }),
         }
     }
 }

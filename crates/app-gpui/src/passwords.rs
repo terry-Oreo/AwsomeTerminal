@@ -124,7 +124,10 @@ mod tests {
         assert_eq!(read(&p, &keys).unwrap(), None);
         assert!(stage(&mut p, &keys, "unused").is_err());
         assert!(save(&db, &keys, &mut p, Some(-1), "", false).is_err());
-        assert_eq!(keys.get_password(&key).unwrap().as_deref(), Some("synthetic"));
+        assert_eq!(
+            keys.get_password(&key).unwrap().as_deref(),
+            Some("synthetic")
+        );
         save(&db, &keys, &mut p, None, "", false).unwrap();
         let saved = db.get_bookmark(p.id).unwrap().unwrap();
         assert!(saved.ssh_key_only());

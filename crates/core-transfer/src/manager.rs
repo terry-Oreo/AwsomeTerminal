@@ -11,13 +11,17 @@ use core_store::AppStore;
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+mod directory;
+
+const RECENT_RESULTS: usize = 40;
 
 struct ActiveTransfer {
     source: Arc<str>,
@@ -42,6 +46,8 @@ pub struct TransferManager {
     up: Arc<crate::TokenBucketLimiter>,
     down: Arc<crate::TokenBucketLimiter>,
     active: Arc<Mutex<HashMap<TransferId, Arc<ActiveTransfer>>>>,
+    finished: Arc<Mutex<VecDeque<TransferId>>>,
+    folder_progress: Option<Arc<TransferMetrics>>,
     bookmark: Option<Uuid>,
     source: Arc<str>,
     store: Option<Arc<AppStore>>,
@@ -69,10 +75,10 @@ impl QueuedFile<'_> {
     ) -> CoreResult<TransferRecord> {
         let result = if self.cancel.is_cancelled() {
             Err(CoreError::Cancelled)
-        } else if self.direction == TransferDirection::Download {
-            self.manager.download_inner(self.id, session, &self.remote, &self.local, options, limiter, self.cancel.clone()).await
+        } else if self.direction.is_directory() {
+            self.run_directory(session, options, limiter).await
         } else {
-            self.manager.upload_inner(self.id, session, &self.local, &self.remote, options, limiter, self.cancel.clone()).await
+            self.run_file(session, options, limiter).await
         };
         if let Err(e) = &result {
             self.finish_waiting(e);
@@ -81,27 +87,69 @@ impl QueuedFile<'_> {
         result
     }
 
+    async fn run_file(
+        &self,
+        session: &dyn ProtocolSession,
+        options: &TransferOptions,
+        limiter: Option<Arc<dyn RateLimiter>>,
+    ) -> CoreResult<TransferRecord> {
+        if self.direction == TransferDirection::Download {
+            self.manager
+                .download_inner(
+                    self.id,
+                    session,
+                    &self.remote,
+                    &self.local,
+                    options,
+                    limiter,
+                    self.cancel.clone(),
+                )
+                .await
+        } else {
+            self.manager
+                .upload_inner(
+                    self.id,
+                    session,
+                    &self.local,
+                    &self.remote,
+                    options,
+                    limiter,
+                    self.cancel.clone(),
+                )
+                .await
+        }
+    }
+
     fn finish_waiting(&self, err: &CoreError) {
-        if self.manager.bookmark.is_some()
-            && matches!(self.manager.snapshot(self.id), Some((TransferState::Queued, _))) {
+        if (self.manager.bookmark.is_some() || self.direction.is_directory())
+            && matches!(
+                self.manager.snapshot(self.id),
+                Some((TransferState::Queued | TransferState::Running, _))
+            )
+        {
             let state = if matches!(err, CoreError::Cancelled) {
                 TransferState::Cancelled
             } else {
                 TransferState::Failed
             };
-            self.manager.update_active_state(self.id, state, 0, Some(err.to_string()));
+            self.manager
+                .update_active_state(self.id, state, 0, Some(err.to_string()));
         }
     }
 }
 
 impl Drop for QueuedFile<'_> {
     fn drop(&mut self) {
-        if self.settled || self.manager.bookmark.is_none() { return; }
+        if self.settled || (self.manager.bookmark.is_none() && !self.direction.is_directory()) {
+            return;
+        }
         // A stopped batch must never leave phantom live rows in the panel.
         if self.cancel.is_cancelled() {
             self.finish_waiting(&CoreError::Cancelled);
         } else {
-            self.finish_waiting(&CoreError::Other("Batch interrupted before transfer".into()));
+            self.finish_waiting(&CoreError::Other(
+                "Batch interrupted before transfer".into(),
+            ));
         }
     }
 }
@@ -115,11 +163,16 @@ impl TransferManager {
         Self {
             concurrency: Arc::new(Semaphore::new(max_concurrent.max(1))),
             limits: Arc::new(Mutex::new(TransferLimits {
-                concurrency: max_concurrent.max(1), upload_bps: 0, download_bps: 0, verify: false,
+                concurrency: max_concurrent.max(1),
+                upload_bps: 0,
+                download_bps: 0,
+                verify: false,
             })),
             up: Arc::new(crate::TokenBucketLimiter::new(None)),
             down: Arc::new(crate::TokenBucketLimiter::new(None)),
             active: Arc::default(),
+            finished: Arc::default(),
+            folder_progress: None,
             bookmark: None,
             source: Arc::from(""),
             store,
@@ -135,6 +188,8 @@ impl TransferManager {
             up: self.up.clone(),
             down: self.down.clone(),
             active: self.active.clone(),
+            finished: self.finished.clone(),
+            folder_progress: None,
             bookmark: None,
             store: self.store.clone(),
             source: Arc::from(source),
@@ -152,10 +207,13 @@ impl TransferManager {
         }
         let mut limits = self.limits.lock().unwrap();
         if next.concurrency < limits.concurrency {
-            self.concurrency.try_acquire_many((limits.concurrency - next.concurrency) as u32)
-                .map_err(|_| CoreError::Other("too many active transfers".into()))?.forget();
+            self.concurrency
+                .try_acquire_many((limits.concurrency - next.concurrency) as u32)
+                .map_err(|_| CoreError::Other("too many active transfers".into()))?
+                .forget();
         } else if next.concurrency > limits.concurrency {
-            self.concurrency.add_permits(next.concurrency - limits.concurrency);
+            self.concurrency
+                .add_permits(next.concurrency - limits.concurrency);
         }
         self.up.set_bytes_per_sec(Some(next.upload_bps));
         self.down.set_bytes_per_sec(Some(next.download_bps));
@@ -172,19 +230,30 @@ impl TransferManager {
     pub fn activity(&self, recent: usize) -> Vec<(Arc<str>, TransferRecord, TransferSnapshot)> {
         let mut rows: Vec<_> = {
             let active = self.active.lock().expect("active mutex poisoned");
-            active.values().map(|item| {
-                let record = item.record.lock().expect("rec mutex poisoned");
-                let done = matches!(record.state,
-                    TransferState::Completed | TransferState::Failed | TransferState::Cancelled);
-                (done, std::cmp::Reverse(record.updated_at), item.clone())
-            }).collect()
+            active
+                .values()
+                .map(|item| {
+                    let record = item.record.lock().expect("rec mutex poisoned");
+                    let group = match record.state {
+                        TransferState::Failed if recent != 0 => 1,
+                        TransferState::Completed
+                        | TransferState::Cancelled
+                        | TransferState::Failed => 2,
+                        _ => 0,
+                    };
+                    (group, std::cmp::Reverse(record.updated_at), item.clone())
+                })
+                .collect()
         };
         rows.sort_unstable_by_key(|(done, time, _)| (*done, *time));
-        let limit = rows.partition_point(|(done, ..)| !done) + recent;
-        rows.into_iter().take(limit).map(|(_, _, item)| {
-            let record = item.record.lock().expect("rec mutex poisoned").clone();
-            (item.source.clone(), record, item.metrics.snapshot())
-        }).collect()
+        let limit = rows.partition_point(|(group, ..)| *group < 2) + recent;
+        rows.into_iter()
+            .take(limit)
+            .map(|(_, _, item)| {
+                let record = item.record.lock().expect("rec mutex poisoned").clone();
+                (item.source.clone(), record, item.metrics.snapshot())
+            })
+            .collect()
     }
 
     /// Snapshots all tracked transfers for 60/120Hz GPU UI polling without channel overhead.
@@ -207,11 +276,73 @@ impl TransferManager {
         })
     }
 
-    /// A successful retry has its own completed journal entry.
+    /// Keep a single journal row through repeated failures, including after restart.
+    pub fn retry(&self, mut record: TransferRecord) -> CoreResult<QueuedFile<'_>> {
+        if self.bookmark.is_none()
+            || record.bookmark_id != self.bookmark
+            || !matches!(
+                record.direction,
+                TransferDirection::Upload
+                    | TransferDirection::Download
+                    | TransferDirection::UploadDirectory
+                    | TransferDirection::DownloadDirectory
+            )
+        {
+            return Err(CoreError::InvalidPath(record.remote_path.to_string()));
+        }
+        let mut finished = self.finished.lock().unwrap();
+        let mut active = self.active.lock().unwrap();
+        let id = record.id;
+        if let Some(job) = active.get(&id)
+            && !matches!(
+                job.record.lock().unwrap().state,
+                TransferState::Failed | TransferState::Cancelled
+            )
+        {
+            return Err(CoreError::Other(
+                "Transfer already started or completed".into(),
+            ));
+        }
+        let cancel = CancellationToken::new();
+        let direction = record.direction;
+        let local = record.local_path.clone();
+        let remote = record.remote_path.clone();
+        record.state = TransferState::Queued;
+        record.error = None;
+        record.updated_at = Utc::now();
+        record.transferred_bytes = 0;
+        if let Some(store) = &self.store {
+            store.upsert_transfer(&record)?;
+        }
+        finished.retain(|old| *old != id);
+        active.insert(
+            id,
+            Arc::new(ActiveTransfer {
+                source: self.source.clone(),
+                metrics: Arc::new(TransferMetrics::new(record.total_bytes)),
+                cancel: cancel.clone(),
+                record: Mutex::new(record),
+            }),
+        );
+        Ok(QueuedFile {
+            manager: self,
+            id,
+            settled: false,
+            direction,
+            local,
+            remote,
+            cancel,
+        })
+    }
+
+    /// Forget one failed or cancelled job when dismissed.
     pub fn retire_interrupted(&self, id: TransferId) -> CoreResult<()> {
         let mut active = self.active.lock().expect("active mutex poisoned");
         if let Some(job) = active.get(&id)
-            && !matches!(job.record.lock().unwrap().state, TransferState::Cancelled | TransferState::Failed)
+            && !matches!(
+                job.record.lock().unwrap().state,
+                TransferState::Cancelled | TransferState::Failed
+            )
         {
             return Err(CoreError::Other("transfer is still active".into()));
         }
@@ -228,7 +359,11 @@ impl TransferManager {
             let mut record = item.record.lock().expect("rec mutex poisoned");
             if matches!(record.state, TransferState::Running | TransferState::Paused) {
                 item.metrics.set_paused(paused);
-                record.state = if paused { TransferState::Paused } else { TransferState::Running };
+                record.state = if paused {
+                    TransferState::Paused
+                } else {
+                    TransferState::Running
+                };
             }
         }
     }
@@ -252,17 +387,36 @@ impl TransferManager {
     ) -> QueuedFile<'_> {
         let id = Uuid::new_v4();
         let cancel = cancel.child_token();
-        if self.bookmark.is_some() {
+        if self.bookmark.is_some() || direction.is_directory() {
             let now = Utc::now();
             let record = TransferRecord {
-                id, bookmark_id: self.bookmark, direction, state: TransferState::Queued,
-                local_path: local.to_owned(), remote_path: remote.clone(),
-                total_bytes: 0, transferred_bytes: 0, error: None, created_at: now, updated_at: now,
+                id,
+                bookmark_id: self.bookmark,
+                direction,
+                state: TransferState::Queued,
+                local_path: local.to_owned(),
+                remote_path: remote.clone(),
+                total_bytes: 0,
+                transferred_bytes: 0,
+                error: None,
+                created_at: now,
+                updated_at: now,
             };
-            self.register_active(id, Arc::new(TransferMetrics::new(0)), cancel.clone(), record);
+            self.register_active(
+                id,
+                Arc::new(TransferMetrics::new(0)),
+                cancel.clone(),
+                record,
+            );
         }
         QueuedFile {
-            manager: self, id, settled: false, direction, local: local.to_owned(), remote: remote.clone(), cancel,
+            manager: self,
+            id,
+            settled: false,
+            direction,
+            local: local.to_owned(),
+            remote: remote.clone(),
+            cancel,
         }
     }
 
@@ -275,10 +429,17 @@ impl TransferManager {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<TransferRecord> {
-        self.queue_download(local, remote, cancel).run(session, options, limiter).await
+        self.queue_download(local, remote, cancel)
+            .run(session, options, limiter)
+            .await
     }
 
-    pub fn queue_download(&self, local: &Path, remote: &RemotePath, cancel: CancellationToken) -> QueuedFile<'_> {
+    pub fn queue_download(
+        &self,
+        local: &Path,
+        remote: &RemotePath,
+        cancel: CancellationToken,
+    ) -> QueuedFile<'_> {
         self.queue_file(TransferDirection::Download, local, remote, cancel)
     }
 
@@ -294,12 +455,16 @@ impl TransferManager {
         cancel: CancellationToken,
     ) -> CoreResult<TransferRecord> {
         let limiter = limiter.or_else(|| Some(self.down.clone() as Arc<dyn RateLimiter>));
-        let verify = options.verify_checksum.or_else(|| self.limits().verify.then_some(ChecksumAlgo::Sha256));
+        let verify = options
+            .verify_checksum
+            .or_else(|| self.limits().verify.then_some(ChecksumAlgo::Sha256));
         let _permit = Arc::clone(&self.concurrency)
             .acquire_owned()
             .await
             .map_err(|_| CoreError::Cancelled)?;
-        if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
 
         let remote_entry = session.stat(remote).await?;
         let remote_size = remote_entry.metadata.size.unwrap_or(0);
@@ -333,7 +498,9 @@ impl TransferManager {
                     },
                 )
                 .await?;
-            if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
 
             match resolution {
                 ConflictResolution::Skip => {
@@ -373,7 +540,9 @@ impl TransferManager {
             part_path
         };
 
-        if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let record = TransferRecord {
             id,
             bookmark_id: self.bookmark,
@@ -390,14 +559,32 @@ impl TransferManager {
         self.register_active(id, Arc::clone(&metrics), cancel.clone(), record);
 
         let result = async {
-            if offset > 0 && !prefix_matches(
-                session, remote, &active_part, offset, &cancel, limiter.as_deref(),
-            ).await? {
+            if offset > 0
+                && !prefix_matches(
+                    session,
+                    remote,
+                    &active_part,
+                    offset,
+                    &cancel,
+                    limiter.as_deref(),
+                    Some(&remote_entry.metadata),
+                )
+                .await?
+            {
                 offset = 0;
             }
-            let transferred = offset + session
-                .download_to_file(remote, &active_part, offset, metrics.clone(), limiter, cancel.clone())
-                .await?;
+            let transferred = offset
+                + session
+                    .download_to_file_at(
+                        remote,
+                        &active_part,
+                        offset,
+                        metrics.clone(),
+                        limiter,
+                        cancel.clone(),
+                        &remote_entry.metadata,
+                    )
+                    .await?;
             if transferred != remote_size || std::fs::metadata(&active_part)?.len() != remote_size {
                 return Err(CoreError::Protocol(format!(
                     "incomplete download: expected {remote_size} bytes, transferred {transferred}"
@@ -412,15 +599,21 @@ impl TransferManager {
                     )));
                 }
             }
-            if options.preserve_timestamps && let Some(mtime) = remote_entry.metadata.mtime {
-                std::fs::File::options().write(true).open(&active_part)?.set_modified(mtime.into())?;
+            if options.preserve_timestamps
+                && let Some(mtime) = remote_entry.metadata.mtime
+            {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&active_part)?
+                    .set_modified(mtime.into())?;
             }
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
             std::fs::rename(&active_part, &target_local)?;
             Ok(transferred)
-        }.await;
+        }
+        .await;
         let transferred = self.track_result(id, &metrics, result)?;
 
         if options.preserve_permissions {
@@ -457,10 +650,17 @@ impl TransferManager {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<TransferRecord> {
-        self.queue_upload(local, remote, cancel).run(session, options, limiter).await
+        self.queue_upload(local, remote, cancel)
+            .run(session, options, limiter)
+            .await
     }
 
-    pub fn queue_upload(&self, local: &Path, remote: &RemotePath, cancel: CancellationToken) -> QueuedFile<'_> {
+    pub fn queue_upload(
+        &self,
+        local: &Path,
+        remote: &RemotePath,
+        cancel: CancellationToken,
+    ) -> QueuedFile<'_> {
         self.queue_file(TransferDirection::Upload, local, remote, cancel)
     }
 
@@ -476,12 +676,16 @@ impl TransferManager {
         cancel: CancellationToken,
     ) -> CoreResult<TransferRecord> {
         let limiter = limiter.or_else(|| Some(self.up.clone() as Arc<dyn RateLimiter>));
-        let verify = options.verify_checksum.or_else(|| self.limits().verify.then_some(ChecksumAlgo::Sha256));
+        let verify = options
+            .verify_checksum
+            .or_else(|| self.limits().verify.then_some(ChecksumAlgo::Sha256));
         let _permit = Arc::clone(&self.concurrency)
             .acquire_owned()
             .await
             .map_err(|_| CoreError::Cancelled)?;
-        if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
 
         let local_meta = std::fs::metadata(local)?;
         let local_size = local_meta.len();
@@ -514,7 +718,9 @@ impl TransferManager {
                     },
                 )
                 .await?;
-            if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
 
             match resolution {
                 ConflictResolution::Skip => {
@@ -535,11 +741,16 @@ impl TransferManager {
                     target_remote = unique_remote_path(session, &target_remote).await?;
                 }
                 ConflictResolution::Resume => {
-                    if remote_size < local_size && session.capabilities().contains(core_model::Capabilities::UPLOAD_RESUME) {
+                    if remote_size < local_size
+                        && session
+                            .capabilities()
+                            .contains(core_model::Capabilities::UPLOAD_RESUME)
+                    {
                         offset = remote_size;
                     } else if remote_size == local_size && {
                         let algo = options.verify_checksum.unwrap_or(ChecksumAlgo::Sha256);
-                        compute_local_checksum(local, algo)? == session.checksum(&target_remote, algo).await?
+                        compute_local_checksum(local, algo)?
+                            == session.checksum(&target_remote, algo).await?
                     } {
                         return Ok(self.finish_record(
                             id,
@@ -578,7 +789,9 @@ impl TransferManager {
             None
         };
 
-        if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let record = TransferRecord {
             id,
             bookmark_id: self.bookmark,
@@ -595,30 +808,44 @@ impl TransferManager {
         self.register_active(id, Arc::clone(&metrics), cancel.clone(), record);
 
         let result = async {
-            if offset > 0 && !prefix_matches(
-                session, &target_remote, local, offset, &cancel, limiter.as_deref(),
-            ).await? {
+            if offset > 0
+                && !prefix_matches(
+                    session,
+                    &target_remote,
+                    local,
+                    offset,
+                    &cancel,
+                    limiter.as_deref(),
+                    None,
+                )
+                .await?
+            {
                 offset = 0;
             }
-            let transferred = offset + session
-                .upload_from_file(local, &target_remote, offset, mode, metrics.clone(), limiter, cancel)
-                .await?;
+            let expected = verify
+                .map(|algo| compute_local_checksum(local, algo).map(|hash| (algo, hash)))
+                .transpose()?;
+            let transferred = offset
+                + session
+                    .upload_checked(
+                        local,
+                        &target_remote,
+                        offset,
+                        mode,
+                        metrics.clone(),
+                        limiter,
+                        cancel,
+                        expected,
+                    )
+                    .await?;
             if transferred != local_size {
                 return Err(CoreError::Protocol(format!(
                     "incomplete upload: expected {local_size} bytes, transferred {transferred}"
                 )));
             }
-            if let Some(algo) = verify {
-                let expected = compute_local_checksum(local, algo)?;
-                let actual = session.checksum(&target_remote, algo).await?;
-                if actual != expected {
-                    return Err(CoreError::Protocol(format!(
-                        "upload checksum mismatch ({algo:?}): expected {expected}, got {actual}"
-                    )));
-                }
-            }
             Ok(transferred)
-        }.await;
+        }
+        .await;
         let transferred = self.track_result(id, &metrics, result)?;
 
         if let Some(m) = mode {
@@ -645,106 +872,6 @@ impl TransferManager {
             None,
             now,
         ))
-    }
-
-    pub async fn download_dir(
-        &self,
-        session: &dyn ProtocolSession,
-        remote_dir: &RemotePath,
-        local_dir: &Path,
-        options: &TransferOptions,
-        limiter: Option<Arc<dyn RateLimiter>>,
-        cancel: CancellationToken,
-    ) -> CoreResult<Vec<TransferRecord>> {
-        if local_dir.is_symlink() {
-            return Err(CoreError::InvalidPath(local_dir.display().to_string()));
-        }
-        tokio::fs::create_dir_all(local_dir).await?;
-        let mut records = Vec::new();
-        let mut stack = vec![(remote_dir.clone(), local_dir.to_path_buf())];
-
-        while let Some((r_dir, l_dir)) = stack.pop() {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
-            let mut paths = Vec::new();
-            let mut names = std::collections::HashSet::new();
-            let mut rx = session.list_stream(&r_dir, 128).await?;
-            while let Some(batch) = rx.recv().await {
-                for entry in batch? {
-                    if Path::new(&entry.name).file_name().and_then(|n| n.to_str()) != Some(&entry.name)
-                        || !names.insert(entry.name.to_lowercase())
-                        || !names.insert(format!("{}.mysftp.part", entry.name.to_lowercase()))
-                    {
-                        return Err(CoreError::InvalidPath(entry.name));
-                    }
-                    let child = l_dir.join(&entry.name);
-                    if child.is_symlink() || part_file_path(&child).is_symlink() {
-                        return Err(CoreError::InvalidPath(child.display().to_string()));
-                    }
-                    if entry.is_dir_or_link_to_dir() {
-                        tokio::fs::create_dir_all(&child).await?;
-                        stack.push((entry.path, child));
-                    } else if entry.kind == FileKind::File || entry.kind == FileKind::Symlink {
-                        paths.push(self.queue_download(&child, &entry.path, cancel.clone()));
-                    }
-                }
-            }
-            let mut queue = paths.into_iter().peekable();
-            while queue.peek().is_some() {
-                if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
-                // Drain every started transfer, even when a sibling fails.
-                let jobs = queue.by_ref().take(self.limits().concurrency)
-                    .map(|job| job.run(session, options, limiter.clone()));
-                for result in futures::future::join_all(jobs).await { records.push(result?); }
-            }
-        }
-
-        Ok(records)
-    }
-
-    pub async fn upload_dir(
-        &self,
-        session: &dyn ProtocolSession,
-        local_dir: &Path,
-        remote_dir: &RemotePath,
-        options: &TransferOptions,
-        limiter: Option<Arc<dyn RateLimiter>>,
-        cancel: CancellationToken,
-    ) -> CoreResult<Vec<TransferRecord>> {
-        session.mkdir_all(remote_dir, None).await?;
-        let mut records = Vec::new();
-        let mut stack = vec![(local_dir.to_path_buf(), remote_dir.clone())];
-
-        while let Some((l_dir, r_dir)) = stack.pop() {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
-            let mut paths = Vec::new();
-            for item in std::fs::read_dir(&l_dir)? {
-                let item = item?;
-                let name = item.file_name().to_string_lossy().into_owned();
-                let l_path = item.path();
-                let r_path = r_dir.join(&name);
-                let ft = item.file_type()?;
-                if ft.is_dir() {
-                    session.mkdir_all(&r_path, None).await?;
-                    stack.push((l_path, r_path));
-                } else if ft.is_file() {
-                    paths.push(self.queue_upload(&l_path, &r_path, cancel.clone()));
-                }
-            }
-            let mut queue = paths.into_iter().peekable();
-            while queue.peek().is_some() {
-                if cancel.is_cancelled() { return Err(CoreError::Cancelled); }
-                // Drain every started transfer, even when a sibling fails.
-                let jobs = queue.by_ref().take(self.limits().concurrency)
-                    .map(|job| job.run(session, options, limiter.clone()));
-                for result in futures::future::join_all(jobs).await { records.push(result?); }
-            }
-        }
-
-        Ok(records)
     }
 
     async fn resolve_policy(
@@ -777,14 +904,24 @@ impl TransferManager {
         }
     }
 
-    fn track_result(&self, id: TransferId, metrics: &TransferMetrics, result: CoreResult<u64>) -> CoreResult<u64> {
+    fn track_result(
+        &self,
+        id: TransferId,
+        metrics: &TransferMetrics,
+        result: CoreResult<u64>,
+    ) -> CoreResult<u64> {
         result.inspect_err(|err| {
             let state = if matches!(err, CoreError::Cancelled) {
                 TransferState::Cancelled
             } else {
                 TransferState::Failed
             };
-            self.update_active_state(id, state, metrics.snapshot().bytes_transferred, Some(err.to_string()));
+            self.update_active_state(
+                id,
+                state,
+                metrics.snapshot().bytes_transferred,
+                Some(err.to_string()),
+            );
         })
     }
 
@@ -823,6 +960,10 @@ impl TransferManager {
                 item.metrics.set_bytes_transferred(transferred);
                 rec.state = state;
                 rec.transferred_bytes = transferred;
+                if rec.direction.is_directory() && state == TransferState::Completed {
+                    rec.total_bytes = transferred;
+                    item.metrics.set_total_bytes(transferred);
+                }
                 rec.error = error;
                 rec.updated_at = Utc::now();
                 rec.clone()
@@ -830,6 +971,16 @@ impl TransferManager {
         };
         if let (Some(store), Some(rec)) = (&self.store, updated_rec) {
             let _ = store.upsert_transfer(&rec);
+        }
+        // Retain failures independently until the user dismisses or retries them.
+        if matches!(state, TransferState::Completed | TransferState::Cancelled) {
+            let mut finished = self.finished.lock().unwrap();
+            finished.push_back(id);
+            if finished.len() > RECENT_RESULTS
+                && let Some(old) = finished.pop_front()
+            {
+                self.active.lock().unwrap().remove(&old);
+            }
         }
     }
 
@@ -876,6 +1027,7 @@ async fn prefix_matches(
     len: u64,
     cancel: &CancellationToken,
     limiter: Option<&dyn RateLimiter>,
+    metadata: Option<&core_model::FileMetadata>,
 ) -> CoreResult<bool> {
     use tokio::io::AsyncReadExt;
     let mut file = tokio::fs::File::open(local).await?;
@@ -888,7 +1040,7 @@ async fn prefix_matches(
         }
         let bytes = tokio::select! {
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-            result = session.read_range(remote, pos, n) => match result {
+            result = session.read_range_at(remote, pos, n, metadata) => match result {
                 Ok(bytes) => bytes,
                 Err(CoreError::Unsupported(_)) => return Ok(false),
                 Err(e) => return Err(e),
@@ -1033,7 +1185,12 @@ mod activity_tests {
         let root = TransferManager::new(3, None, handler.clone());
         let tab = root.for_connection("tab", handler);
         let held = tab.concurrency.try_acquire_many(2).unwrap();
-        let next = TransferLimits { concurrency: 1, upload_bps: 4096, download_bps: 8192, verify: true };
+        let next = TransferLimits {
+            concurrency: 1,
+            upload_bps: 4096,
+            download_bps: 8192,
+            verify: true,
+        };
         assert!(root.configure(next).is_err());
         assert_eq!(tab.up.bytes_per_sec(), None);
         drop(held);
@@ -1041,7 +1198,13 @@ mod activity_tests {
         assert_eq!(tab.limits(), next);
         assert_eq!(tab.concurrency.available_permits(), 1);
         assert_eq!(tab.down.bytes_per_sec(), Some(8192));
-        assert!(tab.configure(TransferLimits { concurrency: 0, ..next }).is_err());
+        assert!(
+            tab.configure(TransferLimits {
+                concurrency: 0,
+                ..next
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1050,7 +1213,9 @@ mod activity_tests {
         let store = Arc::new(AppStore::open_in_memory().unwrap());
         let root = TransferManager::new(4, Some(store.clone()), handler.clone());
         let id = Uuid::new_v4();
-        let a = root.for_connection("archive", handler.clone()).with_bookmark(Some(id));
+        let a = root
+            .for_connection("archive", handler.clone())
+            .with_bookmark(Some(id));
         let b = root.for_connection("backup", handler);
         let register = |manager: &TransferManager| {
             let cancel = CancellationToken::new();
@@ -1081,11 +1246,14 @@ mod activity_tests {
         drop(a);
         assert_eq!(root.activity(0).len(), 2);
         assert!(root.retire_interrupted(first).is_err());
-        assert_eq!(store.get_transfer(first).unwrap().unwrap().bookmark_id, Some(id));
-        root.pause(first,true);
+        assert_eq!(
+            store.get_transfer(first).unwrap().unwrap().bookmark_id,
+            Some(id)
+        );
+        root.pause(first, true);
         assert_eq!(root.snapshot(first).unwrap().0, TransferState::Paused);
         assert!(!root.snapshot(second).unwrap().1.paused);
-        root.pause(first,false);
+        root.pause(first, false);
         assert!(root.cancel(first));
         assert!(left.is_cancelled());
         assert!(!right.is_cancelled());

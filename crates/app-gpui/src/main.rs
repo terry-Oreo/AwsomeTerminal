@@ -91,6 +91,7 @@ fn main() -> anyhow::Result<()> {
         .run(move |cx| {
             let mut preferences = Preferences::load();
             preferences.language.activate();
+            preferences.install_global_hotkey();
             terminal::install_menu(cx);
             #[cfg(target_os = "macos")]
             install_app_icon();

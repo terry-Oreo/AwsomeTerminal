@@ -31,7 +31,13 @@ pub fn detect_local_editors() -> Vec<LocalEditor> {
             Some("code"),
             true,
         ),
-        ("cursor", "Cursor", "/Applications/Cursor.app", Some("cursor"), true),
+        (
+            "cursor",
+            "Cursor",
+            "/Applications/Cursor.app",
+            Some("cursor"),
+            true,
+        ),
         (
             "sublime",
             "Sublime Text",
@@ -123,14 +129,17 @@ pub fn open_path_in_editor(editor: &LocalEditor, path: &Path) -> CoreResult<()> 
         if cli == "open" {
             let status = Command::new("/usr/bin/open").arg(path).status()?;
             if !status.success() {
-                return Err(CoreError::Other(format!("open failed with status {status}")));
+                return Err(CoreError::Other(format!(
+                    "open failed with status {status}"
+                )));
             }
             return Ok(());
         }
 
-        Command::new(cli).arg(path).spawn().map_err(|e| {
-            CoreError::Other(format!("failed to launch `{cli}`: {e}"))
-        })?;
+        Command::new(cli)
+            .arg(path)
+            .spawn()
+            .map_err(|e| CoreError::Other(format!("failed to launch `{cli}`: {e}")))?;
         return Ok(());
     }
 

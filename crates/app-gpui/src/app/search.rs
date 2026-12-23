@@ -127,18 +127,17 @@ impl MySftpApp {
             .gap(px(10.))
             .rounded(px(8.))
             .bg(theme::bg_elevated())
-            .child(tf!(
-                "找到 {count} 项 · 点击打开所在目录",
-                "{count} results · Click to open folder"
-            ))
-            .child(rows.h(px(320.)).w_full())
-            .child(small_btn(
+            .child(modal_header(
+                tf!(
+                    "找到 {count} 项 · 点击打开所在目录",
+                    "{count} results · Click to open folder"
+                ),
                 "search-close",
-                tr("关闭"),
                 cx.listener(|s, _, _, cx| {
                     s.modal = None;
                     cx.notify();
                 }),
             ))
+            .child(rows.h(px(320.)).w_full())
     }
 }

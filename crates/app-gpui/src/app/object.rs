@@ -117,7 +117,7 @@ impl Object {
                 .when_some(self.error.clone(), |d, msg| {
                     d.child(div().text_color(theme::accent_red()).child(msg))
                 }),
-            tr("关闭"),
+            tr("取消"),
             tr("应用"),
             cx.listener(|s, _, _, cx| {
                 s.modal = None;

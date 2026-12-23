@@ -33,7 +33,7 @@ impl Render for Label {
             .rounded(px(6.))
             .shadow_md()
             .border_1()
-            .border_color(theme::border_strong())
+            .border_color(theme::border())
             .bg(theme::bg_elevated())
             .text_size(px(12.))
             .text_color(theme::text_primary())
@@ -156,17 +156,11 @@ fn take<T>(list: &mut Vec<T>, selected: &mut usize, index: usize) -> Option<T> {
     Some(item)
 }
 
-fn adjacent_tab(ks: &gpui::Keystroke, selected: usize, count: usize) -> Option<usize> {
-    let m = ks.modifiers;
-    if !m.platform || m.alt || m.control || selected >= count {
+fn adjacent_tab(next: bool, selected: usize, count: usize) -> Option<usize> {
+    if selected >= count {
         return None;
     }
-    // macOS GPUI folds Shift into punctuation, reporting Cmd+{ or Cmd+}.
-    match (ks.key.as_str(), m.shift) {
-        ("[", true) | ("{", _) => Some(if selected == 0 { count - 1 } else { selected - 1 }),
-        ("]", true) | ("}", _) => Some((selected + 1) % count),
-        _ => None,
-    }
+    Some((selected + if next { 1 } else { count - 1 }) % count)
 }
 
 impl Workspace {
@@ -178,20 +172,13 @@ impl Workspace {
         }
     }
 
-    pub(super) fn cycle_tab(
-        &mut self,
-        ks: &gpui::Keystroke,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn cycle_tab(&mut self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
         let (selected, count) = self.visible_tab_selection();
-        let Some(next) = adjacent_tab(ks, selected, count) else {
-            return false;
-        };
-        if next != selected {
+        if let Some(next) = adjacent_tab(forward, selected, count)
+            && next != selected
+        {
             self.action(Action::Select(next), w, cx);
         }
-        true
     }
 
     fn tab_id(&self, i: usize) -> Option<TabId> {
@@ -481,7 +468,7 @@ impl Workspace {
             .flex()
             .items_center()
             .min_w_0()
-            .gap(px(4.))
+            .gap(px(2.))
             .overflow_x_scroll();
         let (selected, count) = self.visible_tab_selection();
         for i in 0..count {
@@ -502,40 +489,55 @@ impl Workspace {
             } else {
                 theme::text_muted()
             };
+            let icon = if self.show_files {
+                Some(Icon::Folder)
+            } else {
+                let tab = &self.tabs[i];
+                let pane = &tab.panes[tab.active];
+                if pane.exited {
+                    None
+                } else if pane.active_remote().is_some() {
+                    Some(Icon::Server)
+                } else {
+                    Some(Icon::Terminal)
+                }
+            };
             let mut tab = div()
                 .id(("tab", i))
+                .group("workspace-tab")
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(7.))
                 .pl(px(10.))
-                .pr(px(4.))
-                .h(px(27.))
-                .rounded(px(6.))
+                .pr(px(5.))
+                .h(px(28.))
+                .rounded(px(7.))
                 .cursor_pointer()
                 .border_1()
                 .border_color(gpui::transparent_black())
-                .when(active, |d| {
-                    d.bg(theme::bg_selected())
-                        .border_color(theme::border_glow())
+                .when(active, |d| d.bg(theme::bg_active()))
+                .when(!active, |d| d.hover(|d| d.bg(theme::bg_hover())))
+                .when_some(icon, |d, icon| d.child(icon.view(15.).text_color(color)))
+                .when(icon.is_none(), |d| d.child(theme::dot(false)))
+                .when(count > 1, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text_muted())
+                            .child((i + 1).to_string()),
+                    )
                 })
-                .hover(|d| d.bg(theme::bg_hover()))
-                .when(self.show_files, |d| {
-                    d.child(Icon::Folder.view(14.).text_color(color))
-                })
-                .when(!self.show_files, |d| {
-                    d.child(theme::dot(!self.tabs[i].panes[self.tabs[i].active].exited))
-                })
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(color)
-                        .child((i + 1).to_string()),
-                )
+                .tooltip(hint(format!(
+                    "{}\n{}",
+                    title,
+                    tr("双击改名，右键查看更多操作")
+                )))
                 .child(
                     div()
                         .max_w(px(150.))
                         .truncate()
+                        .when(active, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                         .text_color(if active {
                             theme::text_primary()
                         } else {
@@ -543,7 +545,6 @@ impl Workspace {
                         })
                         .child(title),
                 )
-                .tooltip(hint(tr("双击改名，右键查看更多操作")))
                 .on_click(cx.listener(move |s, e: &gpui::ClickEvent, w, cx| {
                     if e.click_count() == 2 {
                         s.begin_rename(i, w, cx);
@@ -582,6 +583,7 @@ impl Workspace {
                     } else {
                         reorder(&mut s.tabs, &mut s.active, from, i);
                     }
+                    s.global_search = None;
                     s.tool = None;
                     s.hits.clear();
                     s.checkpoint(w);
@@ -593,7 +595,7 @@ impl Workspace {
                 if grants.next().is_some() {
                     tab = tab.child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(11.))
                             .text_color(if writable {
                                 theme::accent_amber()
                             } else {
@@ -606,15 +608,25 @@ impl Workspace {
             strip = strip.child(
                 tab.child(
                     div()
-                        .id(("close-tab", i)).group("close-tab")
+                        .id(("close-tab", i))
+                        .group("close-tab")
                         .size(px(19.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded(px(5.))
-                        .hover(|d| d.bg(theme::tint(theme::accent_red(), 0.22)))
+                        .when(!active, |d| {
+                            d.opacity(0.)
+                                .group_hover("workspace-tab", |d| d.opacity(1.))
+                        })
+                        .hover(|d| d.bg(theme::tint(theme::text_primary(), 0.1)))
                         .tooltip(hint(tr("关闭标签")))
-                        .child(Icon::Close.view(13.).group_hover("close-tab", |i| i.text_color(theme::accent_red())))
+                        .child(
+                            Icon::Close
+                                .view(13.)
+                                .text_color(theme::text_muted())
+                                .group_hover("close-tab", |i| i.text_color(theme::text_primary())),
+                        )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, _, w, cx| {
@@ -646,7 +658,7 @@ impl Workspace {
             .p(px(5.))
             .bg(theme::bg_elevated())
             .border_1()
-            .border_color(theme::border_strong())
+            .border_color(theme::border())
             .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                 s.tab_menu = None;
                 cx.notify();
@@ -694,7 +706,12 @@ mod tests {
     #[test]
     fn bracket_shortcuts_cycle_tabs_without_stealing_pane_keys() {
         let target = |key: &'static str, index, count| {
-            adjacent_tab(&gpui::Keystroke::parse(key).unwrap(), index, count)
+            let Action::CycleTab(next) =
+                Shortcuts::default().action(&gpui::Keystroke::parse(key).unwrap(), true)?
+            else {
+                return None;
+            };
+            adjacent_tab(next, index, count)
         };
         for key in ["cmd-shift-[", "cmd-{"] {
             assert_eq!(target(key, 2, 4), Some(1));

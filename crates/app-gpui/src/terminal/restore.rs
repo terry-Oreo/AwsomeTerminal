@@ -3,6 +3,8 @@ use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Snapshot {
+    #[serde(skip)]
+    named: bool,
     tabs: Vec<SavedTab>,
     active: usize,
     width: f32,
@@ -17,6 +19,8 @@ struct SavedTab {
     name: Option<String>,
     layout: Layout,
     profile: usize,
+    #[serde(default)]
+    profile_name: Option<String>,
     active: usize,
     panes: Vec<SavedPane>,
 }
@@ -37,12 +41,18 @@ pub(crate) struct Remote {
     pub nickname: String,
     #[serde(default)]
     pub proxy_jump: Option<String>,
+    #[serde(default)]
+    pub tmux: Option<String>,
+    #[serde(default)]
+    pub key_only: bool,
 }
 
 impl Remote {
     pub fn from_profile(p: &core_model::SftpProfile) -> Self {
         Self {
             id: p.id,
+            tmux: None,
+            key_only: p.ssh_key_only(),
             host: p.host.clone(),
             username: p.username.clone(),
             port: p.port,
@@ -68,6 +78,9 @@ impl Remote {
                 p.nickname = self.nickname.clone();
                 p
             });
+        if self.key_only {
+            profile.set_ssh_key_only(true);
+        }
         if self.proxy_jump.is_some() {
             profile.proxy_jump.clone_from(&self.proxy_jump);
         }
@@ -93,12 +106,26 @@ thread_local! {
 }
 
 impl Snapshot {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         !self.tabs.is_empty()
             && self
                 .tabs
                 .iter()
                 .all(|t| t.layout.valid(t.panes.len()) && t.active < t.panes.len())
+    }
+
+    pub(super) fn as_template(&mut self) {
+        self.named = true;
+        for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            pane.id = Uuid::nil();
+        }
+    }
+
+    pub(super) fn targets(&self) -> impl Iterator<Item = &Remote> {
+        self.tabs
+            .iter()
+            .flat_map(|t| &t.panes)
+            .filter_map(|p| p.remote.as_ref())
     }
 
     pub(crate) fn bounds(&self) -> Bounds<Pixels> {
@@ -146,12 +173,10 @@ pub(super) fn forget_window(id: gpui::WindowId) {
 }
 
 impl Workspace {
-    pub(super) fn checkpoint(&mut self, w: &Window) {
-        if !self.prefs.restore {
-            return;
-        }
+    pub(super) fn capture_layout(&self, w: &Window) -> Snapshot {
         let b = w.window_bounds().get_bounds();
-        let data = Snapshot {
+        Snapshot {
+            named: false,
             width: b.size.width.into(),
             height: b.size.height.into(),
             x: b.origin.x.into(),
@@ -165,28 +190,82 @@ impl Workspace {
                     layout: tab.layout.clone(),
                     active: tab.active,
                     profile: tab.profile,
+                    profile_name: self.prefs.profiles.get(tab.profile).map(|p| p.name.clone()),
                     panes: tab
                         .panes
                         .iter()
                         .map(|p| SavedPane {
                             id: p.session.id,
-                            cwd: p.shell.cwd.clone(),
+                            cwd: if p.remote.is_some() {
+                                p.active_remote_cwd().cloned()
+                            } else {
+                                p.shell.cwd.clone()
+                            },
                             remote: p.remote.clone(),
                         })
                         .collect(),
                 })
                 .collect(),
-        };
+        }
+    }
+
+    pub(super) fn checkpoint(&mut self, w: &Window) {
+        if !self.prefs.restore {
+            return;
+        }
+        let data = self.capture_layout(w);
         if let Err(e) = save_window(self.main_window.window_id(), data) {
             self.error = Some(tf!("布局保存失败 · {e}", "Could not save layout · {e}"))
         }
     }
+    // A named layout is reusable. Never attach to an existing PTY or copy its grants.
+    fn reopen_pane(
+        &mut self,
+        pane: &SavedPane,
+        named: bool,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<Pane> {
+        if !named {
+            return self.open_pane(&Action::Tab, Some(pane), cx);
+        }
+        let action = if let Some(remote) = &pane.remote {
+            let bridge = self
+                .backend(cx)
+                .ok_or_else(|| std::io::Error::other("SSH backend unavailable"))?;
+            let profile = remote.profile(&bridge);
+            let cwd = pane.cwd.clone().filter(|p| p.is_absolute());
+            let args = if let Some(name) = &remote.tmux {
+                super::operations::tmux_args(&profile, name)?
+            } else {
+                proto_sftp::ssh_config::terminal_args(
+                    &profile,
+                    cwd.as_deref().and_then(|p| p.to_str()),
+                )
+            };
+            Action::Ssh(args, Arc::new(profile), cwd, remote.tmux.clone())
+        } else {
+            Action::Restart(pane.cwd.clone().filter(|d| d.is_dir()))
+        };
+        self.open_pane(&action, None, cx)
+    }
+
     pub(super) fn restore_tabs(&mut self, saved: Snapshot, cx: &mut Context<Self>) {
         let mut restarted = 0;
-        for tab in saved.tabs {
+        for mut tab in saved.tabs {
+            if saved.named
+                && let Some(name) = &tab.profile_name
+                && let Some(index) = self.prefs.profiles.iter().position(|p| &p.name == name)
+            {
+                tab.profile = index;
+            }
+            self.prefs.selected = if tab.profile < self.prefs.profiles.len() {
+                tab.profile
+            } else {
+                0
+            };
             let mut panes = Vec::new();
             for pane in &tab.panes {
-                let restored = self.open_pane(&Action::Tab, Some(pane), cx).or_else(|_| {
+                let restored = self.reopen_pane(pane, saved.named, cx).or_else(|_| {
                     restarted += 1;
                     let cwd = pane
                         .cwd
@@ -212,11 +291,7 @@ impl Workspace {
             };
             self.tabs.push(Tab {
                 name: tab.name,
-                profile: if tab.profile < self.prefs.profiles.len() {
-                    tab.profile
-                } else {
-                    0
-                },
+                profile: self.prefs.selected,
                 layout,
                 active: tab.active.min(panes.len() - 1),
                 panes,

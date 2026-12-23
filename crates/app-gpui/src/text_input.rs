@@ -5,12 +5,15 @@ use gpui::{
     ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+use std::ops::Range;
+
 type TextInputCallback = Box<dyn Fn(&str, &mut Window, &mut Context<TextInput>)>;
 
 pub struct TextInput {
     focus_handle: FocusHandle,
     value: String,
     cursor: usize,
+    composition: Option<String>,
     placeholder: SharedString,
     masked: bool,
     address: bool,
@@ -27,6 +30,7 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             value: String::new(),
             cursor: 0,
+            composition: None,
             placeholder: placeholder.into(),
             masked: false,
             address: false,
@@ -36,6 +40,16 @@ impl TextInput {
             on_submit: None,
             on_change: None,
         }
+    }
+
+    /// Accept committed text and composition events from the system input method.
+    pub fn native_input(mut self) -> Self {
+        self.composition = Some(String::new());
+        self
+    }
+
+    pub fn composing(&self) -> bool {
+        self.composition.as_deref().is_some_and(|s| !s.is_empty())
     }
 
     pub fn address(mut self) -> Self {
@@ -51,7 +65,26 @@ impl TextInput {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.value.clear();
         self.cursor = 0;
+        if let Some(marked) = &mut self.composition {
+            marked.clear();
+        }
         self.selected_all = false;
+        cx.notify();
+    }
+
+    pub fn focus_and_select(
+        &mut self,
+        value: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(value) = value {
+            self.clear(cx);
+            self.value.push_str(value);
+        }
+        self.cursor = self.value.len();
+        self.selected_all = true;
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -101,17 +134,6 @@ impl TextInput {
         cx.notify();
     }
 
-    fn materialize_connected(&mut self, select_all: bool) {
-        if self.address
-            && self.value.is_empty()
-            && let Some(uri) = self.connected.clone()
-        {
-            self.value = uri;
-            self.cursor = self.value.len();
-            self.selected_all = select_all;
-        }
-    }
-
     fn copy_text(&self) -> Option<String> {
         if self.masked {
             return None;
@@ -125,11 +147,13 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.composing() {
+            return;
+        }
         let ks = &event.keystroke;
         if ks.modifiers.platform || ks.modifiers.control {
             match ks.key.as_str() {
                 "a" => {
-                    self.materialize_connected(true);
                     self.selected_all = true;
                     cx.notify();
                     return;
@@ -162,7 +186,6 @@ impl TextInput {
                 return;
             }
             "backspace" => {
-                self.materialize_connected(false);
                 if self.selected_all {
                     self.value.clear();
                     self.cursor = 0;
@@ -180,7 +203,6 @@ impl TextInput {
                 return;
             }
             "delete" => {
-                self.materialize_connected(false);
                 if self.selected_all {
                     self.value.clear();
                     self.cursor = 0;
@@ -197,7 +219,6 @@ impl TextInput {
                 return;
             }
             "left" => {
-                self.materialize_connected(false);
                 self.selected_all = false;
                 if self.cursor > 0 {
                     self.cursor = prev_char_boundary(&self.value, self.cursor);
@@ -206,7 +227,6 @@ impl TextInput {
                 return;
             }
             "right" => {
-                self.materialize_connected(false);
                 self.selected_all = false;
                 if self.cursor < self.value.len() {
                     self.cursor = next_char_boundary(&self.value, self.cursor);
@@ -215,14 +235,12 @@ impl TextInput {
                 return;
             }
             "home" => {
-                self.materialize_connected(false);
                 self.selected_all = false;
                 self.cursor = 0;
                 cx.notify();
                 return;
             }
             "end" => {
-                self.materialize_connected(false);
                 self.selected_all = false;
                 self.cursor = self.value.len();
                 cx.notify();
@@ -231,7 +249,7 @@ impl TextInput {
             _ => {}
         }
 
-        if !ks.modifiers.platform && !ks.modifiers.control {
+        if self.composition.is_none() && !ks.modifiers.platform && !ks.modifiers.control {
             if let Some(ch) = &ks.key_char
                 && !ch.chars().any(|c| c.is_control())
             {
@@ -252,6 +270,96 @@ impl TextInput {
     }
 }
 
+// Only marked text is exposed to the platform. Committed text is inserted
+// through the same selection/caret path used by paste.
+impl gpui::EntityInputHandler for TextInput {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let units: Vec<_> = self.composition.as_ref()?.encode_utf16().collect();
+        let text = String::from_utf16(units.get(range.clone())?).ok()?;
+        *actual = Some(range);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        let end = self.composition.as_ref()?.encode_utf16().count();
+        Some(gpui::UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.composing().then(|| {
+            0..self
+                .composition
+                .as_deref()
+                .unwrap_or_default()
+                .encode_utf16()
+                .count()
+        })
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.composition = Some(String::new());
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.unmark_text(w, cx);
+        if !text.is_empty() && !text.chars().any(char::is_control) {
+            self.insert_str(text, w, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composition = Some(text.replace(char::is_control, ""));
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Focusable for TextInput {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
@@ -261,8 +369,23 @@ impl Focusable for TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        let display_text = if self.value.is_empty() {
-            self.connected.clone()
+        let display_text = if self.composing() {
+            let mut text = if self.selected_all {
+                String::new()
+            } else {
+                self.value.clone()
+            };
+            text.insert_str(
+                if self.selected_all { 0 } else { self.cursor },
+                self.composition.as_deref().unwrap_or_default(),
+            );
+            Some(text)
+        } else if self.value.is_empty() {
+            if focused {
+                None
+            } else {
+                self.connected.clone()
+            }
         } else if self.masked {
             Some("•".repeat(self.value.chars().count()))
         } else {
@@ -270,7 +393,9 @@ impl Render for TextInput {
         };
 
         let address = display_text.as_deref().unwrap_or_default();
-        let (tag, color) = if address.starts_with("s3:") || address.starts_with("s3+") {
+        let (tag, color) = if self.address && crate::browser_state::is_path_address(address) {
+            (crate::i18n::tr("路径"), theme::accent_cyan())
+        } else if address.starts_with("s3:") || address.starts_with("s3+") {
             ("S3", theme::accent_cyan())
         } else if address.starts_with("ftp:") {
             ("FTP", theme::accent_amber())
@@ -286,24 +411,30 @@ impl Render for TextInput {
         let placeholder = display_text.is_none();
         let text = display_text.unwrap_or_else(|| crate::i18n::tr(&self.placeholder).to_owned());
         let text = text.replace(['\r', '\n'], " ");
-        let selected = focused && self.selected_all && !self.value.is_empty();
-        let caret = if self.masked {
+        let selected = focused && self.selected_all && !self.value.is_empty() && !self.composing();
+        let caret = if self.composing() {
+            (if self.selected_all { 0 } else { self.cursor })
+                + self.composition.as_deref().unwrap_or_default().len()
+        } else if self.masked {
             self.value[..self.cursor].chars().count() * '•'.len_utf8()
         } else {
             self.cursor
         };
         let entity = cx.entity();
-        let font_size = if self.address { px(12.) } else { px(13.) };
+        let font_size = px(13.);
         div()
             .id(("text-input", cx.entity_id()))
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    window.focus(&this.focus_handle, cx);
-                    if this.address && this.value.is_empty() && this.connected.is_some() {
-                        this.materialize_connected(true);
+                    if !this.focus_handle.is_focused(window)
+                        && this.value.is_empty()
+                        && let Some(uri) = this.connected.clone()
+                    {
+                        this.focus_and_select(Some(&uri), window, cx);
                     } else {
+                        window.focus(&this.focus_handle, cx);
                         this.selected_all = false;
                         if let Some((line, left)) = &this.layout {
                             let index = line.closest_index_for_x(event.position.x - *left);
@@ -332,7 +463,7 @@ impl Render for TextInput {
             .border_color(if focused {
                 theme::accent_cyan()
             } else {
-                theme::border_strong()
+                theme::border()
             })
             .when(!focused, |d| {
                 d.hover(|s| s.border_color(theme::border_glow()))
@@ -341,20 +472,20 @@ impl Render for TextInput {
             .cursor_text()
             .overflow_hidden()
             .when(self.address, |d| {
-                d.font_family(theme::mono_font())
-                    .text_size(px(12.))
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(color)
-                            .bg(theme::bg_elevated())
-                            .px(px(5.))
-                            .rounded(px(4.))
-                            .child(tag),
-                    )
+                d.font_family(theme::mono_font()).text_size(font_size)
+            })
+            .when(self.address && !placeholder, |d| {
+                d.gap(px(8.)).child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(color)
+                        .bg(theme::bg_elevated())
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .child(tag),
+                )
             })
             .child(
                 div().flex_1().min_w_0().h_full().overflow_hidden().child(
@@ -370,7 +501,16 @@ impl Render for TextInput {
                                 font_size,
                             }
                             .paint(bounds, w, cx);
-                            entity.update(cx, |input, _| input.layout = Some(layout));
+                            entity.update(cx, |input, cx| {
+                                input.layout = Some(layout);
+                                if focused && input.composition.is_some() {
+                                    w.handle_input(
+                                        &input.focus_handle,
+                                        gpui::ElementInputHandler::new(bounds, cx.entity()),
+                                        cx,
+                                    );
+                                }
+                            });
                         },
                     )
                     .size_full(),

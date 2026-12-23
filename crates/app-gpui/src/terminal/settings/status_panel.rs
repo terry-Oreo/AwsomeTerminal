@@ -14,20 +14,16 @@ fn choice(
         .items_center()
         .justify_center()
         .gap(px(8.))
-        .text_size(px(12.))
+        .text_size(px(13.))
         .h(px(32.))
         .cursor_pointer()
         .rounded(px(7.))
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::bg_surface())
+        .bg(theme::bg_base())
         .text_color(theme::text_secondary())
         .when(active, |d| {
-            d.bg(theme::bg_selected())
-                .border_color(theme::border_glow())
-                .text_color(theme::accent_cyan())
+            d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
         })
-        .hover(|d| d.border_color(theme::accent_cyan()))
+        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_primary()))
         .active(|d| d.opacity(0.8))
         .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
@@ -64,7 +60,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(11.))
+                .text_size(px(12.))
                 .text_color(theme::text_primary())
                 .child(div().text_color(accent).child("CPU"))
                 .child("42%")
@@ -135,6 +131,7 @@ impl Workspace {
                     let active = bar.shows(item);
                     row = row.child(
                         choice(tr(label), false, move |b| b.toggle(item), cx)
+                            .bg(theme::bg_surface())
                             .when(active, |d| d.text_color(theme::text_primary()))
                             .h(px(36.))
                             .justify_between()
@@ -152,7 +149,9 @@ impl Workspace {
                                         d.bg(theme::accent_cyan())
                                             .border_color(theme::accent_cyan())
                                             .child(
-                                                Icon::Check.view(13.).text_color(theme::bg_base()),
+                                                Icon::Check
+                                                    .view(13.)
+                                                    .text_color(theme::on_accent()),
                                             )
                                     }),
                             ),

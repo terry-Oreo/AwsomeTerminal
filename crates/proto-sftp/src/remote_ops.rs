@@ -63,7 +63,10 @@ pub async fn stat_entry(
     let attrs = if follow_links {
         raw.stat(path.as_str()).await.map_err(map_sftp_error)?.attrs
     } else {
-        raw.lstat(path.as_str()).await.map_err(map_sftp_error)?.attrs
+        raw.lstat(path.as_str())
+            .await
+            .map_err(map_sftp_error)?
+            .attrs
     };
     let kind = file_type_to_kind(attrs.file_type());
     let (symlink_target, resolved_kind) = if kind == FileKind::Symlink {
@@ -130,11 +133,7 @@ pub async fn mkdir_all_remote(
             Ok(_) => {}
             Err(e) => {
                 // Race-safe: check if another concurrent task created it
-                if raw
-                    .stat(dir.as_str())
-                    .await
-                    .is_ok_and(|a| a.attrs.is_dir())
-                {
+                if raw.stat(dir.as_str()).await.is_ok_and(|a| a.attrs.is_dir()) {
                     continue;
                 }
                 return Err(map_sftp_error(e));
@@ -157,7 +156,11 @@ pub async fn remove_recursive_sftp(raw: &RawSftpSession, root: &RemotePath) -> C
 
     while let Some(dir) = dirs_to_visit.pop() {
         dirs_post_order.push(dir.clone());
-        let handle = raw.opendir(dir.as_str()).await.map_err(map_sftp_error)?.handle;
+        let handle = raw
+            .opendir(dir.as_str())
+            .await
+            .map_err(map_sftp_error)?
+            .handle;
         loop {
             match raw.readdir(handle.clone()).await {
                 Ok(name) => {
@@ -229,7 +232,11 @@ pub async fn chmod_sftp(
         }
 
         if is_dir {
-            let handle = raw.opendir(path.as_str()).await.map_err(map_sftp_error)?.handle;
+            let handle = raw
+                .opendir(path.as_str())
+                .await
+                .map_err(map_sftp_error)?
+                .handle;
             loop {
                 match raw.readdir(handle.clone()).await {
                     Ok(name) => {
@@ -256,7 +263,10 @@ pub async fn chmod_sftp(
     Ok(())
 }
 
-pub async fn quota_df_fallback(conn: &SshConnection, path: &RemotePath) -> CoreResult<Option<QuotaInfo>> {
+pub async fn quota_df_fallback(
+    conn: &SshConnection,
+    path: &RemotePath,
+) -> CoreResult<Option<QuotaInfo>> {
     let cmd = format!("df -Pk {}", path.shell_quote());
     let out = conn.exec_command(&cmd).await?;
     if out.exit_code != Some(0) {
@@ -304,12 +314,12 @@ pub async fn compress_exec(
     format: ArchiveFormat,
 ) -> CoreResult<()> {
     if sources.is_empty() {
-        return Err(CoreError::InvalidPath("no sources given to compress".into()));
+        return Err(CoreError::InvalidPath(
+            "no sources given to compress".into(),
+        ));
     }
 
-    let first_parent = sources[0]
-        .parent()
-        .unwrap_or_else(RemotePath::root);
+    let first_parent = sources[0].parent().unwrap_or_else(RemotePath::root);
 
     let mut rel_items = Vec::with_capacity(sources.len());
     for s in sources {
@@ -411,10 +421,14 @@ pub async fn checksum_exec(
     let q = path.shell_quote();
     let cmd = match algo {
         ChecksumAlgo::Sha256 => {
-            format!("if command -v sha256sum >/dev/null 2>&1; then sha256sum {q}; else shasum -a 256 {q}; fi")
+            format!(
+                "if command -v sha256sum >/dev/null 2>&1; then sha256sum {q}; else shasum -a 256 {q}; fi"
+            )
         }
         ChecksumAlgo::Sha1 => {
-            format!("if command -v sha1sum >/dev/null 2>&1; then sha1sum {q}; else shasum -a 1 {q}; fi")
+            format!(
+                "if command -v sha1sum >/dev/null 2>&1; then sha1sum {q}; else shasum -a 1 {q}; fi"
+            )
         }
         ChecksumAlgo::Md5 => {
             format!("if command -v md5sum >/dev/null 2>&1; then md5sum {q}; else md5 -q {q}; fi")
@@ -445,7 +459,11 @@ pub async fn find_sftp_walk(
                 continue;
             }
         }
-        let handle = raw.opendir(dir.as_str()).await.map_err(map_sftp_error)?.handle;
+        let handle = raw
+            .opendir(dir.as_str())
+            .await
+            .map_err(map_sftp_error)?
+            .handle;
         loop {
             match raw.readdir(handle.clone()).await {
                 Ok(name) => {

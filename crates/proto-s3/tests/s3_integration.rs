@@ -51,6 +51,9 @@ struct MockState {
     buckets: BTreeMap<String, BTreeMap<String, MockObject>>,
     multiparts: HashMap<String, (String, String, BTreeMap<u32, (Vec<u8>, String)>)>,
     fail_second_part: bool,
+    replace_on_get: Option<(usize, MockObject)>,
+    get_conditions: Vec<Option<String>>,
+    omit_head_etag: bool,
     next_upload_id: u64,
     requests_log: Vec<(String, String)>,
 }
@@ -72,6 +75,9 @@ impl MockState {
             buckets,
             multiparts: HashMap::new(),
             fail_second_part: false,
+            replace_on_get: None,
+            get_conditions: Vec::new(),
+            omit_head_etag: false,
             next_upload_id: 1,
             requests_log: Vec::new(),
         }
@@ -144,7 +150,8 @@ impl MockS3Server {
 
 async fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std::io::Result<()> {
     loop {
-        let Some((method, raw_target, headers, body)) = read_http_request(&mut stream).await? else {
+        let Some((method, raw_target, headers, body)) = read_http_request(&mut stream).await?
+        else {
             break;
         };
         let resp = process_request(&state, &method, &raw_target, &headers, &body);
@@ -242,7 +249,8 @@ fn process_request(
     let host_only = host_hdr.split(':').next().unwrap_or(host_hdr);
 
     // Detect Virtual-Hosted-Style vs Path-Style
-    let (vhost_bucket, bucket_opt, key_opt) = if let Some(b) = host_only.strip_suffix(".127.0.0.1") {
+    let (vhost_bucket, bucket_opt, key_opt) = if let Some(b) = host_only.strip_suffix(".127.0.0.1")
+    {
         let k = raw_path.trim_start_matches('/');
         let k_dec = (!k.is_empty()).then(|| pct_decode(k));
         (Some(b.to_string()), Some(b.to_string()), k_dec)
@@ -259,10 +267,19 @@ fn process_request(
     };
 
     let mut st = state.lock().unwrap();
-    st.requests_log.push((method.to_string(), raw_target.to_string()));
+    st.requests_log
+        .push((method.to_string(), raw_target.to_string()));
 
     // Verify Authentication according to server mode
-    if let Some(err_resp) = verify_auth(&st, method, raw_path, &query_params, headers, body, vhost_bucket.as_deref()) {
+    if let Some(err_resp) = verify_auth(
+        &st,
+        method,
+        raw_path,
+        &query_params,
+        headers,
+        body,
+        vhost_bucket.as_deref(),
+    ) {
         return err_resp;
     }
 
@@ -298,7 +315,12 @@ fn process_request(
     if key_opt.is_none() {
         if has_q("delete") && method == "POST" {
             if st.mode == MockServerMode::LegacyV2 {
-                return xml_error(501, "NotImplemented", "Batch delete unsupported on legacy S3", None);
+                return xml_error(
+                    501,
+                    "NotImplemented",
+                    "Batch delete unsupported on legacy S3",
+                    None,
+                );
             }
             let expected_md5 = md5_base64(body);
             let got_md5 = headers
@@ -320,8 +342,7 @@ fn process_request(
                 200,
                 "OK",
                 &[],
-                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult></DeleteResult>"
-                    .to_vec(),
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult></DeleteResult>".to_vec(),
             );
         }
 
@@ -399,9 +420,13 @@ fn process_request(
                 let truncated = filtered.len() > max_keys;
                 let page_items: Vec<_> = filtered.into_iter().take(max_keys).collect();
 
-                let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>");
+                let mut xml =
+                    String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>");
                 xml.push_str(&format!("<Name>{}</Name>", xml_escape(&bucket)));
-                xml.push_str(&format!("<Prefix>{}</Prefix>", xml_escape(&url_encode_s3(prefix))));
+                xml.push_str(&format!(
+                    "<Prefix>{}</Prefix>",
+                    xml_escape(&url_encode_s3(prefix))
+                ));
                 xml.push_str("<EncodingType>url</EncodingType>");
                 xml.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
 
@@ -513,9 +538,11 @@ fn process_request(
             let etag_hdr = format!("\"{}\"", obj.etag);
             let mut hdrs = vec![
                 ("Content-Length", len_str.as_str()),
-                ("ETag", etag_hdr.as_str()),
                 ("Last-Modified", obj.mtime_rfc3339.as_str()),
             ];
+            if !st.omit_head_etag {
+                hdrs.push(("ETag", etag_hdr.as_str()));
+            }
             let wants_checksum = headers
                 .iter()
                 .any(|(k, v)| k == "x-amz-checksum-mode" && v == "ENABLED");
@@ -525,6 +552,24 @@ fn process_request(
             http_resp(200, "OK", &hdrs, Vec::new())
         }
         "GET" => {
+            // Simulate a service which ignores If-Match. The client must still
+            // check the response revision on every request.
+            let condition = headers
+                .iter()
+                .find(|(k, _)| k == "if-match")
+                .map(|(_, v)| v.clone());
+            st.get_conditions.push(condition);
+            if st
+                .replace_on_get
+                .as_ref()
+                .is_some_and(|(n, _)| *n == st.get_conditions.len())
+            {
+                let (_, replacement) = st.replace_on_get.take().unwrap();
+                st.buckets
+                    .get_mut(&bucket)
+                    .unwrap()
+                    .insert(key.clone(), replacement);
+            }
             let Some(obj) = st.buckets.get(&bucket).and_then(|m| m.get(&key)) else {
                 return xml_error(404, "NoSuchKey", "Not found", None);
             };
@@ -572,8 +617,13 @@ fn process_request(
             )
         }
         "PUT" => {
-            if headers.iter().any(|(k, v)| k == "if-none-match" && v == "*")
-                && st.buckets.get(&bucket).is_some_and(|b| b.contains_key(&key))
+            if headers
+                .iter()
+                .any(|(k, v)| k == "if-none-match" && v == "*")
+                && st
+                    .buckets
+                    .get(&bucket)
+                    .is_some_and(|b| b.contains_key(&key))
             {
                 return xml_error(412, "PreconditionFailed", "Already exists", None);
             }
@@ -588,10 +638,7 @@ fn process_request(
                     return xml_error(404, "NoSuchKey", "Copy source missing", None);
                 };
                 let etag = src_obj.etag.clone();
-                st.buckets
-                    .entry(bucket)
-                    .or_default()
-                    .insert(key, src_obj);
+                st.buckets.entry(bucket).or_default().insert(key, src_obj);
                 let xml = format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>\"{etag}\"</ETag></CopyObjectResult>"
                 );
@@ -635,7 +682,12 @@ fn verify_auth(
         .map(|(_, v)| v.as_str());
 
     let Some(auth_val) = auth else {
-        return Some(xml_error(403, "AccessDenied", "Missing Authorization", None));
+        return Some(xml_error(
+            403,
+            "AccessDenied",
+            "Missing Authorization",
+            None,
+        ));
     };
 
     if let Some(rest) = auth_val.strip_prefix("AWS4-HMAC-SHA256 ") {
@@ -719,7 +771,12 @@ fn verify_auth(
 
     if let Some(rest) = auth_val.strip_prefix("AWS ") {
         let Some((ak, sig)) = rest.split_once(':') else {
-            return Some(xml_error(403, "SignatureDoesNotMatch", "Malformed SigV2", None));
+            return Some(xml_error(
+                403,
+                "SignatureDoesNotMatch",
+                "Malformed SigV2",
+                None,
+            ));
         };
         if ak != st.access_key {
             return Some(xml_error(403, "InvalidAccessKeyId", "Bad access key", None));
@@ -930,7 +987,10 @@ async fn modern_s3_sigv4_v2_listing_multipart_batch_delete_and_transfer() {
 
     // Verify x-amz-checksum-sha256 header & range read
     let report_path = RemotePath::new("/test-bucket/报告 2026+v1.txt");
-    let got_sha = sess.checksum(&report_path, ChecksumAlgo::Sha256).await.unwrap();
+    let got_sha = sess
+        .checksum(&report_path, ChecksumAlgo::Sha256)
+        .await
+        .unwrap();
     let expected_sha = sha256_hex("content-of-报告 2026+v1.txt".as_bytes());
     assert_eq!(got_sha, expected_sha);
 
@@ -968,12 +1028,31 @@ async fn modern_s3_sigv4_v2_listing_multipart_batch_delete_and_transfer() {
     let big_stat = sess.stat(&big_remote).await.unwrap();
     assert_eq!(big_stat.metadata.size, Some(big_len as u64));
 
-    let range_count = || server._state.lock().unwrap().requests_log.iter()
-        .filter(|(method, target)| method == "GET" && target.starts_with("/test-bucket/big.bin")).count();
+    let range_count = || {
+        server
+            ._state
+            .lock()
+            .unwrap()
+            .requests_log
+            .iter()
+            .filter(|(method, target)| {
+                method == "GET" && target.starts_with("/test-bucket/big.bin")
+            })
+            .count()
+    };
     let before = range_count();
     let segmented = tmp.path().join("segmented.bin");
     let metrics = Arc::new(TransferMetrics::new(0));
-    sess.download_to_file(&big_remote, &segmented, 0, metrics.clone(), None, CancellationToken::new()).await.unwrap();
+    sess.download_to_file(
+        &big_remote,
+        &segmented,
+        0,
+        metrics.clone(),
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(range_count() - before, 2);
     assert_eq!(metrics.snapshot().bytes_transferred, big_len as u64);
     assert_eq!(std::fs::read(segmented).unwrap(), big_data);
@@ -983,11 +1062,7 @@ async fn modern_s3_sigv4_v2_listing_multipart_batch_delete_and_transfer() {
     let part = part_file_path(&dl_local);
     std::fs::write(&part, &big_data[..1024 * 1024]).unwrap();
 
-    let tm = TransferManager::new(
-        2,
-        None,
-        Arc::new(NonInteractiveHandler::default()),
-    );
+    let tm = TransferManager::new(2, None, Arc::new(NonInteractiveHandler::default()));
     let rec = tm
         .download_file(
             &sess,
@@ -1026,7 +1101,12 @@ async fn modern_s3_sigv4_v2_listing_multipart_batch_delete_and_transfer() {
         .await
         .unwrap();
     assert_eq!(deleted, 2);
-    assert!(!sess.exists(&RemotePath::new("/test-bucket/sub")).await.unwrap());
+    assert!(
+        !sess
+            .exists(&RemotePath::new("/test-bucket/sub"))
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1081,13 +1161,19 @@ async fn legacy_s3_auto_negotiates_sigv2_v1_single_put_and_single_delete() {
     .await
     .unwrap();
     assert!(!sess.negotiated_info().supports_multipart);
-    assert_eq!(sess.stat(&big_remote).await.unwrap().metadata.size, Some(big_len as u64));
+    assert_eq!(
+        sess.stat(&big_remote).await.unwrap().metadata.size,
+        Some(big_len as u64)
+    );
 
     // Legacy checksums: MD5 from ETag, SHA-256 via streaming fallback
     let f1_remote = RemotePath::new("/dir/file_1.txt");
     let md5_sum = sess.checksum(&f1_remote, ChecksumAlgo::Md5).await.unwrap();
     assert_eq!(md5_sum, hex::encode(Md5::digest(b"legacy-data-1")));
-    let sha_sum = sess.checksum(&f1_remote, ChecksumAlgo::Sha256).await.unwrap();
+    let sha_sum = sess
+        .checksum(&f1_remote, ChecksumAlgo::Sha256)
+        .await
+        .unwrap();
     assert_eq!(sha_sum, sha256_hex(b"legacy-data-1"));
 
     // Recursive delete: legacy server rejects POST ?delete with 501 -> falls back to single DELETE!
@@ -1152,9 +1238,14 @@ async fn region_redirect_auto_adjusts_and_sync_works() {
         delete_extra: false,
         dry_run: false,
     };
-    let plan = plan_sync(&sess, local_dir.path(), &RemotePath::new("/sync"), &sync_opts)
-        .await
-        .unwrap();
+    let plan = plan_sync(
+        &sess,
+        local_dir.path(),
+        &RemotePath::new("/sync"),
+        &sync_opts,
+    )
+    .await
+    .unwrap();
     let report = execute_sync(
         &sess,
         &tm,
@@ -1213,7 +1304,10 @@ async fn fixture(key: &str) -> (MockS3Server, impl ProtocolSession) {
 async fn regression_touch_existing() {
     let (_server, sess) = fixture("f").await;
     let f = RemotePath::new("/f");
-    assert!(matches!(sess.touch(&f).await, Err(core_model::CoreError::AlreadyExists(_))));
+    assert!(matches!(
+        sess.touch(&f).await,
+        Err(core_model::CoreError::AlreadyExists(_))
+    ));
     assert_eq!(sess.stat(&f).await.unwrap().metadata.size, Some(3));
 }
 
@@ -1227,6 +1321,87 @@ async fn regression_move_inside_self() {
     let keys = state.buckets["test-bucket"].keys().collect::<Vec<_>>();
     assert!(result.is_err());
     assert_eq!(keys, ["a/f"]);
+}
+
+#[tokio::test]
+async fn resume_rejects_a_revision_change_during_prefix_stream_or_parallel_ranges() {
+    const MIB: usize = 1024 * 1024;
+    // Replace an equal-sized object at the indicated GET boundary.
+    for (size, partial, replace_at) in [
+        (3, 1, 2),
+        (2 * MIB, MIB + 1, 2),
+        (6 * MIB, 1, 2),
+        (6 * MIB, 1, 3),
+    ] {
+        let (server, sess) = fixture("f").await;
+        let old = build_mock_object(vec![b'a'; size], false);
+        let condition = format!("\"{}\"", old.etag);
+        {
+            let mut state = server._state.lock().unwrap();
+            state
+                .buckets
+                .get_mut("test-bucket")
+                .unwrap()
+                .insert("f".into(), old);
+            state.replace_on_get = Some((replace_at, build_mock_object(vec![b'X'; size], false)));
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::write(&dest, b"keep me").unwrap();
+        std::fs::write(part_file_path(&dest), vec![b'a'; partial]).unwrap();
+        let tm = TransferManager::new(2, None, Arc::new(NonInteractiveHandler::default()));
+        let result = tm
+            .download_file(
+                &sess,
+                &RemotePath::new("/f"),
+                &dest,
+                &TransferOptions {
+                    conflict_policy: ConflictPolicy::Resume,
+                    ..Default::default()
+                },
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(core_model::CoreError::Protocol(ref msg)) if msg.contains("revision changed")),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep me");
+        let state = server._state.lock().unwrap();
+        assert!(state.replace_on_get.is_none());
+        assert!(
+            state
+                .get_conditions
+                .iter()
+                .all(|c| c.as_ref() == Some(&condition))
+        );
+    }
+}
+
+#[tokio::test]
+async fn resume_without_etag_restarts_with_one_get() {
+    let (server, sess) = fixture("f").await;
+    server._state.lock().unwrap().omit_head_etag = true;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("out");
+    std::fs::write(part_file_path(&dest), b"a").unwrap();
+    let tm = TransferManager::new(2, None, Arc::new(NonInteractiveHandler::default()));
+    tm.download_file(
+        &sess,
+        &RemotePath::new("/f"),
+        &dest,
+        &TransferOptions {
+            conflict_policy: ConflictPolicy::Resume,
+            ..Default::default()
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+    assert_eq!(server._state.lock().unwrap().get_conditions, [None]);
 }
 
 #[tokio::test]
@@ -1346,9 +1521,13 @@ async fn regression_upload_resume_checks_content() {
         )
         .await;
     let rec = r.unwrap();
-    assert_eq!(sess.read_range(&f, 0, 3).await.unwrap().as_ref(), b"xyz", "state={:?}", rec.state);
+    assert_eq!(
+        sess.read_range(&f, 0, 3).await.unwrap().as_ref(),
+        b"xyz",
+        "state={:?}",
+        rec.state
+    );
 }
-
 
 #[tokio::test]
 async fn move_prefix_keeps_siblings_and_copies_all_pages() {
@@ -1356,10 +1535,18 @@ async fn move_prefix_keeps_siblings_and_copies_all_pages() {
     for key in ["a/sub/item", "a/z", "a2/keep"] {
         sess.touch(&RemotePath::new(key)).await.unwrap();
     }
-    sess.rename(&RemotePath::new("/a"), &RemotePath::new("/archive")).await.unwrap();
+    sess.rename(&RemotePath::new("/a"), &RemotePath::new("/archive"))
+        .await
+        .unwrap();
     let state = server._state.lock().unwrap();
-    let keys = state.buckets["test-bucket"].keys().map(String::as_str).collect::<Vec<_>>();
-    assert_eq!(keys, ["a2/keep","archive/f","archive/sub/item","archive/z"]);
+    let keys = state.buckets["test-bucket"]
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        ["a2/keep", "archive/f", "archive/sub/item", "archive/z"]
+    );
 }
 
 #[tokio::test]
@@ -1370,10 +1557,16 @@ async fn s3_resume_replaces_partial_object_and_reports_full_size() {
     std::fs::write(&src, b"abcdef").unwrap();
     let tm = TransferManager::new(1, None, Arc::new(NonInteractiveHandler::default()));
     let f = RemotePath::new("/f");
-    let opts = TransferOptions {conflict_policy:ConflictPolicy::Resume, ..Default::default()};
-    let rec = tm.upload_file(&sess,&src,&f,&opts,None,CancellationToken::new()).await.unwrap();
+    let opts = TransferOptions {
+        conflict_policy: ConflictPolicy::Resume,
+        ..Default::default()
+    };
+    let rec = tm
+        .upload_file(&sess, &src, &f, &opts, None, CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(rec.transferred_bytes, 6);
-    assert_eq!(sess.read_range(&f,0,6).await.unwrap().as_ref(), b"abcdef");
+    assert_eq!(sess.read_range(&f, 0, 6).await.unwrap().as_ref(), b"abcdef");
 }
 
 #[tokio::test]
@@ -1389,7 +1582,9 @@ async fn multipart_reconnect_only_sends_missing_and_modified_parts() {
         std::fs::write(&path, &bytes).unwrap();
         server._state.lock().unwrap().fail_second_part = true;
         for retry in [false, true] {
-            let session = connect_s3(&profile, &server.creds()).await.unwrap()
+            let session = connect_s3(&profile, &server.creds())
+                .await
+                .unwrap()
                 .with_upload_cache(tmp.path().join("parts"));
             if retry {
                 let mut state = server._state.lock().unwrap();
@@ -1400,14 +1595,30 @@ async fn multipart_reconnect_only_sends_missing_and_modified_parts() {
                     std::fs::write(&path, &bytes).unwrap();
                 }
             }
-            let result = session.upload_from_file(&path, &remote, 0, None, Arc::new(TransferMetrics::new(0)),
-                None, CancellationToken::new()).await;
+            let result = session
+                .upload_from_file(
+                    &path,
+                    &remote,
+                    0,
+                    None,
+                    Arc::new(TransferMetrics::new(0)),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await;
             assert_eq!(result.is_ok(), retry, "{result:?}");
         }
         let state = server._state.lock().unwrap();
-        let sent = state.requests_log.iter().filter(|(m,t)| m == "PUT" && t.contains("partNumber")).count();
+        let sent = state
+            .requests_log
+            .iter()
+            .filter(|(m, t)| m == "PUT" && t.contains("partNumber"))
+            .count();
         assert_eq!(sent, if modified { 2 } else { 1 });
-        assert_eq!(state.buckets["test-bucket"][remote.file_name().unwrap()].data, bytes);
+        assert_eq!(
+            state.buckets["test-bucket"][remote.file_name().unwrap()].data,
+            bytes
+        );
         assert!(state.multiparts.is_empty());
     }
 }
@@ -1424,7 +1635,10 @@ async fn vendor_presets_sign_local_requests_with_the_selected_region() {
         options.use_tls = false;
         profile.s3 = Some(options);
         let session = connect_s3(&profile, &server.creds()).await.unwrap();
-        assert_eq!(session.negotiated_info().sig_version, EffectiveSigVersion::V4);
+        assert_eq!(
+            session.negotiated_info().sig_version,
+            EffectiveSigVersion::V4
+        );
         assert_eq!(session.negotiated_info().region, service.options().region);
         assert_eq!(session.list(&RemotePath::root()).await.unwrap().len(), 1);
     }
@@ -1434,5 +1648,72 @@ async fn vendor_presets_sign_local_requests_with_the_selected_region() {
     options.use_tls = false;
     profile.s3 = Some(options);
     let session = connect_s3(&profile, &server.creds()).await.unwrap();
-    assert_eq!(session.negotiated_info().sig_version, EffectiveSigVersion::V2);
+    assert_eq!(
+        session.negotiated_info().sig_version,
+        EffectiveSigVersion::V2
+    );
+}
+
+#[tokio::test]
+async fn sync_handles_timestamp_precision_and_rejects_changed_etags() {
+    use core_transfer::SyncAction;
+    let (server, sess) = fixture("file").await;
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("file");
+    let manager = TransferManager::new(1, None, Arc::new(NonInteractiveHandler::default()));
+    let options = SyncOptions {
+        direction: SyncDirection::Download,
+        ..Default::default()
+    };
+    let update = |bytes: &[u8], timestamp: &str| {
+        let mut object = build_mock_object(bytes.to_vec(), false);
+        object.mtime_rfc3339 = timestamp.to_string();
+        server
+            ._state
+            .lock()
+            .unwrap()
+            .buckets
+            .get_mut("test-bucket")
+            .unwrap()
+            .insert("file".to_string(), object);
+    };
+    let root = RemotePath::root();
+    // ListObjects can return sub-second precision while HEAD rounds to seconds.
+    update(b"abc", "2024-01-01T00:00:00.123Z");
+    let plan = plan_sync(&sess, dir.path(), &root, &options).await.unwrap();
+    update(b"abc", "Mon, 01 Jan 2024 00:00:00 GMT");
+    let report = execute_sync(
+        &sess,
+        &manager,
+        &plan,
+        &options,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(std::fs::read(&local).unwrap(), b"abc");
+
+    // A pure timestamp change must not cause an endless loop of updates.
+    update(b"abc", "2024-01-05T00:00:00Z");
+    let plan = plan_sync(&sess, dir.path(), &root, &options).await.unwrap();
+    assert_eq!(plan.actions, [SyncAction::Skip("file".into())]);
+
+    // The new object has the same size and timestamp, but a different ETag.
+    std::fs::remove_file(&local).unwrap();
+    let plan = plan_sync(&sess, dir.path(), &root, &options).await.unwrap();
+    update(b"xyz", "2024-01-05T00:00:00Z");
+    let report = execute_sync(
+        &sess,
+        &manager,
+        &plan,
+        &options,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.conflicts, [local.clone()]);
+    assert!(!local.exists());
 }

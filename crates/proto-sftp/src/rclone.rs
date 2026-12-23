@@ -132,6 +132,46 @@ async fn roundtrip_through_private_stdio() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(root.join("测试 file.txt")).unwrap(), bytes);
+    // stdio backends lack POSIX rename. Exercise backup and publication.
+    assert!(
+        session
+            .publish_replacement(&RemotePath::new("/missing.part"), &path)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(root.join("测试 file.txt")).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::write(&src, b"updated").unwrap();
+    session
+        .upload_from_file(
+            &src,
+            &path,
+            0,
+            None,
+            Arc::new(TransferMetrics::default()),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(root.join("测试 file.txt")).unwrap(),
+        b"updated"
+    );
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::write(&src, &bytes).unwrap();
+    session
+        .upload_from_file(
+            &src,
+            &path,
+            0,
+            None,
+            Arc::new(TransferMetrics::default()),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     let local = mounted(&root).await.unwrap();
     assert_eq!(local.list(&RemotePath::root()).await.unwrap()[0].path, path);
     let dst = tmp.path().join("output");

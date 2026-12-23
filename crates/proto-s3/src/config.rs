@@ -16,9 +16,7 @@ pub struct S3Credentials {
 
 impl S3Credentials {
     pub fn is_present(&self) -> bool {
-        self.access_key_id
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
+        self.access_key_id.as_deref().is_some_and(|s| !s.is_empty())
             && self
                 .secret_access_key
                 .as_deref()
@@ -52,19 +50,29 @@ impl ResolvedS3Config {
         let explicit_aws_profile = s3.aws_profile.as_deref().filter(|s| !s.is_empty());
         let profile_name = explicit_aws_profile.unwrap_or("default");
 
-        let has_explicit_creds = creds.access_key_id.as_deref().is_some_and(|v| !v.is_empty())
-            || creds.secret_access_key.as_deref().is_some_and(|v| !v.is_empty())
+        let has_explicit_creds = creds
+            .access_key_id
+            .as_deref()
+            .is_some_and(|v| !v.is_empty())
+            || creds
+                .secret_access_key
+                .as_deref()
+                .is_some_and(|v| !v.is_empty())
             || profile.username.as_deref().is_some_and(|u| !u.is_empty());
-        let aws_env = |key: &str| s3.inherit_aws_defaults.then(|| env_non_empty(key)).flatten();
+        let aws_env = |key: &str| {
+            s3.inherit_aws_defaults
+                .then(|| env_non_empty(key))
+                .flatten()
+        };
         let env_ak = aws_env("AWS_ACCESS_KEY_ID");
         let env_sk = aws_env("AWS_SECRET_ACCESS_KEY");
         let env_tok = aws_env("AWS_SESSION_TOKEN");
         let env_region = aws_env("AWS_REGION").or_else(|| aws_env("AWS_DEFAULT_REGION"));
-        let env_endpoint =
-            aws_env("AWS_ENDPOINT_URL_S3").or_else(|| aws_env("AWS_ENDPOINT_URL"));
+        let env_endpoint = aws_env("AWS_ENDPOINT_URL_S3").or_else(|| aws_env("AWS_ENDPOINT_URL"));
 
-        let load_shared = s3.inherit_aws_defaults && (explicit_aws_profile.is_some()
-            || (!has_explicit_creds && (env_ak.is_none() || env_sk.is_none())));
+        let load_shared = s3.inherit_aws_defaults
+            && (explicit_aws_profile.is_some()
+                || (!has_explicit_creds && (env_ak.is_none() || env_sk.is_none())));
         let (shared_ak, shared_sk, shared_tok, shared_region) = if load_shared {
             if let Some(dir) = &aws_dir {
                 load_aws_shared_files(&dir.join("credentials"), &dir.join("config"), profile_name)
@@ -129,7 +137,10 @@ impl ResolvedS3Config {
         }
 
         let signature_version = match s3.signature_version {
-            S3SignatureVersion::Auto if !resolved_creds.is_present() && (has_explicit_creds || !s3.inherit_aws_defaults) => {
+            S3SignatureVersion::Auto
+                if !resolved_creds.is_present()
+                    && (has_explicit_creds || !s3.inherit_aws_defaults) =>
+            {
                 return Err(CoreError::AuthFailed("incomplete S3 credentials".into()));
             }
             S3SignatureVersion::Auto if !resolved_creds.is_present() => {
@@ -187,8 +198,8 @@ fn resolve_endpoint(
             .host_str()
             .ok_or_else(|| CoreError::Config(format!("S3 endpoint missing host: '{raw}'")))?
             .to_string();
-        let use_tls = u.scheme().eq_ignore_ascii_case("https")
-            || u.scheme().eq_ignore_ascii_case("s3+https");
+        let use_tls =
+            u.scheme().eq_ignore_ascii_case("https") || u.scheme().eq_ignore_ascii_case("s3+https");
         let port = profile_port
             .or_else(|| u.port())
             .unwrap_or(if use_tls { 443 } else { 80 });
@@ -246,8 +257,8 @@ pub fn parse_s3_uri(raw: &str) -> CoreResult<(SftpProfile, S3Credentials)> {
             (host.clone(), url.port(), true, def_path)
         }
         _ => {
-            let is_ip = host.parse::<IpAddr>().is_ok()
-                || (host.starts_with('[') && host.ends_with(']'));
+            let is_ip =
+                host.parse::<IpAddr>().is_ok() || (host.starts_with('[') && host.ends_with(']'));
             let is_endpoint = url.port().is_some()
                 || is_ip
                 || host.eq_ignore_ascii_case("localhost")
@@ -309,9 +320,9 @@ pub fn is_dns_compatible_bucket(bucket: &str, use_tls: bool) -> bool {
     if !last.is_ascii_lowercase() && !last.is_ascii_digit() {
         return false;
     }
-    bucket.chars().all(|c| {
-        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || (!use_tls && c == '.')
-    })
+    bucket
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || (!use_tls && c == '.'))
 }
 
 /// Infers an S3 region from common cloud endpoint hostnames.
@@ -379,7 +390,12 @@ fn load_aws_shared_files(
     creds_path: &Path,
     config_path: &Path,
     profile_name: &str,
-) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let creds_ini = std::fs::read_to_string(creds_path)
         .ok()
         .map(|s| parse_ini_sections(&s))

@@ -11,7 +11,12 @@ use proto_sftp::{AuthCredentials, connect_sftp};
 use std::sync::Arc;
 use tempfile::TempDir;
 
-async fn setup_session() -> (RunningMockServer, TempDir, Arc<dyn ProtocolSession>, RemotePath) {
+async fn setup_session() -> (
+    RunningMockServer,
+    TempDir,
+    Arc<dyn ProtocolSession>,
+    RemotePath,
+) {
     let srv = RunningMockServer::start(MockServerConfig::default()).await;
     let tmp = TempDir::new().unwrap();
     let mut profile = SftpProfile::new(srv.host());
@@ -58,7 +63,10 @@ async fn lazy_mount_does_not_download_until_read() {
     assert_eq!(snap_before.bytes_downloaded, 0);
 
     // Read only file_03.txt -> hydrates ONLY 1 file!
-    let id3 = vfs.lookup(vfs.root_dir(), &b"file_03.txt"[..].into()).await.unwrap();
+    let id3 = vfs
+        .lookup(vfs.root_dir(), &b"file_03.txt"[..].into())
+        .await
+        .unwrap();
     let (bytes, eof) = vfs.read(id3, 0, 128 * 1024).await.unwrap();
     assert!(eof);
     assert_eq!(bytes, vec![b'd'; 64 * 1024]);
@@ -81,7 +89,10 @@ async fn single_flight_concurrent_reads_download_once() {
     std::fs::write(srv.root().join("shared.bin"), &payload).unwrap();
 
     let vfs = SftpNfsVfs::new(sess, root, tmp.path().join("vfs_cache")).unwrap();
-    let id = vfs.lookup(vfs.root_dir(), &b"shared.bin"[..].into()).await.unwrap();
+    let id = vfs
+        .lookup(vfs.root_dir(), &b"shared.bin"[..].into())
+        .await
+        .unwrap();
 
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -104,7 +115,10 @@ async fn write_back_and_atomic_editor_rename() {
     std::fs::write(srv.root().join("doc.txt"), b"v1 initial").unwrap();
 
     let vfs = SftpNfsVfs::new(sess, root, tmp.path().join("vfs_cache")).unwrap();
-    let doc_id = vfs.lookup(vfs.root_dir(), &b"doc.txt"[..].into()).await.unwrap();
+    let doc_id = vfs
+        .lookup(vfs.root_dir(), &b"doc.txt"[..].into())
+        .await
+        .unwrap();
 
     // 1. In-place truncate + write + flush
     vfs.setattr(
@@ -122,7 +136,10 @@ async fn write_back_and_atomic_editor_rename() {
     .unwrap();
     vfs.write(doc_id, 0, b"v2 in-place").await.unwrap();
     vfs.flush_all().await.unwrap();
-    assert_eq!(std::fs::read(srv.root().join("doc.txt")).unwrap(), b"v2 in-place");
+    assert_eq!(
+        std::fs::read(srv.root().join("doc.txt")).unwrap(),
+        b"v2 in-place"
+    );
 
     // 2. Atomic editor save: create `.doc.txt.tmp` -> write -> rename over `doc.txt`
     let (tmp_id, _) = vfs
@@ -150,7 +167,10 @@ async fn write_back_and_atomic_editor_rename() {
     .await
     .unwrap();
 
-    assert_eq!(std::fs::read(srv.root().join("doc.txt")).unwrap(), b"v3 atomic save");
+    assert_eq!(
+        std::fs::read(srv.root().join("doc.txt")).unwrap(),
+        b"v3 atomic save"
+    );
     assert!(!srv.root().join(".doc.txt.tmp").exists());
 }
 
@@ -160,10 +180,18 @@ async fn dir_ops_symlink_and_macos_noise_filter() {
     let vfs = SftpNfsVfs::new(sess, root, tmp.path().join("vfs_cache")).unwrap();
 
     // macOS noise is rejected locally without hitting remote server
-    assert!(vfs.lookup(vfs.root_dir(), &b".DS_Store"[..].into()).await.is_err());
-    assert!(vfs.lookup(vfs.root_dir(), &b"._secret"[..].into()).await.is_err());
-    assert!(vfs
-        .create(
+    assert!(
+        vfs.lookup(vfs.root_dir(), &b".DS_Store"[..].into())
+            .await
+            .is_err()
+    );
+    assert!(
+        vfs.lookup(vfs.root_dir(), &b"._secret"[..].into())
+            .await
+            .is_err()
+    );
+    assert!(
+        vfs.create(
             vfs.root_dir(),
             &b".DS_Store"[..].into(),
             sattr3 {
@@ -176,7 +204,8 @@ async fn dir_ops_symlink_and_macos_noise_filter() {
             },
         )
         .await
-        .is_err());
+        .is_err()
+    );
     assert!(!srv.root().join(".DS_Store").exists());
 
     // mkdir + symlink + readlink + remove
@@ -202,9 +231,13 @@ async fn dir_ops_symlink_and_macos_noise_filter() {
     let target = vfs.readlink(link_id).await.unwrap();
     assert_eq!(String::from_utf8_lossy(&target.0), "sub");
 
-    vfs.remove(vfs.root_dir(), &b"sub_link"[..].into()).await.unwrap();
+    vfs.remove(vfs.root_dir(), &b"sub_link"[..].into())
+        .await
+        .unwrap();
     let _ = sub_id;
-    vfs.remove(vfs.root_dir(), &b"sub"[..].into()).await.unwrap();
+    vfs.remove(vfs.root_dir(), &b"sub"[..].into())
+        .await
+        .unwrap();
     assert!(!srv.root().join("sub").exists());
 }
 

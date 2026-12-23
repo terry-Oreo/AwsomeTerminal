@@ -9,20 +9,18 @@ use crate::xml::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
-use tokio_util::io::ReaderStream;
 use chrono::{DateTime, Utc};
-use core_model::{
-    CoreError, CoreResult, S3AddressingStyle, S3ListApiVersion, S3SignatureVersion,
-};
+use core_model::{CoreError, CoreResult, S3AddressingStyle, S3ListApiVersion, S3SignatureVersion};
 use core_proto::{RateLimiter, TransferMetrics};
 use futures::stream::{FuturesUnordered, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Url, redirect};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -169,16 +167,31 @@ impl S3Client {
         }
     }
 
-    pub(crate) fn download_link(&self, bucket: &str, key: &str, seconds: u32) -> CoreResult<String> {
+    pub(crate) fn download_link(
+        &self,
+        bucket: &str,
+        key: &str,
+        seconds: u32,
+    ) -> CoreResult<String> {
         let st = self.state.read().expect("state lock");
         if st.sig_version != EffectiveSigVersion::V4 || !self.cfg.credentials.is_present() {
-            return Err(CoreError::Unsupported("S3 SigV4 credentials required".into()));
+            return Err(CoreError::Unsupported(
+                "S3 SigV4 credentials required".into(),
+            ));
         }
         if !(1..=604800).contains(&seconds) {
             return Err(CoreError::Config("expiry must be 1–604800 seconds".into()));
         }
-        let (url, host, uri, _) = self.build_request_url_and_host(&st, Some(bucket), Some(key), &[])?;
-        let query = crate::signer::presign_get(&host, &uri, &st.region, &self.cfg.credentials, Utc::now(), seconds);
+        let (url, host, uri, _) =
+            self.build_request_url_and_host(&st, Some(bucket), Some(key), &[])?;
+        let query = crate::signer::presign_get(
+            &host,
+            &uri,
+            &st.region,
+            &self.cfg.credentials,
+            Utc::now(),
+            seconds,
+        );
         Ok(format!("{url}?{query}"))
     }
 
@@ -239,8 +252,9 @@ impl S3Client {
             format!("{scheme}://{host_header}{canonical_uri}?{query_str}")
         };
 
-        let url = Url::parse(&full_url)
-            .map_err(|e| CoreError::InvalidPath(format!("invalid S3 request URL '{full_url}': {e}")))?;
+        let url = Url::parse(&full_url).map_err(|e| {
+            CoreError::InvalidPath(format!("invalid S3 request URL '{full_url}': {e}"))
+        })?;
 
         let vhost_bucket = (use_virtual_host).then(|| bucket.unwrap().to_string());
         Ok((url, host_header, canonical_uri, vhost_bucket))
@@ -315,13 +329,21 @@ impl S3Client {
             match &body {
                 Payload::Empty => {}
                 Payload::Bytes(b) => req = req.body(b.clone()),
-                Payload::File { path, metrics, limiter, cancel, .. } => {
+                Payload::File {
+                    path,
+                    metrics,
+                    limiter,
+                    cancel,
+                    ..
+                } => {
                     // Negotiation retries need a fresh stream starting at byte zero.
                     let file = tokio::fs::File::open(path).await?;
                     metrics.set_bytes_transferred(0);
-                    let (metrics, limiter, cancel) = (metrics.clone(), limiter.clone(), cancel.clone());
+                    let (metrics, limiter, cancel) =
+                        (metrics.clone(), limiter.clone(), cancel.clone());
                     let stream = ReaderStream::with_capacity(file, 64 * 1024).then(move |chunk| {
-                        let (metrics, limiter, cancel) = (metrics.clone(), limiter.clone(), cancel.clone());
+                        let (metrics, limiter, cancel) =
+                            (metrics.clone(), limiter.clone(), cancel.clone());
                         async move {
                             let chunk = chunk?;
                             metrics.wait_ready(&cancel).await?;
@@ -421,11 +443,19 @@ impl S3Client {
                             if self.cfg.addressing_style == S3AddressingStyle::Auto {
                                 w.addressing = EffectiveAddressing::VirtualHosted;
                             }
-                            if stripped != w.endpoint_override.as_deref().unwrap_or(&self.cfg.endpoint_host) {
+                            if stripped
+                                != w.endpoint_override
+                                    .as_deref()
+                                    .unwrap_or(&self.cfg.endpoint_host)
+                            {
                                 w.endpoint_override = Some(stripped.to_string());
                                 changed = true;
                             }
-                        } else if ep_host != w.endpoint_override.as_deref().unwrap_or(&self.cfg.endpoint_host) {
+                        } else if ep_host
+                            != w.endpoint_override
+                                .as_deref()
+                                .unwrap_or(&self.cfg.endpoint_host)
+                        {
                             w.endpoint_override = Some(ep_host.to_string());
                             changed = true;
                         }
@@ -440,11 +470,19 @@ impl S3Client {
                                 if self.cfg.addressing_style == S3AddressingStyle::Auto {
                                     w.addressing = EffectiveAddressing::VirtualHosted;
                                 }
-                                if stripped != w.endpoint_override.as_deref().unwrap_or(&self.cfg.endpoint_host) {
+                                if stripped
+                                    != w.endpoint_override
+                                        .as_deref()
+                                        .unwrap_or(&self.cfg.endpoint_host)
+                                {
                                     w.endpoint_override = Some(stripped.to_string());
                                     changed = true;
                                 }
-                            } else if host != w.endpoint_override.as_deref().unwrap_or(&self.cfg.endpoint_host) {
+                            } else if host
+                                != w.endpoint_override
+                                    .as_deref()
+                                    .unwrap_or(&self.cfg.endpoint_host)
+                            {
                                 w.endpoint_override = Some(host.to_string());
                                 changed = true;
                             }
@@ -489,7 +527,10 @@ impl S3Client {
                     | "AccessDenied"
                     | "XAmzContentSHA256Mismatch"
             ) || (err_xml.is_none()
-                && matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED));
+                && matches!(
+                    status,
+                    StatusCode::BAD_REQUEST | StatusCode::NOT_IMPLEMENTED
+                ));
             if should_fallback {
                 let mut w = self.state.write().expect("state lock");
                 w.sig_version = EffectiveSigVersion::V2;
@@ -534,8 +575,15 @@ impl S3Client {
         } else {
             Vec::new()
         };
-        self.send_raw(Method::PUT, Some(bucket), None, &[], &headers, body.map_or(Payload::Empty, Payload::Bytes))
-            .await?;
+        self.send_raw(
+            Method::PUT,
+            Some(bucket),
+            None,
+            &[],
+            &headers,
+            body.map_or(Payload::Empty, Payload::Bytes),
+        )
+        .await?;
         Ok(())
     }
 
@@ -592,7 +640,9 @@ impl S3Client {
                     if self.cfg.list_api_version == S3ListApiVersion::Auto {
                         let mut w = self.state.write().expect("state lock");
                         w.list_api = EffectiveListApi::V1;
-                        debug!("Server returned ListObjectsV1 payload for list-type=2; latching to V1");
+                        debug!(
+                            "Server returned ListObjectsV1 payload for list-type=2; latching to V1"
+                        );
                     }
                     let next = compute_v1_next_marker(&page).map(ListCursor::V1Marker);
                     return Ok((page, next));
@@ -664,8 +714,15 @@ impl S3Client {
         {
             Ok(r) => r,
             Err(CoreError::Protocol(_)) if request_checksum => {
-                self.send_raw(Method::HEAD, Some(bucket), Some(key), &[], &[], Payload::Empty)
-                    .await?
+                self.send_raw(
+                    Method::HEAD,
+                    Some(bucket),
+                    Some(key),
+                    &[],
+                    &[],
+                    Payload::Empty,
+                )
+                .await?
             }
             Err(e) => return Err(e),
         };
@@ -711,7 +768,20 @@ impl S3Client {
         key: &str,
         range: Option<(u64, Option<u64>)>,
     ) -> CoreResult<Response> {
+        self.get_object_at(bucket, key, range, None).await
+    }
+
+    pub(crate) async fn get_object_at(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: Option<(u64, Option<u64>)>,
+        etag: Option<&str>,
+    ) -> CoreResult<Response> {
         let mut headers = Vec::new();
+        if let Some(expected) = etag {
+            headers.push(("if-match".to_string(), format!("\"{expected}\"")));
+        }
         if let Some((start, end_opt)) = range {
             let val = match end_opt {
                 Some(end) => format!("bytes={start}-{end}"),
@@ -719,22 +789,43 @@ impl S3Client {
             };
             headers.push(("range".to_string(), val));
         }
-        self.send_raw(
-            Method::GET,
-            Some(bucket),
-            Some(key),
-            &[],
-            &headers,
-            Payload::Empty,
-        )
-        .await
+        let response = self
+            .send_raw(
+                Method::GET,
+                Some(bucket),
+                Some(key),
+                &[],
+                &headers,
+                Payload::Empty,
+            )
+            .await?;
+        // Some compatible servers ignore conditional requests. Check before
+        // any bytes reach the prefix comparison or the output file.
+        if let Some(expected) = etag {
+            let actual = response
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().trim_matches('"'));
+            if actual != Some(expected) {
+                return Err(CoreError::Protocol(
+                    "S3 object revision changed during download".into(),
+                ));
+            }
+        }
+        Ok(response)
     }
 
     pub async fn create_empty_object(&self, bucket: &str, key: &str) -> CoreResult<()> {
         self.send_raw(
-            Method::PUT, Some(bucket), Some(key), &[],
-            &[("if-none-match".into(), "*".into())], Payload::Bytes(Bytes::new()),
-        ).await?;
+            Method::PUT,
+            Some(bucket),
+            Some(key),
+            &[],
+            &[("if-none-match".into(), "*".into())],
+            Payload::Bytes(Bytes::new()),
+        )
+        .await?;
         Ok(())
     }
 
@@ -790,13 +881,17 @@ impl S3Client {
                 _ = cancel.cancelled() => return Err(CoreError::Cancelled),
                 n = file.read(&mut buf) => n?,
             };
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             sha.update(&buf[..n]);
             md5.update(&buf[..n]);
             length += n as u64;
         }
         if length != file_size {
-            return Err(CoreError::Protocol("local file changed during upload".into()));
+            return Err(CoreError::Protocol(
+                "local file changed during upload".into(),
+            ));
         }
         let headers = [
             ("content-md5".into(), BASE64.encode(md5.finalize())),
@@ -804,7 +899,11 @@ impl S3Client {
             ("content-type".into(), "application/octet-stream".into()),
         ];
         let payload = Payload::File {
-            path: local, sha256: hex::encode(sha.finalize()), metrics, limiter, cancel: cancel.clone(),
+            path: local,
+            sha256: hex::encode(sha.finalize()),
+            metrics,
+            limiter,
+            cancel: cancel.clone(),
         };
         tokio::select! {
             biased;
@@ -868,10 +967,15 @@ impl S3Client {
                         deleted += chunk.len() as u64;
                     }
                     Err(CoreError::Unsupported(_)) => {
-                        self.state.write().expect("state lock").supports_batch_delete = false;
+                        self.state
+                            .write()
+                            .expect("state lock")
+                            .supports_batch_delete = false;
                         warn!("S3 POST ?delete unsupported; falling back to single DELETE");
                         let remaining = &keys[deleted as usize..];
-                        return Ok(deleted + self.delete_objects_individually(bucket, remaining).await?);
+                        return Ok(
+                            deleted + self.delete_objects_individually(bucket, remaining).await?
+                        );
                     }
                     Err(e) => return Err(e),
                 }
@@ -1032,7 +1136,12 @@ impl S3Client {
         Ok(())
     }
 
-    pub async fn abort_multipart(&self, bucket: &str, key: &str, upload_id: &str) -> CoreResult<()> {
+    pub async fn abort_multipart(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+    ) -> CoreResult<()> {
         let query = vec![("uploadId".to_string(), upload_id.to_string())];
         self.send_raw(
             Method::DELETE,
@@ -1153,7 +1262,10 @@ mod tests {
             .unwrap();
         assert_eq!(host_dot, "s3.ap-northeast-1.amazonaws.com");
         assert_eq!(uri_dot, "/my.dotted.bucket/k");
-        assert_eq!(url_dot.as_str(), "https://s3.ap-northeast-1.amazonaws.com/my.dotted.bucket/k");
+        assert_eq!(
+            url_dot.as_str(),
+            "https://s3.ap-northeast-1.amazonaws.com/my.dotted.bucket/k"
+        );
         assert_eq!(vh_dot, None);
     }
 }

@@ -1,7 +1,7 @@
 """Exercise both app SSH launch paths against three temporary loopback-only sshd processes."""
 
 from pathlib import Path
-import socketserver, threading, json, sys, uuid
+import socketserver, threading, json, sys, uuid, shutil, shlex
 import subprocess as sp, tempfile, socket, time, os, contextlib, pwd
 
 ip = "127.0.0.1"
@@ -134,7 +134,7 @@ LogLevel INFO
 
 
 @contextlib.contextmanager
-def terminal(cfg, alias):
+def terminal(cfg, alias, command=None):
     """Use the shipped PTY protocol, including an explicit pane-close message."""
     app = Path("target/OreoTerm.app/Contents/MacOS/OreoTerm").resolve()
     session_id = str(uuid.uuid4())
@@ -143,8 +143,10 @@ def terminal(cfg, alias):
         program="/usr/bin/ssh",
         args=["-t", "-F", str(cfg), "--", alias],
         cwd=str(cfg.parent),
-        env={"LC_ALL": "C"},
+        env={"LC_ALL": "C", "TERM": "xterm-256color"},
     )
+    if command is not None:
+        launch["args"].append(command)
     with sp.Popen(
         [app, "--pty-host", session_id], stdin=sp.PIPE, stdout=sp.PIPE
     ) as process:
@@ -162,8 +164,40 @@ def terminal(cfg, alias):
             finally:
                 with contextlib.suppress(OSError):
                     stream.sendall(b"\x00")
-                process.wait(timeout=6)
+                try:
+                    process.wait(timeout=6)
+                except sp.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise
                 assert not Path(path).exists()
+
+
+def tmux_reattach(cfg):
+    binary = shutil.which("tmux")
+    if not binary:
+        raise RuntimeError("--tmux requires a local tmux installation")
+    # Use a private tmux server, independent of the developer's normal sessions.
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        tmux = [binary, "-S", str(Path(tmp) / "sock"), "-f", "/dev/null"]
+        session = "oreoterm-test"
+        marker = "Oreo-" + uuid.uuid4().hex
+        command = "exec " + shlex.join(tmux + ["new-session", "-A", "-s", session])
+        run(*tmux, "new-session", "-d", "-s", session,
+            f"printf '{marker}'; exec /bin/sleep 60")
+        try:
+            pid = run(*tmux, "display-message", "-p", "#{pane_pid}").stdout
+            for _ in range(2):
+                with terminal(cfg, "edge", command) as (stream, output):
+                    until(lambda: run(*tmux, "list-clients").stdout.strip())
+                    # Screen redraws can split the marker across arbitrary escape sequences.
+                    assert output or stream.recv(4096)
+                    assert marker in run(*tmux, "capture-pane", "-p").stdout
+                    assert run(*tmux, "display-message", "-p", "#{pane_pid}").stdout == pid
+                until(lambda: not run(*tmux, "list-clients").stdout.strip())
+            print("SSH disconnect and tmux reattach preserved the original process and screen")
+        finally:
+            sp.run([*tmux, "kill-server"], timeout=5, check=False)
 
 
 def check_forward(port_number, dest, socks=False):
@@ -235,6 +269,9 @@ Host target
 
 if __name__ == "__main__":
     with lab(certificate="--certificate" in sys.argv, agent="--agent" in sys.argv) as (d, cfg, ports):
+        if "--tmux" in sys.argv:
+            tmux_reattach(cfg)
+            sys.exit(0)
         if "--editing" in sys.argv:
             sp.run(
                 ["cargo", "test", "--locked", "-p", "app-gpui", "--bin", "app-gpui",

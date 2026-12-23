@@ -4,9 +4,7 @@ use crate::remote_ops::{
     find_sftp_walk, mkdir_all_remote, quota_df_fallback, remove_recursive_sftp, server_copy_exec,
     stat_entry, uncompress_exec,
 };
-use crate::transfer_io::{
-    TransferTuning, pipelined_download, pipelined_upload, read_remote_range,
-};
+use crate::transfer_io::{TransferTuning, pipelined_download, pipelined_upload, read_remote_range};
 use crate::transport::SshConnection;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -51,12 +49,8 @@ impl SftpSessionHandle {
     /// Opens an SFTP channel over `conn`, negotiates extensions, and queries server limits.
     pub async fn open(conn: Arc<SshConnection>) -> CoreResult<Self> {
         let (mut raw, version) = conn.open_sftp_raw().await?;
-        let has_ext = |name: &str, ver: &str| {
-            version
-                .extensions
-                .get(name)
-                .is_some_and(|v| v == ver)
-        };
+        let has_ext =
+            |name: &str, ver: &str| version.extensions.get(name).is_some_and(|v| v == ver);
 
         let posix_rename = has_ext(extensions::POSIX_RENAME, "1");
         let hardlink = has_ext(extensions::HARDLINK, "1");
@@ -128,15 +122,24 @@ impl SftpSessionHandle {
             serial: Default::default(),
             raw: Arc::new(raw),
             exts: ServerExtensions {
-                posix_rename: false, hardlink: false, statvfs: false, fsync: false,
-                expand_path: false, limits: Limits::default(),
+                posix_rename: false,
+                hardlink: false,
+                statvfs: false,
+                fsync: false,
+                expand_path: false,
+                limits: Limits::default(),
             },
-            caps: Capabilities::LIST | Capabilities::READ | Capabilities::WRITE | Capabilities::FIND,
+            caps: Capabilities::LIST
+                | Capabilities::READ
+                | Capabilities::WRITE
+                | Capabilities::FIND,
         })
     }
 
     pub fn connection(&self) -> CoreResult<&Arc<SshConnection>> {
-        self.conn.as_ref().ok_or_else(|| CoreError::Unsupported("SSH command channel unavailable".into()))
+        self.conn
+            .as_ref()
+            .ok_or_else(|| CoreError::Unsupported("SSH command channel unavailable".into()))
     }
 
     fn tuning(&self) -> TransferTuning {
@@ -148,10 +151,49 @@ impl SftpSessionHandle {
         }
     }
 
+    pub(crate) async fn publish_replacement(
+        &self,
+        staged: &RemotePath,
+        target: &RemotePath,
+    ) -> CoreResult<()> {
+        if self.exts.posix_rename {
+            return self
+                .raw
+                .posix_rename(staged.as_str(), target.as_str())
+                .await
+                .map(|_| ())
+                .map_err(map_sftp_error);
+        }
+
+        // SFTP v3 rename cannot replace a file. Retain a recoverable copy
+        // through the entire non-atomic publication, including stdio backends.
+        let backup = RemotePath::new(format!("{}.backup", staged.as_str()));
+        self.rename(target, &backup).await.map_err(|e| {
+            CoreError::Protocol(format!("Could not move {target} to backup {backup}: {e}"))
+        })?;
+        if let Err(error) = self.rename(staged, target).await {
+            if !matches!(self.exists(target).await, Ok(false))
+                || self.rename(&backup, target).await.is_err()
+            {
+                return Err(CoreError::Protocol(format!(
+                    "Could not publish {target}. Check the original at {backup}: {error}"
+                )));
+            }
+            return Err(error);
+        }
+        self.remove_file(&backup).await.map_err(|error| {
+            CoreError::Protocol(format!(
+                "Published {target}, but could not remove backup {backup}: {error}"
+            ))
+        })
+    }
+
     /// Opens a dedicated multiplexed SFTP channel for bulk transfer when the server allows it,
     /// falling back to `self.raw` if channel opening fails.
     async fn open_transfer_channel(&self) -> (Arc<RawSftpSession>, bool) {
-        let Some(conn) = &self.conn else { return (self.raw.clone(), false) };
+        let Some(conn) = &self.conn else {
+            return (self.raw.clone(), false);
+        };
         match conn.open_sftp_raw().await {
             Ok((raw, _)) => (Arc::new(raw), true),
             Err(_) => (Arc::clone(&self.raw), false),
@@ -234,11 +276,10 @@ impl ProtocolSession for SftpSessionHandle {
                             let entry_path = base_path.join(&f.filename);
                             let kind = file_type_to_kind(f.attrs.file_type());
                             let (symlink_target, resolved_kind) = if kind == FileKind::Symlink {
-                                let target = raw
-                                    .readlink(entry_path.as_str())
-                                    .await
-                                    .ok()
-                                    .and_then(|n| n.files.into_iter().next().map(|x| x.filename));
+                                let target =
+                                    raw.readlink(entry_path.as_str()).await.ok().and_then(|n| {
+                                        n.files.into_iter().next().map(|x| x.filename)
+                                    });
                                 let rkind = if follow_links {
                                     raw.stat(entry_path.as_str())
                                         .await
@@ -260,10 +301,8 @@ impl ProtocolSession for SftpSessionHandle {
                                 resolved_kind,
                             ));
                             if buf.len() >= batch_size {
-                                let batch = std::mem::replace(
-                                    &mut buf,
-                                    Vec::with_capacity(batch_size),
-                                );
+                                let batch =
+                                    std::mem::replace(&mut buf, Vec::with_capacity(batch_size));
                                 if tx.send(Ok(batch)).await.is_err() {
                                     let _ = raw.close(handle).await;
                                     return;
@@ -412,7 +451,11 @@ impl ProtocolSession for SftpSessionHandle {
     }
 
     async fn chown(&self, path: &RemotePath, uid: Option<u32>, gid: Option<u32>) -> CoreResult<()> {
-        let current = self.raw.lstat(path.as_str()).await.map_err(map_sftp_error)?;
+        let current = self
+            .raw
+            .lstat(path.as_str())
+            .await
+            .map_err(map_sftp_error)?;
         let target_uid = uid.or(current.attrs.uid);
         let target_gid = gid.or(current.attrs.gid);
         let attrs = FileAttributes {
@@ -433,7 +476,11 @@ impl ProtocolSession for SftpSessionHandle {
         atime: Option<i64>,
         mtime: Option<i64>,
     ) -> CoreResult<()> {
-        let current = self.raw.lstat(path.as_str()).await.map_err(map_sftp_error)?;
+        let current = self
+            .raw
+            .lstat(path.as_str())
+            .await
+            .map_err(map_sftp_error)?;
         let now_u32 = chrono::Utc::now().timestamp().max(0) as u32;
         let target_atime = atime
             .map(|v| v.max(0) as u32)
@@ -492,7 +539,11 @@ impl ProtocolSession for SftpSessionHandle {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<u64> {
-        let _guard = if self.conn.is_none() { Some(self.serial.lock().await) } else { None };
+        let _guard = if self.conn.is_none() {
+            Some(self.serial.lock().await)
+        } else {
+            None
+        };
         let (chan, dedicated) = self.open_transfer_channel().await;
         let res = pipelined_download(
             chan.clone(),
@@ -521,22 +572,137 @@ impl ProtocolSession for SftpSessionHandle {
         limiter: Option<Arc<dyn RateLimiter>>,
         cancel: CancellationToken,
     ) -> CoreResult<u64> {
-        let _guard = if self.conn.is_none() { Some(self.serial.lock().await) } else { None };
-        let (chan, dedicated) = self.open_transfer_channel().await;
-        let res = pipelined_upload(
-            chan.clone(),
-            local,
-            remote,
-            offset,
-            mode,
-            self.tuning(),
-            metrics,
-            limiter,
-            cancel,
-        )
+        self.upload_checked(local, remote, offset, mode, metrics, limiter, cancel, None)
+            .await
+    }
+
+    async fn upload_checked(
+        &self,
+        local: &Path,
+        remote: &RemotePath,
+        offset: u64,
+        mode: Option<u32>,
+        metrics: Arc<TransferMetrics>,
+        limiter: Option<Arc<dyn RateLimiter>>,
+        cancel: CancellationToken,
+        expected: Option<(ChecksumAlgo, String)>,
+    ) -> CoreResult<u64> {
+        let _guard = if self.conn.is_none() {
+            Some(self.serial.lock().await)
+        } else {
+            None
+        };
+        metrics.wait_ready(&cancel).await?;
+        let source = local.metadata()?;
+        let size = source.len();
+        let planned = metrics.snapshot().total_bytes;
+        if planned != 0 && planned != size {
+            return Err(CoreError::Protocol(format!(
+                "upload source size changed: {}",
+                local.display()
+            )));
+        }
+        if offset > size {
+            return Err(CoreError::Protocol(
+                "upload resume offset exceeds local size".into(),
+            ));
+        }
+        let original = match self.lstat(remote).await {
+            Ok(entry) if !entry.is_file() => {
+                return Err(CoreError::InvalidPath(remote.to_string()));
+            }
+            Ok(entry) => Some(entry.metadata),
+            Err(CoreError::NotFound(_)) if offset == 0 => None,
+            Err(err) => return Err(err),
+        };
+        let dest = if original.is_some() {
+            let parent = remote
+                .parent()
+                .ok_or_else(|| CoreError::InvalidPath(remote.to_string()))?;
+            parent.join(format!(
+                ".oreoterm-{}.part",
+                core_model::TransferId::new_v4()
+            ))
+        } else {
+            remote.clone()
+        };
+        let res = async {
+            // Keep the verified prefix intact. Restricted SFTP accounts without
+            // server-side copy restart from byte zero on the private staging path.
+            let mut start = 0;
+            if offset > 0 && remote.is_absolute() {
+                if self.server_copy(remote, &dest, false).await.is_ok()
+                    && self.lstat(&dest).await?.metadata.size == Some(offset)
+                {
+                    start = offset;
+                } else if self.exists(&dest).await? {
+                    self.remove_file(&dest).await?;
+                }
+            }
+            let (chan, dedicated) = self.open_transfer_channel().await;
+            let sent = pipelined_upload(
+                chan.clone(),
+                local,
+                &dest,
+                start,
+                if original.is_some() {
+                    Some(0o600)
+                } else {
+                    mode
+                },
+                self.tuning(),
+                metrics,
+                limiter,
+                cancel.clone(),
+            )
+            .await;
+            if dedicated {
+                let _ = chan.close_session();
+            }
+            if start + sent? != size {
+                return Err(CoreError::Protocol(format!(
+                    "incomplete SFTP upload: {remote}"
+                )));
+            }
+            self.verify_upload(&dest, expected).await?;
+            if let Some(before) = &original {
+                let staged = self.lstat(&dest).await?;
+                if !staged.is_file() || staged.metadata.size != Some(size) {
+                    return Err(CoreError::Protocol(format!(
+                        "invalid staged upload: {dest}"
+                    )));
+                }
+                if self.caps.contains(Capabilities::POSIX_PERMS)
+                    && let Some(bits) = mode.or_else(|| before.permissions.map(|p| p.rwx_bits()))
+                {
+                    self.chmod(&dest, ChmodOptions::single(bits)).await?;
+                }
+                let current = self.lstat(remote).await?;
+                if !current.is_file()
+                    || current.metadata.size != before.size
+                    || current.metadata.mtime != before.mtime
+                {
+                    return Err(CoreError::Protocol(format!(
+                        "destination changed during upload: {remote}"
+                    )));
+                }
+                let latest = local.metadata()?;
+                if latest.len() != size || latest.modified().ok() != source.modified().ok() {
+                    return Err(CoreError::Protocol(format!(
+                        "source changed during upload: {}",
+                        local.display()
+                    )));
+                }
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                self.publish_replacement(&dest, remote).await?;
+            }
+            Ok(size - offset)
+        }
         .await;
-        if dedicated {
-            let _ = chan.close_session();
+        if res.is_err() && original.is_some() {
+            let _ = self.remove_file(&dest).await;
         }
         res
     }
@@ -570,7 +736,9 @@ impl ProtocolSession for SftpSessionHandle {
             let mut offset = 0;
             loop {
                 let chunk = self.read_range(path, offset, 1024 * 1024).await?;
-                if chunk.is_empty() { break; }
+                if chunk.is_empty() {
+                    break;
+                }
                 offset += chunk.len() as u64;
                 digest.update(chunk);
             }
@@ -583,7 +751,13 @@ impl ProtocolSession for SftpSessionHandle {
         // Pure SFTP walk works universally (even on ForceCommand internal-sftp servers where exec is disabled)
         // and yields full FileEntry metadata directly.
         let _ = attrs_to_metadata; // ensure helper remains linked
-        find_sftp_walk(&self.raw, root, query, self.conn.as_ref().is_some_and(|c| c.config.follow_symlinks)).await
+        find_sftp_walk(
+            &self.raw,
+            root,
+            query,
+            self.conn.as_ref().is_some_and(|c| c.config.follow_symlinks),
+        )
+        .await
     }
 
     async fn exec_command(&self, cmd: &str) -> CoreResult<CommandOutput> {
@@ -591,7 +765,9 @@ impl ProtocolSession for SftpSessionHandle {
     }
 
     fn open_terminal_args(&self, path: &RemotePath) -> Vec<String> {
-        let Some(conn) = &self.conn else { return vec![] };
+        let Some(conn) = &self.conn else {
+            return vec![];
+        };
         let mut args = conn.config.terminal_args.clone();
         let remote_cmd = format!("cd {} && exec $SHELL -l", path.shell_quote());
         args.push(remote_cmd);

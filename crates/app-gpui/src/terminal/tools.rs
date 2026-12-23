@@ -1,5 +1,6 @@
 use super::*;
 use crate::i18n::tr;
+use alacritty_terminal::{Term, sync::FairMutex, term::cell::Flags};
 use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Direction, Line, Point, Side},
@@ -7,6 +8,10 @@ use alacritty_terminal::{
     term::search::{RegexIter, RegexSearch},
 };
 use gpui::Keystroke;
+use std::sync::{
+    Weak,
+    atomic::{AtomicI64, Ordering},
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tool {
@@ -22,10 +27,137 @@ pub(super) enum Tool {
 pub(super) struct Hit {
     label: String,
     value: Option<String>,
-    target: Option<(usize, usize, Point, Point)>,
+    target: Option<SearchTarget>,
 }
+
+#[derive(Clone)]
+struct SearchTarget {
+    session: uuid::Uuid,
+    start: Point,
+    end: Point,
+    scroll: i64,
+    columns: usize,
+}
+
+impl SearchTarget {
+    fn positions(&self, term: &Term<session::Listener>, scroll: i64) -> Option<(Point, Point)> {
+        let delta = i32::try_from(scroll - self.scroll).ok()?;
+        let (mut start, mut end) = (self.start, self.end);
+        start.line.0 = start.line.0.checked_sub(delta)?;
+        end.line.0 = end.line.0.checked_sub(delta)?;
+        (self.columns == term.columns()
+            && start.line >= term.topmost_line()
+            && end.line <= term.bottommost_line())
+        .then_some((start, end))
+    }
+}
+
+struct SearchPane {
+    session: uuid::Uuid,
+    title: String,
+    term: Arc<FairMutex<Term<session::Listener>>>,
+    scrolled: Arc<AtomicI64>,
+}
+
+impl SearchPane {
+    fn scan(&self, re: &mut RegexSearch, request: &Weak<()>, hits: &mut Vec<Hit>) {
+        let limit = hits.len() + 50;
+        let mut next: Option<i64> = None;
+        // Bound each critical section so rendering and output parsing can run
+        // between blocks even on a miss across 200,000 history rows.
+        while request.strong_count() > 0 && hits.len() < limit {
+            let term = self.term.lock();
+            let scroll = self.scrolled.load(Ordering::Relaxed);
+            let bottom = term.bottommost_line().0;
+            let last = next.map_or(i64::from(bottom), |row| row - scroll);
+            if last < i64::from(term.topmost_line().0) {
+                break;
+            }
+            let last = Line(last.min(i64::from(bottom)) as i32);
+            let mut first = (last - 127i32).max(term.topmost_line());
+            // Keep soft-wrapped lines together unless one line alone would
+            // hold the lock for more than a second block.
+            while first > term.topmost_line()
+                && last.0 - first.0 < 255
+                && term.grid()[Point::new(first - 1, term.last_column())]
+                    .flags
+                    .contains(Flags::WRAPLINE)
+            {
+                first -= 1i32;
+            }
+            let start = Point::new(last, term.last_column());
+            let end = Point::new(first, Column(0));
+            for m in RegexIter::new(start, end, Direction::Left, &term, re).take(limit - hits.len())
+            {
+                let text = term.bounds_to_string(
+                    Point::new(m.start().line, Column(0)),
+                    Point::new(m.end().line, term.last_column()),
+                );
+                hits.push(Hit {
+                    label: format!("{}    {}", self.title, text.trim()),
+                    value: None,
+                    target: Some(SearchTarget {
+                        session: self.session,
+                        start: *m.start(),
+                        end: *m.end(),
+                        scroll,
+                        columns: term.columns(),
+                    }),
+                });
+            }
+            next = Some(i64::from(first.0) - 1 + scroll);
+        }
+    }
+}
+
 impl Workspace {
-    pub(super) fn start_tool(&mut self, tool: Tool) {
+    fn start_global_search(&mut self, cx: &mut Context<Self>) {
+        let pattern =
+            super::input::build_search_pattern(&self.tool_query, self.tool_regex, self.tool_case);
+        let mut panes = Vec::new();
+        for (t, tab) in self.tabs.iter().enumerate() {
+            for (i, p) in tab.panes.iter().enumerate() {
+                panes.push(SearchPane {
+                    title: format!("{} · {}    {}", t + 1, i + 1, p.title),
+                    session: p.session.id,
+                    term: p.session.term.clone(),
+                    scrolled: p.session.scrolled.clone(),
+                });
+            }
+        }
+        // Only the current query owns a strong reference. Replacing it
+        // cancels scans and invalidates results already waiting on the UI.
+        let request = Arc::downgrade(self.global_search.insert(Arc::new(())));
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(70));
+        let task = cx.background_executor().spawn(async move {
+            delay.await;
+            let mut hits = Vec::new();
+            if request.strong_count() > 0
+                && let Ok(mut re) = RegexSearch::new(&pattern)
+            {
+                for pane in panes {
+                    pane.scan(&mut re, &request, &mut hits);
+                }
+            }
+            (request, hits)
+        });
+        cx.spawn(async move |this, cx| {
+            let (request, hits) = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if request.strong_count() > 0 && s.tool == Some(Tool::Global) {
+                    s.global_search = None;
+                    s.hits = hits;
+                    s.tool_index = 0;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn start_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
         self.tool = Some(tool);
         self.tool_query.clear();
         self.tool_prefix.clear();
@@ -49,16 +181,18 @@ impl Workspace {
             Tool::PasteEdit => {}
             _ => {}
         }
-        self.refresh_tool();
+        self.refresh_tool(cx);
     }
     pub(super) fn start_paste_edit(&mut self, text: String) {
+        self.global_search = None;
         self.tool = Some(Tool::PasteEdit);
         self.tool_query = text.replace("\r\n", "\n");
         self.tool_prefix.clear();
         self.hits.clear();
         self.tool_index = 0;
     }
-    pub(super) fn refresh_tool(&mut self) {
+    pub(super) fn refresh_tool(&mut self, cx: &mut Context<Self>) {
+        self.global_search = None;
         self.tool_index = 0;
         let query = self.tool_query.to_lowercase();
         self.hits = match self.tool {
@@ -142,41 +276,8 @@ impl Workspace {
                 hits
             }
             Some(Tool::Global) if !self.tool_query.is_empty() => {
-                let mut hits = vec![];
-                let pattern = super::input::build_search_pattern(
-                    &self.tool_query,
-                    self.tool_regex,
-                    self.tool_case,
-                );
-                if let Ok(mut re) = RegexSearch::new(&pattern) {
-                    for (t, tab) in self.tabs.iter().enumerate() {
-                        for (i, p) in tab.panes.iter().enumerate() {
-                            let term = p.session.term.lock();
-                            let start = Point::new(term.bottommost_line(), term.last_column());
-                            let end = Point::new(term.topmost_line(), Column(0));
-                            for m in
-                                RegexIter::new(start, end, Direction::Left, &term, &mut re).take(50)
-                            {
-                                let text = term.bounds_to_string(
-                                    Point::new(m.start().line, Column(0)),
-                                    Point::new(m.end().line, term.last_column()),
-                                );
-                                hits.push(Hit {
-                                    label: format!(
-                                        "{} · {}    {}    {}",
-                                        t + 1,
-                                        i + 1,
-                                        p.title,
-                                        text.trim()
-                                    ),
-                                    value: None,
-                                    target: Some((t, i, *m.start(), *m.end())),
-                                });
-                            }
-                        }
-                    }
-                }
-                hits
+                self.start_global_search(cx);
+                Vec::new()
             }
             Some(Tool::Integrate) => vec![Hit {
                 label: tr("确认当前是空白 zsh / bash 提示符，按 ↵ 插入脚本，再按 ↵ 执行").into(),
@@ -186,7 +287,7 @@ impl Workspace {
             _ => vec![],
         }
     }
-    pub(super) fn tool_input(&mut self, text: &str) {
+    pub(super) fn tool_input(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.tool == Some(Tool::Integrate) {
             return;
         }
@@ -203,8 +304,19 @@ impl Workspace {
                 .filter(|c| !c.is_control())
                 .take(256usize.saturating_sub(self.tool_query.chars().count())),
         );
-        self.refresh_tool()
+        self.refresh_tool(cx)
     }
+    fn dismiss_tool(&mut self, cx: &mut Context<Self>) {
+        self.global_search = None;
+        self.tool = None;
+        self.hits.clear();
+        self.tool_query.clear();
+        self.tool_prefix.clear();
+        self.tool_index = 0;
+        self.marked.clear();
+        cx.notify();
+    }
+
     fn choose_hit(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.tool == Some(Tool::PasteEdit) {
             let text = self.tool_query.clone();
@@ -214,9 +326,7 @@ impl Workspace {
                     p.session.paste(&text);
                 }
             }
-            self.tool = None;
-            self.hits.clear();
-            cx.notify();
+            self.dismiss_tool(cx);
             return;
         }
         let Some(hit) = self.hits.get(i).cloned() else {
@@ -230,17 +340,26 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Some((t, p, a, b)) = hit.target {
+        if let Some(target) = hit.target {
+            let Some((t, p)) = self.tabs.iter().enumerate().find_map(|(t, tab)| {
+                tab.panes
+                    .iter()
+                    .position(|p| p.session.id == target.session)
+                    .map(|p| (t, p))
+            }) else {
+                self.refresh_tool(cx);
+                cx.notify();
+                return;
+            };
             self.commit_settings_field(cx);
             self.active = t;
             self.tabs[t].active = p;
             self.maximized = false;
             self.prefs.selected = self.tabs[t].profile;
             self.prefs.apply(w);
-            let mut term = self.tabs[t].panes[p].session.term.lock();
-            if a.line >= term.topmost_line()
-                && b.line <= term.bottommost_line()
-                && b.column <= term.last_column()
+            let session = &self.tabs[t].panes[p].session;
+            let mut term = session.term.lock();
+            if let Some((a, b)) = target.positions(&term, session.scrolled.load(Ordering::Relaxed))
             {
                 let mut sel = Selection::new(SelectionType::Simple, a, Side::Left);
                 sel.update(b, Side::Right);
@@ -268,10 +387,8 @@ impl Workspace {
                 _ => p.session.paste(&hit.label),
             }
         }
-        self.tool = None;
-        self.hits.clear();
+        self.dismiss_tool(cx);
         self.checkpoint(w);
-        cx.notify();
     }
     pub(super) fn tool_key(
         &mut self,
@@ -279,35 +396,34 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if k.key == "escape" {
+            self.dismiss_tool(cx);
+            return true;
+        }
         if matches!(self.tool, Some(Tool::History | Tool::PasteHistory)) {
-            let switch = match k.key.as_str() {
-                "r" if k.modifiers.platform => Some(Tool::History),
-                "h" if k.modifiers.platform && k.modifiers.shift => Some(Tool::PasteHistory),
-                "tab" if self.tool == Some(Tool::History) => Some(Tool::PasteHistory),
-                "tab" => Some(Tool::History),
+            let switch = match self.prefs.shortcuts.action(k, false) {
+                Some(Action::Tool(tool @ (Tool::History | Tool::PasteHistory))) => Some(tool),
+                _ if k.key == "tab" && self.tool == Some(Tool::History) => Some(Tool::PasteHistory),
+                _ if k.key == "tab" => Some(Tool::History),
                 _ => None,
             };
             if let Some(next) = switch {
                 self.tool = Some(next);
-                self.refresh_tool();
+                self.refresh_tool(cx);
                 cx.notify();
                 return true;
             }
         }
         if self.tool == Some(Tool::PasteEdit) {
             match k.key.as_str() {
-                "escape" => {
-                    self.tool = None;
-                    self.hits.clear();
-                }
                 "enter" if k.modifiers.platform => self.choose_hit(0, w, cx),
-                "enter" => self.tool_input("\n"),
+                "enter" => self.tool_input("\n", cx),
                 "backspace" => {
                     self.tool_query.pop();
                 }
                 "v" if k.modifiers.platform => {
                     if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.tool_input(&t);
+                        self.tool_input(&t, cx);
                     }
                 }
                 _ => return k.modifiers.platform,
@@ -316,10 +432,6 @@ impl Workspace {
             return true;
         }
         match k.key.as_str() {
-            "escape" => {
-                self.tool = None;
-                self.hits.clear();
-            }
             "enter" => self.choose_hit(self.tool_index, w, cx),
             "up" => self.tool_index = self.tool_index.saturating_sub(1),
             "down" | "tab" => {
@@ -327,11 +439,11 @@ impl Workspace {
             }
             "e" if k.modifiers.platform && self.tool == Some(Tool::Global) => {
                 self.tool_regex = !self.tool_regex;
-                self.refresh_tool();
+                self.refresh_tool(cx);
             }
             "i" if k.modifiers.platform && self.tool == Some(Tool::Global) => {
                 self.tool_case = !self.tool_case;
-                self.refresh_tool();
+                self.refresh_tool(cx);
             }
             "e" if k.modifiers.platform && self.tool == Some(Tool::PasteHistory) => {
                 if let Some(val) = self.hits.get(self.tool_index).and_then(|h| h.value.clone()) {
@@ -341,12 +453,12 @@ impl Workspace {
             "backspace" => {
                 if self.tool_query.len() > self.tool_prefix.len() {
                     self.tool_query.pop();
-                    self.refresh_tool();
+                    self.refresh_tool(cx);
                 }
             }
             "v" if k.modifiers.platform => {
                 if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.tool_input(&t)
+                    self.tool_input(&t, cx)
                 }
             }
             _ => return k.modifiers.platform,
@@ -354,13 +466,87 @@ impl Workspace {
         cx.notify();
         true
     }
+
+    pub(super) fn search_options(
+        &self,
+        inline: Option<&input::SearchState>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let global = inline.is_none();
+        let mut options = div().flex_none().flex().items_center().gap(px(3.));
+        for (regex, label, hint, active) in [
+            (
+                true,
+                ".*",
+                tf!("正则表达式", "Regular expression"),
+                inline.map_or(self.tool_regex, |search| search.regex),
+            ),
+            (
+                false,
+                "Aa",
+                tf!("区分大小写", "Match case"),
+                inline.map_or(self.tool_case, |search| search.case_sensitive),
+            ),
+        ] {
+            options = options.child(
+                div()
+                    .id((
+                        if global {
+                            "global-option"
+                        } else {
+                            "search-option"
+                        },
+                        regex as usize,
+                    ))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .w(px(28.))
+                    .h(px(20.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .tooltip(tabs::hint(hint))
+                    .font_family(theme::mono_font())
+                    .text_size(px(12.))
+                    .text_color(theme::text_secondary())
+                    .when(active, |d| {
+                        d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
+                    })
+                    .when(!active, |d| d.hover(|d| d.bg(theme::bg_hover())))
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, _, cx| {
+                            if global {
+                                if regex {
+                                    s.tool_regex = !s.tool_regex;
+                                } else {
+                                    s.tool_case = !s.tool_case;
+                                }
+                                s.refresh_tool(cx);
+                            } else if let Some(search) = &mut s.search {
+                                if regex {
+                                    search.regex = !search.regex;
+                                } else {
+                                    search.case_sensitive = !search.case_sensitive;
+                                }
+                                s.find(false, false);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        options
+    }
+
     pub(super) fn tool_view(&self, tool: Tool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let title = match tool {
             Tool::Global => tr("全部终端"),
             Tool::History => tr("命令历史"),
             Tool::Dirs => tr("历史目录 (↵ 填入 cd 命令)"),
             Tool::Complete => tr("自动补全"),
-            Tool::PasteHistory => tr("粘贴历史 (⌘E 编辑后粘贴)"),
+            Tool::PasteHistory => tr("粘贴历史"),
             Tool::PasteEdit => tr("编辑后粘贴 (⌘↵ 粘贴 · Esc 取消)"),
             Tool::Integrate => tr("启用当前 Shell 的目录与命令标记"),
         };
@@ -371,38 +557,46 @@ impl Workspace {
             .absolute()
             .inset_0()
             .occlude()
+            .when(!board, |d| d.bg(theme::modal_backdrop()))
             .flex()
             .items_center()
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    s.tool = None;
-                    s.hits.clear();
-                    cx.notify();
-                }),
+                cx.listener(|s, _, _, cx| s.dismiss_tool(cx)),
             );
         let card =
             div()
-                .w(px(if board { 476. } else { 660. }))
-                .p(px(14.))
-                .bg(theme::bg_sidebar())
+                .w(px(if board { 496. } else { 660. }))
+                .p(px(if board { 12. } else { 18. }))
+                .bg(theme::bg_surface())
                 .border_1()
-                .border_color(theme::border_strong())
-                .rounded(px(10.))
+                .border_color(theme::border())
+                .rounded(px(12.))
                 .shadow_lg()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(4.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .text_color(theme::accent_cyan())
+                        .mb(px(6.))
+                        .text_color(theme::text_primary())
                         .text_size(px(13.))
-                        .when(!board, |d| d.child(div().flex_1().child(title)))
+                        .when(!board, |d| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(15.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                        })
                         .when(board, |d| {
                             let mut tabs = div().flex().flex_1().h(px(26.)).items_center();
                             for (id, label, tab) in [
@@ -415,14 +609,14 @@ impl Workspace {
                                     tool == tab,
                                     cx.listener(move |s, _, _, cx| {
                                         s.tool = Some(tab);
-                                        s.refresh_tool();
+                                        s.refresh_tool(cx);
                                         cx.notify();
                                     }),
                                 ));
                             }
                             d.child(tabs).child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(12.))
                                     .text_color(theme::text_secondary())
                                     .child(format!(
                                         "{} / {}   {}",
@@ -436,70 +630,10 @@ impl Workspace {
                                     )),
                             )
                         })
-                        .when(tool == Tool::Global, |d| {
-                            d.child(
-                                div()
-                                    .id("global-regex")
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .font_family(theme::mono_font())
-                                    .text_size(px(11.))
-                                    .bg(if self.tool_regex {
-                                        theme::bg_selected()
-                                    } else {
-                                        theme::bg_elevated().into()
-                                    })
-                                    .text_color(if self.tool_regex {
-                                        theme::accent_cyan()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
-                                    .child(".*")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|s, _, _, cx| {
-                                            s.tool_regex = !s.tool_regex;
-                                            s.refresh_tool();
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("global-case")
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .font_family(theme::mono_font())
-                                    .text_size(px(11.))
-                                    .bg(if self.tool_case {
-                                        theme::bg_selected()
-                                    } else {
-                                        theme::bg_elevated().into()
-                                    })
-                                    .text_color(if self.tool_case {
-                                        theme::accent_cyan()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
-                                    .child("Aa")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|s, _, _, cx| {
-                                            s.tool_case = !s.tool_case;
-                                            s.refresh_tool();
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                        })
                         .when(!board && tool != Tool::PasteEdit, |d| {
                             d.child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(12.))
                                     .text_color(theme::text_secondary())
                                     .child(tf!(
                                         "{} / {}   ↑↓ 选择   ↵ 确认   Esc 关闭",
@@ -512,7 +646,11 @@ impl Workspace {
                                         self.hits.len()
                                     )),
                             )
-                        }),
+                        })
+                        .child(
+                            crate::icons::popup_close("close-tool")
+                                .on_click(cx.listener(|s, _, _, cx| s.dismiss_tool(cx))),
+                        ),
                 )
                 .when(tool == Tool::PasteEdit, |d| {
                     d.child(
@@ -522,57 +660,53 @@ impl Workspace {
                             .max_h(px(280.))
                             .overflow_y_scroll()
                             .p(px(10.))
-                            .rounded(px(6.))
+                            .rounded(px(8.))
                             .bg(theme::bg_base())
                             .border_1()
                             .border_color(theme::border_glow())
                             .font_family(theme::mono_font())
-                            .text_size(px(12.5))
+                            .text_size(px(13.))
                             .text_color(theme::text_primary())
                             .child(format!("{}{}▏", self.tool_query, self.marked)),
                     )
                     .child(
                         div()
                             .flex()
+                            .mt(px(10.))
                             .justify_end()
                             .gap(px(8.))
                             .child(
                                 div()
                                     .id("paste-cancel")
                                     .px(px(10.))
-                                    .h(px(26.))
-                                    .rounded(px(6.))
+                                    .h(px(30.))
+                                    .rounded(px(7.))
                                     .flex()
                                     .items_center()
                                     .cursor_pointer()
-                                    .bg(theme::bg_elevated())
-                                    .border_1()
-                                    .border_color(theme::border_strong())
                                     .text_color(theme::text_secondary())
-                                    .text_size(px(12.))
+                                    .text_size(px(13.))
                                     .hover(|d| d.bg(theme::bg_hover()))
                                     .child(tr("取消"))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|s, _, _, cx| {
-                                            s.tool = None;
-                                            s.hits.clear();
-                                            cx.notify();
-                                        }),
+                                        cx.listener(|s, _, _, cx| s.dismiss_tool(cx)),
                                     ),
                             )
                             .child(
                                 div()
                                     .id("paste-confirm")
                                     .px(px(12.))
-                                    .h(px(26.))
-                                    .rounded(px(6.))
+                                    .h(px(30.))
+                                    .rounded(px(7.))
                                     .flex()
                                     .items_center()
                                     .cursor_pointer()
-                                    .bg(theme::accent_blue())
-                                    .text_color(theme::bg_base())
-                                    .text_size(px(12.))
+                                    .bg(theme::accent_cyan())
+                                    .text_color(theme::on_accent())
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .hover(|d| d.opacity(0.9))
                                     .child(tr("粘贴到终端 (⌘↵)"))
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -584,21 +718,40 @@ impl Workspace {
                 .when(!matches!(tool, Tool::Integrate | Tool::PasteEdit), |d| {
                     d.child(
                         div()
-                            .p(px(9.))
-                            .rounded(px(6.))
+                            .px(px(10.))
+                            .h(px(35.))
+                            .mb(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(8.))
                             .bg(theme::bg_base())
-                            .truncate()
-                            .child(format!("{}{}▏", self.tool_query, self.marked)),
+                            .child(Icon::Search.view(16.).text_color(theme::accent_cyan()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_ellipsis_start()
+                                    .text_size(px(13.))
+                                    .child(format!("{}{}▏", self.tool_query, self.marked)),
+                            )
+                            .when(tool == Tool::Global, |d| {
+                                d.child(self.search_options(None, cx))
+                            }),
                     )
                 })
                 .when(tool != Tool::PasteEdit && self.hits.is_empty(), |d| {
                     d.child(
                         div()
-                            .p(px(8.))
+                            .py(px(14.))
+                            .text_center()
                             .text_size(px(13.))
                             .text_color(theme::text_secondary())
                             .child(if tool == Tool::Global && self.tool_query.is_empty() {
                                 tr("输入关键词，搜索所有标签和分屏")
+                            } else if tool == Tool::Global && self.global_search.is_some() {
+                                tr("正在搜索…")
                             } else {
                                 tr("没有匹配项")
                             }),
@@ -609,19 +762,21 @@ impl Workspace {
                         |(i, hit)| {
                             div()
                                 .id(("hit", i))
-                                .px(px(8.))
-                                .py(px(5.))
+                                .px(px(10.))
+                                .h(px(30.))
                                 .text_size(px(13.))
-                                .rounded(px(5.))
+                                .rounded(px(7.))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
                                 .cursor_pointer()
                                 .when(i == self.tool_index, |d| {
-                                    d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
+                                    d.bg(theme::bg_selected()).text_color(theme::text_primary())
                                 })
-                                .hover(|d| d.bg(theme::bg_hover()))
-                                .child(div().flex_1().truncate().child(hit.label.clone()))
+                                .when(i != self.tool_index, |d| {
+                                    d.hover(|d| d.bg(theme::bg_hover()))
+                                })
+                                .child(div().flex_1().min_w_0().truncate().child(hit.label.clone()))
                                 .when(tool == Tool::PasteHistory, |d| {
                                     let val = hit.value.clone().unwrap_or_default();
                                     d.child(crate::app::tiny_btn(
@@ -655,4 +810,51 @@ impl Workspace {
 }
 fn word(c: char) -> bool {
     c.is_alphanumeric() || "_./~-:".contains(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Write, os::unix::net::UnixStream};
+
+    #[test]
+    fn global_search_can_stop_and_find_wrapped_results_in_old_history() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let text = format!(
+            "head\r\nhead\r\n{}needle\r\n{}",
+            " ".repeat(98),
+            "other\r\n".repeat(383)
+        );
+        peer.write_all(&(text.len() as u32).to_be_bytes()).unwrap();
+        peer.write_all(text.as_bytes()).unwrap();
+        let (session, mut events) =
+            Session::connect(uuid::Uuid::new_v4(), client, false, 1000).unwrap();
+        events.blocking_recv().unwrap();
+        let pane = SearchPane {
+            title: "1 · 1".into(),
+            session: session.id,
+            term: session.term.clone(),
+            scrolled: session.scrolled.clone(),
+        };
+        let mut hits = Vec::new();
+        let active = Arc::new(());
+        let request = Arc::downgrade(&active);
+        pane.scan(
+            &mut RegexSearch::new("needle").unwrap(),
+            &request,
+            &mut hits,
+        );
+        assert_eq!(hits.len(), 1);
+        let target = hits[0].target.as_ref().unwrap();
+        assert_eq!(target.end.line.0 - target.start.line.0, 1);
+        let (start, _) = target
+            .positions(&pane.term.lock(), target.scroll + 2)
+            .unwrap();
+        assert_eq!(start.line.0, target.start.line.0 - 2);
+        pane.scan(&mut RegexSearch::new("other").unwrap(), &request, &mut hits);
+        assert_eq!(hits.len(), 51);
+        drop(active);
+        pane.scan(&mut RegexSearch::new("other").unwrap(), &request, &mut hits);
+        assert_eq!(hits.len(), 51);
+    }
 }

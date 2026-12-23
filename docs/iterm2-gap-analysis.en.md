@@ -1,5 +1,7 @@
 # OreoTerm and iTerm2 feature comparison
 
+**2026-12-23 update**  The comparison below is historical. The app now supports moving tabs, named workspaces, one-shot broadcasts, a global shortcut and named tmux reattachment. Settings now uses sidebar navigation with [34 customizable actions and a global shortcut](../README.en.md#customize-shortcuts). Native tmux control mode is still separate. See the [Session menu](../README.en.md#session-menu).
+
 [简体中文](iterm2-gap-analysis.md) | **English**
 
 Reviewed on 2026-12-19 against commit `2e5c0fd` plus the current fixes, using the iTerm2 [feature list](https://iterm2.com/features.html), [manual](https://iterm2.com/documentation.html) and [menu reference](https://iterm2.com/documentation-menu-items.html). The live feature list changes. Availability can depend on the release, OS, remote configuration or companion app. This review includes no head-to-head performance measurements.
@@ -39,5 +41,5 @@ Reviewed on 2026-12-19 against commit `2e5c0fd` plus the current fixes, using th
 ## Verification and maintenance
 
 - Check menus and reachable actions before releases. Distinguish running a program in a terminal from controlling its sessions through the client.
-- On macOS, press `⌘,` twice, switch pages, split horizontally and try ⌘W, Esc, the red button and Done. Esc cancels an active edit or shortcut recording first. Verify that terminal input goes to the focused window and progress remains manual.
+- On macOS, press `⌘,` twice, switch pages, split horizontally and try ⌘W, Esc and the red close button in the native title bar. Reopen Settings to verify that changes were saved. Esc cancels an active edit or shortcut recording first. Verify that terminal input goes to the focused window and progress remains manual.
 - Measure input latency and memory without extensions first. Compare the same tab count, scrollback and output rate. Priorities reflect multi-host workflows and do not imply a completion percentage.

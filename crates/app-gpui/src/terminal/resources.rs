@@ -391,7 +391,7 @@ impl Workspace {
             .pl(px(10.))
             .border_l_1()
             .border_color(theme::border())
-            .text_size(px(11.))
+            .text_size(px(12.))
             .text_color(theme::text_secondary());
         let plan = layout(
             options,
@@ -400,23 +400,13 @@ impl Workspace {
         );
         let mut overflow = Vec::new();
         for (index, item) in options.metrics().enumerate() {
-            let (title, hint, color, channel) = match item {
-                Item::Cpu => ("CPU", tr("处理器使用率"), theme::accent_cyan(), Some(0)),
-                Item::Memory => ("RAM", tr("内存使用率"), theme::accent_green(), Some(1)),
-                Item::Swap => ("Swap", tr("交换空间使用率"), theme::accent_amber(), Some(2)),
-                Item::Download => ("↓", tr("网络接收速率"), theme::accent_blue(), Some(3)),
-                Item::Upload => ("↑", tr("网络发送速率"), theme::badge_link(), Some(4)),
-                Item::Disk => (
-                    "",
-                    tr("系统盘容量未知"),
-                    match disk.map(Disk::percentage) {
-                        Some(v) if v >= 95. => theme::accent_red(),
-                        Some(v) if v >= 85. => theme::accent_amber(),
-                        Some(_) => theme::accent_cyan(),
-                        None => theme::text_secondary(),
-                    },
-                    None,
-                ),
+            let (title, hint, channel) = match item {
+                Item::Cpu => ("CPU", tr("处理器使用率"), Some(0)),
+                Item::Memory => ("RAM", tr("内存使用率"), Some(1)),
+                Item::Swap => ("Swap", tr("交换空间使用率"), Some(2)),
+                Item::Download => ("↓", tr("网络接收速率"), Some(3)),
+                Item::Upload => ("↑", tr("网络发送速率"), Some(4)),
+                Item::Disk => ("", tr("系统盘容量未知"), None),
                 _ => continue,
             };
             let rate = match item {
@@ -426,6 +416,12 @@ impl Workspace {
                 _ => channel.and_then(|i| values.map(|v| v[i])),
             };
             let percent = !matches!(item, Item::Download | Item::Upload);
+            let color = match (item, rate) {
+                (Item::Disk, Some(v)) if v >= 95. => theme::accent_red(),
+                (Item::Disk, Some(v)) if v >= 85. => theme::accent_amber(),
+                (Item::Disk, _) => theme::text_secondary(),
+                _ => theme::accent_cyan(),
+            };
             let value = match rate {
                 None if series
                     .is_none_or(|s| !s.failed && (s.last.is_none() || item != Item::Disk)) =>
@@ -469,7 +465,11 @@ impl Workspace {
                     d.child(Icon::Drive.view(15.).text_color(color))
                 })
                 .when(item != Item::Disk, |d| {
-                    d.child(div().text_color(color).child(title))
+                    d.child(
+                        div()
+                            .text_color(if percent { theme::text_muted() } else { color })
+                            .child(title),
+                    )
                 })
                 .child(
                     div()
@@ -490,7 +490,7 @@ impl Workspace {
                     cell = cell.child(crate::sparkline::metric_sparkline(
                         s.values.iter().map(|v| v[i]).collect(),
                         color,
-                        theme::tint(color, 0.33),
+                        theme::tint(color, 0.20),
                         theme::tint(color, 0.),
                         if percent { 100. } else { 1. },
                         px(34.),
@@ -506,10 +506,10 @@ impl Workspace {
                     .id("status-more")
                     .rounded(px(4.))
                     .px(px(4.))
-                    .bg(theme::bg_elevated())
+                    .bg(theme::bg_surface())
                     .hover(|d| d.bg(theme::bg_selected()))
                     .tooltip(tabs::hint(overflow.join("\n")))
-                    .text_color(theme::accent_cyan())
+                    .text_color(theme::text_secondary())
                     .child(format!("+{}", overflow.len())),
             );
         }

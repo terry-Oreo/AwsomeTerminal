@@ -304,7 +304,9 @@ impl SftpPool {
     {
         let mut last_err = None;
         for attempt in 0..attempts.max(1) {
-            let session = self.acquire(profile, creds, Arc::clone(&interaction)).await?;
+            let session = self
+                .acquire(profile, creds, Arc::clone(&interaction))
+                .await?;
             match op(session).await {
                 Ok(val) => return Ok(val),
                 Err(err) if err.is_retryable() && attempt + 1 < attempts.max(1) => {

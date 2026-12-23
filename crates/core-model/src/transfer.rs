@@ -11,8 +11,20 @@ pub type TransferId = Uuid;
 pub enum TransferDirection {
     Download,
     Upload,
+    DownloadDirectory,
+    UploadDirectory,
     ServerCopy,
     Sync,
+}
+
+impl TransferDirection {
+    pub fn is_directory(self) -> bool {
+        matches!(self, Self::DownloadDirectory | Self::UploadDirectory)
+    }
+
+    pub fn is_download(self) -> bool {
+        matches!(self, Self::Download | Self::DownloadDirectory)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

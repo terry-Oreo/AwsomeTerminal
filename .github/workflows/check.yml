@@ -1,0 +1,41 @@
+name: macOS checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workspace:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Fetch the exact revision
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          format=sha1
+          if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init --object-format="$format"
+          git fetch --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
+      - name: Prepare stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace --all-targets --locked
+        env:
+          RUSTFLAGS: -Dwarnings
+      - run: cargo test --workspace --locked -- --skip live_macos_mount_nfs_smoke
+      - name: Verify loopback NFS mounting
+        run: cargo test --locked -p core-vfs --test vfs_integration live_macos_mount_nfs_smoke -- --exact

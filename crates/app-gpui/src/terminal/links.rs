@@ -58,17 +58,28 @@ fn trim_url_trailing(raw: &str) -> &str {
     s
 }
 
-fn logical_line_at<T: EventListener>(term: &Term<T>, point: Point) -> (String, Vec<Point>, Option<usize>) {
+fn logical_line_at<T: EventListener>(
+    term: &Term<T>,
+    point: Point,
+) -> (String, Vec<Point>, Option<usize>) {
     let grid = term.grid();
     let topmost = term.topmost_line();
     let bottommost = term.bottommost_line();
     let last_col = term.last_column();
     let mut start_line = point.line;
-    while start_line > topmost && grid[Point::new(start_line - 1, last_col)].flags.contains(Flags::WRAPLINE) {
+    while start_line > topmost
+        && grid[Point::new(start_line - 1, last_col)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    {
         start_line -= 1;
     }
     let mut end_line = point.line;
-    while end_line < bottommost && grid[Point::new(end_line, last_col)].flags.contains(Flags::WRAPLINE) {
+    while end_line < bottommost
+        && grid[Point::new(end_line, last_col)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    {
         end_line += 1;
     }
 
@@ -149,13 +160,24 @@ pub fn detect_link_in_text(
             let resolved = if raw_path.starts_with('/') {
                 raw_path.to_owned()
             } else if let Some(base) = cwd {
-                format!("{}/{}", base.to_string_lossy().trim_end_matches('/'), raw_path.trim_start_matches("./"))
+                format!(
+                    "{}/{}",
+                    base.to_string_lossy().trim_end_matches('/'),
+                    raw_path.trim_start_matches("./")
+                )
             } else {
                 continue;
             };
             return Some((full.start(), full.end(), LinkTarget::RemotePath(resolved)));
         } else if let Some(path) = resolve_local_candidate(raw_path, cwd) {
-            return Some((full.start(), full.end(), LinkTarget::LocalPath { path, line: line_num }));
+            return Some((
+                full.start(),
+                full.end(),
+                LinkTarget::LocalPath {
+                    path,
+                    line: line_num,
+                },
+            ));
         }
     }
     None
@@ -187,7 +209,10 @@ mod tests {
         let s = "see (https://example.com/a/b?c=1).";
         let idx = s.find("example").unwrap();
         let (_, _, target) = detect_link_in_text(s, idx, None, false).unwrap();
-        assert_eq!(target, LinkTarget::Url("https://example.com/a/b?c=1".into()));
+        assert_eq!(
+            target,
+            LinkTarget::Url("https://example.com/a/b?c=1".into())
+        );
     }
 
     #[test]
@@ -208,7 +233,11 @@ mod tests {
         );
 
         let rtext = "open ./logs/app.log now";
-        let (_, _, rtarget) = detect_link_in_text(rtext, 8, Some(Path::new("/var/www")), true).unwrap();
-        assert_eq!(rtarget, LinkTarget::RemotePath("/var/www/logs/app.log".into()));
+        let (_, _, rtarget) =
+            detect_link_in_text(rtext, 8, Some(Path::new("/var/www")), true).unwrap();
+        assert_eq!(
+            rtarget,
+            LinkTarget::RemotePath("/var/www/logs/app.log".into())
+        );
     }
 }

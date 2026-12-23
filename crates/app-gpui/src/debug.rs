@@ -1,10 +1,5 @@
 use crate::i18n::tr;
-use crate::{
-    app::tiny_btn,
-    sparkline::metric_sparkline,
-    text_input::TextInput,
-    theme,
-};
+use crate::{app::tiny_btn, sparkline::metric_sparkline, text_input::TextInput, theme};
 use chrono::{DateTime, Local};
 use gpui::{
     App, ClipboardItem, Context, Entity, Focusable, MouseButton, Render, SharedString, Window, div,
@@ -21,8 +16,7 @@ use std::{
 };
 use tracing::{Level, Metadata, Subscriber, field::Visit};
 use tracing_subscriber::{
-    EnvFilter, Layer, filter::filter_fn, layer::Context as LayerContext,
-    prelude::*,
+    EnvFilter, Layer, filter::filter_fn, layer::Context as LayerContext, prelude::*,
 };
 
 const MAX_LOG_ENTRIES: usize = 1000;
@@ -450,11 +444,7 @@ impl FrameTracker {
             (0.0, 0.0)
         } else {
             let sum: f32 = self.durations_ms.iter().copied().sum();
-            let max = self
-                .durations_ms
-                .iter()
-                .copied()
-                .fold(0.0_f32, f32::max);
+            let max = self.durations_ms.iter().copied().fold(0.0_f32, f32::max);
             (sum / self.durations_ms.len() as f32, max)
         };
         FrameSnapshot {
@@ -776,7 +766,12 @@ impl DebugMonitor {
     }
 
     pub fn search_focused(&self, window: &Window, cx: &App) -> bool {
-        self.expanded && self.search_input.read(cx).focus_handle(cx).is_focused(window)
+        self.expanded
+            && self
+                .search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
     }
 
     pub fn clear_search(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1062,7 +1057,10 @@ pub fn toolbar_pill(monitor: &Entity<DebugMonitor>, cx: &App) -> impl IntoElemen
     } else if m.log_counts.warn > 0 {
         (format!("WRN {}", m.log_counts.warn), theme::accent_amber())
     } else {
-        (format!("LOG {}", m.log_counts.total), theme::text_secondary())
+        (
+            format!("LOG {}", m.log_counts.total),
+            theme::text_secondary(),
+        )
     };
     let chevron = if expanded { "▴" } else { "▾" };
     let border_color = if expanded {
@@ -1193,8 +1191,11 @@ impl Render for DebugMonitor {
                 "FPS",
                 format!("{:.0} FPS", self.frames.fps),
                 self.fps_color(),
-                tf!("帧 {:.1}ms · 峰 {:.1}ms", "Frame {:.1}ms · Peak {:.1}ms",
-                    self.frames.avg_frame_ms, self.frames.max_frame_ms
+                tf!(
+                    "帧 {:.1}ms · 峰 {:.1}ms",
+                    "Frame {:.1}ms · Peak {:.1}ms",
+                    self.frames.avg_frame_ms,
+                    self.frames.max_frame_ms
                 ),
                 metric_sparkline(
                     self.fps_history.clone(),
@@ -1210,8 +1211,11 @@ impl Render for DebugMonitor {
                 "CPU",
                 format!("{:.1}%", self.resources.cpu_percent),
                 self.cpu_color(),
-                tf!("{} 线程 · {} 核", "{} threads · {} cores",
-                    self.resources.thread_count, self.resources.cpu_cores
+                tf!(
+                    "{} 线程 · {} 核",
+                    "{} threads · {} cores",
+                    self.resources.thread_count,
+                    self.resources.cpu_cores
                 ),
                 metric_sparkline(
                     self.cpu_history.clone(),
@@ -1268,7 +1272,12 @@ impl Render for DebugMonitor {
                             .text_size(px(11.))
                             .text_color(theme::text_primary())
                             .truncate()
-                            .child(tf!("{} 标签 / {} 分屏", "{} tabs / {} panes", runtime.tabs, runtime.panes)),
+                            .child(tf!(
+                                "{} 标签 / {} 分屏",
+                                "{} tabs / {} panes",
+                                runtime.tabs,
+                                runtime.panes
+                            )),
                     )
                     .child(
                         div()
@@ -1276,8 +1285,11 @@ impl Render for DebugMonitor {
                             .text_size(px(10.))
                             .text_color(theme::text_secondary())
                             .truncate()
-                            .child(tf!("SFTP {} · 挂载 {}", "SFTP {} · Mounts {}",
-                                runtime.file_tabs, runtime.mounts
+                            .child(tf!(
+                                "SFTP {} · 挂载 {}",
+                                "SFTP {} · Mounts {}",
+                                runtime.file_tabs,
+                                runtime.mounts
                             )),
                     )
                     .child(
@@ -1286,7 +1298,9 @@ impl Render for DebugMonitor {
                             .text_size(px(10.))
                             .text_color(theme::text_muted())
                             .truncate()
-                            .child(tf!("{}×{} @{:.0}x · {}帧", "{}×{} @{:.0}x · {} frames",
+                            .child(tf!(
+                                "{}×{} @{:.0}x · {}帧",
+                                "{}×{} @{:.0}x · {} frames",
                                 runtime.viewport_w,
                                 runtime.viewport_h,
                                 runtime.scale_factor,
@@ -1392,7 +1406,11 @@ impl Render for DebugMonitor {
                     ))
                     .child(tiny_btn(
                         "dbg-pause",
-                        if self.paused { tr("继续") } else { tr("暂停") },
+                        if self.paused {
+                            tr("继续")
+                        } else {
+                            tr("暂停")
+                        },
                         cx.listener(|this, _, _, cx| {
                             this.paused = !this.paused;
                             if !this.paused {
@@ -1403,7 +1421,11 @@ impl Render for DebugMonitor {
                     ))
                     .child(tiny_btn(
                         "dbg-copy",
-                        if copied { tr("已复制") } else { tr("复制") },
+                        if copied {
+                            tr("已复制")
+                        } else {
+                            tr("复制")
+                        },
                         cx.listener(|this, _, _, cx| {
                             let text = this
                                 .filtered_logs
@@ -1504,8 +1526,7 @@ impl Render for DebugMonitor {
                             tr("复制此条"),
                             cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
-                                this.copied_until =
-                                    Some(Instant::now() + Duration::from_secs(2));
+                                this.copied_until = Some(Instant::now() + Duration::from_secs(2));
                                 cx.notify();
                             }),
                         ))
@@ -1612,7 +1633,12 @@ mod tests {
 
         store.clear();
         assert_eq!(store.counts(), LogCounts::default());
-        assert!(store.snapshot_filtered(LogFilter::All, "", true).2.is_empty());
+        assert!(
+            store
+                .snapshot_filtered(LogFilter::All, "", true)
+                .2
+                .is_empty()
+        );
     }
 
     #[test]

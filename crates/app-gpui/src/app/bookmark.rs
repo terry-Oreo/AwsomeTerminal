@@ -145,7 +145,8 @@ impl MySftpApp {
                     .with_value(source.port.map(|p| p.to_string()).unwrap_or_default())
             }),
             user: cx.new(|cx| {
-                TextInput::new(if protocol.is_ftp() { "user" } else { "可选" }, cx).with_value(source.username.unwrap_or_default())
+                TextInput::new(if protocol.is_ftp() { "user" } else { "可选" }, cx)
+                    .with_value(source.username.unwrap_or_default())
             }),
             jump: cx.new(|cx| {
                 TextInput::new("user@jump:2222,second", cx)
@@ -164,7 +165,11 @@ impl MySftpApp {
             secret: cx.new(|cx| {
                 TextInput::new(
                     if protocol == ProtocolKind::Sftp {
-                        if editing.is_some_and(|p| p.ssh_login.is_some()) { "留空保留原密码" } else { "填写后存入系统钥匙串" }
+                        if editing.is_some_and(|p| p.ssh_login.is_some()) {
+                            "留空保留原密码"
+                        } else {
+                            "填写后存入系统钥匙串"
+                        }
                     } else if editing.is_some() && protocol == ProtocolKind::S3 {
                         "留空保留原密钥"
                     } else {
@@ -204,10 +209,18 @@ impl MySftpApp {
             }
             let password = if p.protocol == ProtocolKind::Sftp && !p.ssh_key_only() {
                 form.secret.read(cx).value()
-            } else { "" };
-            crate::passwords::save(&self.bridge.store, &crate::passwords::keychain(),
-                &mut p, group, password, form.forget)
-                .map_err(|e| tf!("保存书签失败: {e}", "Could not save bookmark: {e}"))?;
+            } else {
+                ""
+            };
+            crate::passwords::save(
+                &self.bridge.store,
+                &crate::passwords::keychain(),
+                &mut p,
+                group,
+                password,
+                form.forget,
+            )
+            .map_err(|e| tf!("保存书签失败: {e}", "Could not save bookmark: {e}"))?;
             Ok(p)
         });
         match result {
@@ -343,7 +356,12 @@ impl Form {
                 (host, port)
             };
         let mut p = match self.protocol {
-            kind @ (ProtocolKind::Ftp | ProtocolKind::Ftps | ProtocolKind::FtpsImplicit) => SftpProfile { protocol: kind, ..SftpProfile::new(&host) },
+            kind @ (ProtocolKind::Ftp | ProtocolKind::Ftps | ProtocolKind::FtpsImplicit) => {
+                SftpProfile {
+                    protocol: kind,
+                    ..SftpProfile::new(&host)
+                }
+            }
             ProtocolKind::Sftp => SftpProfile::new(&host),
             ProtocolKind::S3 => SftpProfile::new_s3(&host),
         };
@@ -363,7 +381,9 @@ impl Form {
         p.username = value(&self.user);
         p.default_path = value(&self.path);
         if p.protocol.is_ftp() {
-            proto_sftp::rclone::ftp::validate(&p).map_err(|_| tr("请单独填写主机名和 FTP 用户名，端口不要写在主机名中。").to_owned())?;
+            proto_sftp::rclone::ftp::validate(&p).map_err(|_| {
+                tr("请单独填写主机名和 FTP 用户名，端口不要写在主机名中。").to_owned()
+            })?;
         }
         if p.protocol == ProtocolKind::Sftp {
             p.set_ssh_key_only(self.key_only);
@@ -390,7 +410,9 @@ impl Form {
         if self.protocol == ProtocolKind::S3 {
             fields.extend([&self.secret, &self.region, &self.bucket]);
         } else if self.protocol == ProtocolKind::Sftp {
-            if !self.forget && !self.key_only { fields.push(&self.secret); }
+            if !self.forget && !self.key_only {
+                fields.push(&self.secret);
+            }
             fields.push(&self.jump);
         }
         fields.push(&self.path);
@@ -431,11 +453,24 @@ impl Form {
                         }
                         form.error = None;
                         if old != form.protocol {
-                            form.key_only = form.original.as_ref().is_some_and(SftpProfile::ssh_key_only);
+                            form.key_only = form
+                                .original
+                                .as_ref()
+                                .is_some_and(SftpProfile::ssh_key_only);
                             form.forget = false;
-                            form.secret = cx.new(|cx| TextInput::new("保存到系统钥匙串", cx).masked(true));
+                            form.secret =
+                                cx.new(|cx| TextInput::new("保存到系统钥匙串", cx).masked(true));
                             if old.is_ftp() != form.protocol.is_ftp() {
-                                form.user = cx.new(|cx| TextInput::new(if form.protocol.is_ftp() { "user" } else { "可选" }, cx));
+                                form.user = cx.new(|cx| {
+                                    TextInput::new(
+                                        if form.protocol.is_ftp() {
+                                            "user"
+                                        } else {
+                                            "可选"
+                                        },
+                                        cx,
+                                    )
+                                });
                                 for input in [&form.port, &form.secret] {
                                     input.update(cx, |input, cx| input.clear(cx));
                                 }
@@ -460,11 +495,30 @@ impl Form {
             .when(s3 && self.original.is_none(), |d| {
                 d.child(self.preset_picker(cx))
             })
-            .when(ftp, |d| d.child(options(tr("传输安全"))
-                .child(choice("bm-explicit",tr("显式 FTPS"),self.protocol==ProtocolKind::Ftps,|f|f.protocol=ProtocolKind::Ftps))
-                .child(choice("bm-implicit",tr("隐式 FTPS"),self.protocol==ProtocolKind::FtpsImplicit,|f|f.protocol=ProtocolKind::FtpsImplicit))
-                .child(choice("bm-plain",tr("明文 FTP"),self.protocol==ProtocolKind::Ftp,|f|f.protocol=ProtocolKind::Ftp)))
-                .child(ftp_notice(self.protocol)))
+            .when(ftp, |d| {
+                d.child(
+                    options(tr("传输安全"))
+                        .child(choice(
+                            "bm-explicit",
+                            tr("显式 FTPS"),
+                            self.protocol == ProtocolKind::Ftps,
+                            |f| f.protocol = ProtocolKind::Ftps,
+                        ))
+                        .child(choice(
+                            "bm-implicit",
+                            tr("隐式 FTPS"),
+                            self.protocol == ProtocolKind::FtpsImplicit,
+                            |f| f.protocol = ProtocolKind::FtpsImplicit,
+                        ))
+                        .child(choice(
+                            "bm-plain",
+                            tr("明文 FTP"),
+                            self.protocol == ProtocolKind::Ftp,
+                            |f| f.protocol = ProtocolKind::Ftp,
+                        )),
+                )
+                .child(ftp_notice(self.protocol))
+            })
             .child(field(Icon::Bookmark, tr("书签名称"), &self.nickname))
             .when(!self.groups.is_empty(), |d| {
                 let items = std::iter::once((None, tr("未分组").to_string())).chain(
@@ -477,7 +531,7 @@ impl Form {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(Icon::Folder.view(14.).text_color(theme::accent_cyan()))
+                        .child(Icon::Folder.view(14.).text_color(theme::text_muted()))
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -523,35 +577,71 @@ impl Form {
                     .child(field(Icon::Port, tr("端口"), &self.port).w(px(112.))),
             )
             .when(!s3 && !ftp, |d| {
-                d.child(options(tr("SSH 认证"))
-                    .child(choice("bm-auth-auto", tr("自动"), !self.key_only, |f| f.key_only = false))
-                    .child(choice("bm-auth-key", tr("仅密钥 / 证书"), self.key_only, |f| f.key_only = true)))
+                d.child(
+                    options(tr("SSH 认证"))
+                        .child(choice("bm-auth-auto", tr("自动"), !self.key_only, |f| {
+                            f.key_only = false
+                        }))
+                        .child(choice(
+                            "bm-auth-key",
+                            tr("仅密钥 / 证书"),
+                            self.key_only,
+                            |f| f.key_only = true,
+                        )),
+                )
             })
             .child(
                 pair()
                     .child(
                         field(
                             Icon::User,
-                            if s3 { "Access Key ID" } else if ftp { tr("FTP 用户名（必填）") } else { tr("用户名") },
+                            if s3 {
+                                "Access Key ID"
+                            } else if ftp {
+                                tr("FTP 用户名（必填）")
+                            } else {
+                                tr("用户名")
+                            },
                             &self.user,
                         )
                         .flex_1(),
                     )
                     .when(!s3 && !ftp && self.key_only, |d| {
-                        let removing = self.original.as_ref().is_some_and(|p| p.ssh_login.is_some());
-                        d.child(div().flex_1().min_w_0().flex().flex_col().justify_center().gap(px(5.))
-                            .text_size(px(12.)).text_color(theme::text_secondary())
-                            .child(div().flex().items_center().gap(px(5.))
-                                .child(Icon::Key.view(14.).text_color(theme::accent_cyan()))
-                                .child(tr("使用 SSH 配置或 SSH Agent")))
-                            .child(if removing {
-                                div().text_color(theme::accent_red()).child(tr("保存时将移除已记住的密码"))
-                            } else {
-                                div().child(tr("主机可填 ~/.ssh/config 中的别名"))
-                            }))
+                        let removing = self
+                            .original
+                            .as_ref()
+                            .is_some_and(|p| p.ssh_login.is_some());
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .text_color(theme::text_secondary())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(Icon::Key.view(14.).text_color(theme::accent_cyan()))
+                                        .child(tr("使用 SSH 配置或 SSH Agent")),
+                                )
+                                .child(if removing {
+                                    div()
+                                        .text_color(theme::accent_red())
+                                        .child(tr("保存时将移除已记住的密码"))
+                                } else {
+                                    div().child(tr("主机可填 ~/.ssh/config 中的别名"))
+                                }),
+                        )
                     })
                     .when(!s3 && !ftp && !self.forget && !self.key_only, |d| {
-                        d.child(field(Icon::Key, tr("记住 SSH 密码（可选）"), &self.secret).flex_1())
+                        d.child(
+                            field(Icon::Key, tr("记住 SSH 密码（可选）"), &self.secret).flex_1(),
+                        )
                     })
                     .when(s3, |d| {
                         d.child(field(Icon::Key, "Secret Access Key", &self.secret).flex_1())
@@ -565,11 +655,31 @@ impl Form {
                 )
             })
             .when(!s3 && !ftp, |d| {
-                d.when(!self.key_only && self.original.as_ref().is_some_and(|p| p.ssh_login.is_some()), |row| {
-                    row.child(options(tr("钥匙串密码"))
-                        .child(choice("bm-keep",tr("保留或更新"),!self.forget,|f| f.forget=false))
-                        .child(choice("bm-forget",tr("保存时忘记"),self.forget,|f| f.forget=true)))
-                }).child(field(Icon::Network, tr("跳板机 · ProxyJump"), &self.jump))
+                d.when(
+                    !self.key_only
+                        && self
+                            .original
+                            .as_ref()
+                            .is_some_and(|p| p.ssh_login.is_some()),
+                    |row| {
+                        row.child(
+                            options(tr("钥匙串密码"))
+                                .child(choice(
+                                    "bm-keep",
+                                    tr("保留或更新"),
+                                    !self.forget,
+                                    |f| f.forget = false,
+                                ))
+                                .child(choice(
+                                    "bm-forget",
+                                    tr("保存时忘记"),
+                                    self.forget,
+                                    |f| f.forget = true,
+                                )),
+                        )
+                    },
+                )
+                .child(field(Icon::Network, tr("跳板机 · ProxyJump"), &self.jump))
             })
             .child(field(Icon::Folder, tr("默认远程目录"), &self.path))
             .when(s3, |d| {
@@ -674,10 +784,11 @@ impl Form {
                 )
             });
         div()
-            .w(px(552.))
+            .w(px(588.))
+            .max_w(gpui::relative(0.94))
             .flex()
             .flex_col()
-            .rounded(px(16.))
+            .rounded(px(14.))
             .shadow_lg()
             .overflow_hidden()
             .bg(theme::bg_surface())
@@ -697,7 +808,7 @@ impl Form {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(15.))
+                            .text_size(px(16.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title),
                     )
@@ -705,9 +816,15 @@ impl Form {
                         f.protocol = ProtocolKind::Sftp
                     }))
                     .child(choice("bm-ftp", "FTP / FTPS", ftp, |f| {
-                        if !f.protocol.is_ftp() { f.protocol = ProtocolKind::Ftps; }
+                        if !f.protocol.is_ftp() {
+                            f.protocol = ProtocolKind::Ftps;
+                        }
                     }))
-                    .child(choice("bm-s3", "S3", s3, |f| f.protocol = ProtocolKind::S3)),
+                    .child(choice("bm-s3", "S3", s3, |f| f.protocol = ProtocolKind::S3))
+                    .child(crate::icons::popup_close("bm-close").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, w, cx| s.dismiss_bookmark(w, cx)),
+                    )),
             )
             .child(
                 div()
@@ -725,7 +842,7 @@ impl Form {
                     .px(px(20.))
                     .py(px(14.))
                     .bg(theme::bg_sidebar())
-                    .rounded_b(px(15.))
+                    .rounded_b(px(13.))
                     .border_t_1()
                     .border_color(theme::border())
                     .child(
@@ -738,13 +855,13 @@ impl Form {
                             } else {
                                 theme::text_muted()
                             })
-                            .child(
-                                self.error
-                                    .clone()
-                                    .unwrap_or_else(|| if ftp {
-                                        tr("通过 rclone 连接，密码仅在连接时输入。").into()
-                                    } else { tr("Tab 切换字段 · ↵ 保存").into() }),
-                            ),
+                            .child(self.error.clone().unwrap_or_else(|| {
+                                if ftp {
+                                    tr("通过 rclone 连接，密码仅在连接时输入。").into()
+                                } else {
+                                    tr("Tab 切换字段 · ↵ 保存").into()
+                                }
+                            })),
                     )
                     .child(small_btn(
                         "bm-cancel",
@@ -854,6 +971,7 @@ impl MySftpApp {
         let action = |key: &str, icon: Icon, tip: &'static str, color| {
             div()
                 .id(SharedString::from(format!("{key}-{id}")))
+                .group("bookmark-action")
                 .flex_none()
                 .size(px(28.))
                 .flex()
@@ -864,11 +982,20 @@ impl MySftpApp {
                 .tooltip(crate::terminal::hint(tip.to_string()))
                 .hover(move |s| s.bg(theme::tint(color, 0.12)))
                 .active(|d| d.opacity(0.8))
-                .child(icon.view(15.).text_color(color))
+                .child(
+                    icon.view(16.)
+                        .group_hover("bookmark-action", move |i| i.text_color(color)),
+                )
         };
         let launch = Arc::clone(&bm);
         row.child(
-            action("connect-bm", Icon::Connect, tr("连接"), theme::accent_green()).on_mouse_down(
+            action(
+                "connect-bm",
+                Icon::Connect,
+                tr("连接"),
+                theme::accent_cyan(),
+            )
+            .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |app, e: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();

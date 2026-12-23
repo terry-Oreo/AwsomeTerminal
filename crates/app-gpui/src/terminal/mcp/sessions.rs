@@ -228,7 +228,7 @@ mod tests {
         peer.write_all(&(text.len() as u32).to_be_bytes()).unwrap();
         peer.write_all(text).unwrap();
         let (session, mut events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
-        assert!(matches!(events.blocking_recv(), Some(Event::Wakeup)));
+        assert!(matches!(events.blocking_recv(), Some((Event::Wakeup, _))));
         let mut fixture = pane(0, session);
         fixture.mcp = Some(Grant {
             id: Uuid::new_v4(),
@@ -316,7 +316,7 @@ mod tests {
             .unwrap();
         peer.write_all(replay.as_bytes()).unwrap();
         let (session, mut events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
-        assert!(matches!(events.blocking_recv(), Some(Event::Wakeup)));
+        assert!(matches!(events.blocking_recv(), Some((Event::Wakeup, _))));
         let mut ssh = pane(1, session);
         ssh.remote = Some(Remote::from_profile(&core_model::SftpProfile::new(
             "example.test",
