@@ -1,4 +1,4 @@
-use super::{Action, Pane, Workspace, links, session::special_key};
+use super::{Action, Pane, Workspace, links, session::special_key, shortcuts::MappingKind};
 use crate::i18n::tr;
 use alacritty_terminal::{
     grid::Scroll,
@@ -401,6 +401,42 @@ impl Workspace {
             return;
         }
         let shortcut = self.prefs.shortcuts.action(ks, self.show_files);
+        // Match before the editor's special handling of ⌘← / ⌘→, but never
+        // inject input into the PTY underneath a search, editor or IME.
+        if m.platform
+            && !self.show_files
+            && shortcut.is_none()
+            && !self.prefs.shortcuts.mappings.is_empty()
+            && self.search.is_none()
+            && self.marked.is_empty()
+            && self.focus.is_focused(w)
+            && let Some(mapping) = self.prefs.shortcuts.mapping(ks)
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            let Some(pane) = self.current() else { return };
+            if event.is_held
+                || pane.exited
+                || pane.session.term.lock().mode().contains(TermMode::VI)
+            {
+                return;
+            }
+            match mapping.kind {
+                MappingKind::Text => pane.session.input(mapping.value.clone()),
+                MappingKind::Sequence => {
+                    if let Ok(bytes) = mapping.bytes()
+                        && let Some(pane) = self.current_mut()
+                    {
+                        if matches!(bytes.last(), Some(b'\r' | b'\n')) {
+                            pane.begin_submission();
+                        }
+                        pane.session.send_bytes(&bytes);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
         let plain_cmd = m.platform && !m.alt && !m.control && !m.shift && !m.function;
         if self.search.is_some() && self.marked.is_empty() && shortcut.is_none() {
             match key {
@@ -473,9 +509,6 @@ impl Workspace {
                 match key {
                     "," if plain_cmd => Action::Settings,
                     "i" if m.alt && !m.shift && !m.control => Action::DebugMode,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if plain_cmd => {
-                        Action::Select(key.parse::<usize>().unwrap() - 1)
-                    }
                     "c" | "v" | "a" if plain_cmd && !self.show_files => {
                         let Some(pane) = self.current_mut() else {
                             return;

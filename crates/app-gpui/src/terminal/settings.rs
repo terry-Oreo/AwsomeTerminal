@@ -6,8 +6,8 @@ use super::{Action, Workspace, appearance::*, tools::Tool};
 use crate::i18n::tr;
 use crate::{icons::Icon, theme};
 use gpui::{
-    App, Bounds, Context, KeyBinding, Keystroke, Menu, MenuItem, MouseButton, Window, canvas, div,
-    prelude::*, px, rgb,
+    App, Bounds, Context, Focusable, KeyBinding, Keystroke, Menu, MenuItem, MouseButton, Window,
+    canvas, div, prelude::*, px, rgb,
 };
 
 gpui::actions!(
@@ -201,6 +201,12 @@ impl SettingsWindow {
             .is_some_and(|st| st.keys.recording.is_some())
         {
             s.record_key(ks, cx);
+            if let Some(editor) = s.settings.as_ref().map(|st| &st.keys)
+                && editor.recording.is_none()
+                && let Some(draft) = &editor.draft
+            {
+                w.focus(&draft.input.focus_handle(cx), cx);
+            }
             cx.stop_propagation();
             w.prevent_default();
             return;
@@ -211,6 +217,20 @@ impl SettingsWindow {
             return;
         }
         if !s.settings_marked.is_empty() {
+            return;
+        }
+        if let Some(draft) = s.settings.as_ref().and_then(|st| st.keys.draft.as_ref()) {
+            if draft.input.read(cx).composing() {
+                return;
+            }
+            match ks.key.as_str() {
+                "escape" => s.finish_mapping(false, cx),
+                "enter" => s.finish_mapping(true, cx),
+                "w" if ks.modifiers.platform => s.action(Action::Settings, w, cx),
+                _ => return, // Leave text editing and IME input to the draft's field.
+            }
+            cx.stop_propagation();
+            w.prevent_default();
             return;
         }
         s.settings_key(ks, w, cx);
@@ -314,6 +334,11 @@ impl Workspace {
                         .unwrap_or(false)
                 });
                 cx.new(|cx| {
+                    // Removing the mapping editor also removes the focused text field.
+                    cx.on_focus_lost(w, |view: &mut SettingsWindow, w, cx| {
+                        w.focus(&view.focus, cx);
+                    })
+                    .detach();
                     let subscription = cx.on_window_closed(move |cx, closed| {
                         if closed == main_id {
                             cx.defer(move |cx| {
@@ -437,7 +462,7 @@ impl Workspace {
             self.action(Action::Settings, w, cx);
             return;
         }
-        if settings.page == Page::Shortcuts {
+        if settings.page == Page::Shortcuts && !settings.keys.mapping_page {
             if ks.modifiers.platform && ks.key == "f" {
                 settings.keys.searching = true;
                 cx.notify();
@@ -1043,6 +1068,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let keys = settings.page == Page::Shortcuts;
+        let mappings = keys && settings.keys.mapping_page;
+        let editing_mapping = mappings && settings.keys.draft.is_some();
         let body = if let Some(alt) = settings.font {
             let source = if settings.font_mono_only {
                 self.mono_fonts.as_deref().unwrap_or(&self.fonts)
@@ -1178,6 +1205,8 @@ impl Workspace {
             self.status_panel(cx).into_any_element()
         } else if settings.page == Page::Mcp {
             self.mcp_settings(settings, cx).into_any_element()
+        } else if mappings {
+            self.mapping_list(&settings.keys, cx).into_any_element()
         } else if keys {
             self.shortcut_list(settings, cx).into_any_element()
         } else {
@@ -1264,9 +1293,21 @@ impl Workspace {
                     .flex_1()
                     .text_size(px(18.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title),
+                    .child(
+                        settings
+                            .keys
+                            .draft
+                            .as_ref()
+                            .map_or_else(|| title.to_owned(), |draft| draft.title()),
+                    ),
             )
-            .when(keys, |d| {
+            .when(keys && !editing_mapping, |d| {
+                d.child(self.mapping_tabs(&settings.keys, cx))
+            })
+            .when(mappings && !editing_mapping, |d| {
+                d.child(self.new_mapping_button(cx))
+            })
+            .when(keys && !mappings, |d| {
                 d.child(
                     div()
                         .id("reset-keys")
@@ -1305,10 +1346,21 @@ impl Workspace {
             .flex_col()
             .px(px(24.))
             .child(header)
-            .when(keys, |d| d.child(self.key_filters(&settings.keys, cx)))
+            .when(keys && !mappings, |d| {
+                d.child(self.key_filters(&settings.keys, cx))
+            })
             .child(
                 div()
-                    .id(("settings-body", scroll_id))
+                    .id((
+                        if editing_mapping {
+                            "mapping-editor"
+                        } else if mappings {
+                            "mapping-list"
+                        } else {
+                            "settings-body"
+                        },
+                        scroll_id,
+                    ))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

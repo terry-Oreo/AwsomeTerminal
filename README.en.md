@@ -18,13 +18,13 @@ Use `scripts/build-macos.sh` to create a locally signed debug bundle at `target/
 
 ## Terminal controls
 
-Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS settings window. Repeating the shortcut brings the same window forward. Changes save automatically. Click the red close button at the top left of the macOS title bar or press ⌘W to close Settings. Esc first cancels a field edit, font search, or shortcut recording.
+Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS settings window. Repeating the shortcut brings the same window forward. Click **Save** for input mappings. Other changes save automatically. Click the red close button at the top left of the macOS title bar or press ⌘W to close Settings. Esc first cancels a field edit, font search, or shortcut recording.
 
 - **Appearance** manages profiles, host and path matching, transparency, blur, color schemes, background images and ANSI background opacity.
 - **Text & Cursor** includes font search, a monospace filter, non-ASCII font selection, font size, scrollback (1,000–200,000 lines), cursor style and blinking.
 - **Panes & Sessions** controls the main terminal's split layout and session restoration.
 - **MCP** lets you [share open local and SSH panes with AI](#share-terminals-over-mcp).
-- **Shortcuts** lets you customize 35 actions and the global shortcut, filter modified bindings and restore defaults.
+- **Shortcuts** lets you customize 44 actions and the global shortcut, or map a key combination to text or a key sequence.
 
 Select a preview in **Appearance** to apply iTerm2, Obsidian, Deep Sea, Warm Night, or Paper to the terminal and the surrounding interface. Each profile remembers its theme. On upgrade, OreoTerm keeps existing profiles and selects a new **iTerm2 Default** profile. Restored tabs keep their previous profiles.
 
@@ -35,9 +35,18 @@ The default uses the iTerm2 palette, Hack Nerd Font Mono at 12 pt, and a blinkin
 1. Press **⌘,** and choose **Shortcuts** in the sidebar. Press ⌘F to search for an action or shortcut.
 2. Click the key or **Unassigned** beside an action. Press ⌘ with a letter, digit, common punctuation key, arrow, Return, Space or F1–F20. Add ⌃, ⌥ or ⇧ as needed. macOS may intercept some combinations.
 3. Changes save to `terminal.json` and apply across windows. The eight original bindings migrate automatically. A conflict leaves the existing binding in place and identifies the action using it. While recording, press Esc to cancel or Delete to clear. To swap two shortcuts, clear one first.
-4. Use **Modified only** to review changes. The curved arrow restores one action. **Restore Defaults** resets all shortcuts and disables the global hotkey.
+4. Use **Modified only** to review changes. The curved arrow restores one action. **Restore Defaults** resets actions and disables the global shortcut while keeping your input mappings. If a mapping uses a default shortcut, change that mapping first.
 
-⌘, (Settings), ⌘Q, ⌥⌘I, ⌘1–9 and ⌘A/C/V remain reserved. ⌘W closes the settings window outside recording. Named workspaces, command broadcasts, SSH with tmux and connection bookmarks start unassigned.
+Under **Actions**, you can change or clear each of ⌘1–9 for both terminal and file transfer tabs. ⌘, (Settings), ⌘Q, ⌥⌘I and ⌘A/C/V remain reserved. ⌘W closes the settings window outside recording. Named workspaces, command broadcasts, SSH with tmux and connection bookmarks start unassigned.
+
+### Input mappings
+
+Open **Settings → Shortcuts → Input Mappings** and click **New Mapping**. Record a shortcut, choose the input type and save. Click an existing mapping to edit or delete it.
+
+- **Insert Text** can bind ⌥⌘G to `git status`. The shortcut types the text in the focused terminal pane and waits for you to press Return.
+- **Send Sequence** sends a sequence such as `\e[1;5D`. It supports `\\`, `\e`, `\r`, `\n`, `\t`, `\b` and `\xNN`. A `\r` sends Return and may run a command immediately.
+
+Mappings apply only to terminal input. Save up to 128 mappings with up to 1,024 characters each. OreoTerm stores their contents in plain text under `input_mappings` in `terminal.json`. Keep passwords and tokens out of mappings.
 
 ### Default shortcuts
 

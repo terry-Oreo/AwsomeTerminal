@@ -6,6 +6,9 @@ use gpui::Keystroke;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod mappings;
+pub(super) use mappings::{Mapping, MappingKind};
+
 pub(super) struct Command {
     pub id: &'static str,
     pub group: &'static str,
@@ -67,6 +70,15 @@ pub(super) const COMMANDS: &[Command] = &[
     command("integrate", "连接与传输", "Shell 集成", "cmd-shift-i", Action::Tool(Tool::Integrate)),
     command("broadcast", "连接与传输", "批量命令广播…", "", Action::Broadcast),
     command("tmux", "连接与传输", "SSH 与 tmux…", "", Action::Tmux),
+    command("select_tab_1", "标签定位", "切换到第 1 个标签", "cmd-1", Action::Select(0)),
+    command("select_tab_2", "标签定位", "切换到第 2 个标签", "cmd-2", Action::Select(1)),
+    command("select_tab_3", "标签定位", "切换到第 3 个标签", "cmd-3", Action::Select(2)),
+    command("select_tab_4", "标签定位", "切换到第 4 个标签", "cmd-4", Action::Select(3)),
+    command("select_tab_5", "标签定位", "切换到第 5 个标签", "cmd-5", Action::Select(4)),
+    command("select_tab_6", "标签定位", "切换到第 6 个标签", "cmd-6", Action::Select(5)),
+    command("select_tab_7", "标签定位", "切换到第 7 个标签", "cmd-7", Action::Select(6)),
+    command("select_tab_8", "标签定位", "切换到第 8 个标签", "cmd-8", Action::Select(7)),
+    command("select_tab_9", "标签定位", "切换到第 9 个标签", "cmd-9", Action::Select(8)),
 ];
 
 impl Command {
@@ -82,6 +94,7 @@ impl Command {
             Action::Tab
             | Action::Close
             | Action::CycleTab(_)
+            | Action::Select(_)
             | Action::Files
             | Action::Bookmarks
             | Action::Progress
@@ -151,26 +164,7 @@ impl Chord {
         (!self.ctrl
             && !self.alt
             && !self.shift
-            && matches!(
-                key,
-                "a" | "c"
-                    | "v"
-                    | "q"
-                    | "h"
-                    | "m"
-                    | ","
-                    | "space"
-                    | "`"
-                    | "1"
-                    | "2"
-                    | "3"
-                    | "4"
-                    | "5"
-                    | "6"
-                    | "7"
-                    | "8"
-                    | "9"
-            ))
+            && matches!(key, "a" | "c" | "v" | "q" | "h" | "m" | "," | "space" | "`"))
             || (!self.ctrl && self.alt && !self.shift && matches!(key, "i" | "h" | "m" | "space"))
             || (!self.ctrl && !self.alt && self.shift && matches!(key, "q" | "`" | "3" | "4" | "5"))
             || (self.ctrl && !self.alt && !self.shift && matches!(key, "q" | "space"))
@@ -220,6 +214,7 @@ impl Chord {
 pub(super) struct Shortcuts {
     bindings: Vec<Option<Chord>>,
     pub global_hotkey: u32,
+    pub mappings: Vec<Mapping>,
 }
 
 impl Default for Shortcuts {
@@ -227,6 +222,7 @@ impl Default for Shortcuts {
         Self {
             bindings: COMMANDS.iter().map(Command::default_key).collect(),
             global_hotkey: 0,
+            mappings: Vec::new(),
         }
     }
 }
@@ -258,6 +254,17 @@ impl Shortcuts {
     }
 
     pub fn conflict(&self, index: Option<usize>, chord: &Chord, global: u32) -> Option<String> {
+        // A missing command index means the global shortcut itself is being edited.
+        self.key_conflict(index, None, chord, if index.is_some() { global } else { 0 })
+    }
+
+    fn key_conflict(
+        &self,
+        command: Option<usize>,
+        mapping: Option<usize>,
+        chord: &Chord,
+        global: u32,
+    ) -> Option<String> {
         if chord.reserved() {
             return Some(tf!(
                 "{} 是系统或应用保留键",
@@ -265,14 +272,26 @@ impl Shortcuts {
                 chord.label()
             ));
         }
-        let other = if index.is_some() && Chord::from_global(global).as_ref() == Some(chord) {
+        if self
+            .mappings
+            .iter()
+            .enumerate()
+            .any(|(i, m)| Some(i) != mapping && &m.chord == chord)
+        {
+            return Some(tf!(
+                "{} 已用于其他按键映射",
+                "{} is already used by an input mapping",
+                chord.label()
+            ));
+        }
+        let other = if Chord::from_global(global).as_ref() == Some(chord) {
             tr("全局呼出窗口")
         } else {
             let (i, _) = self
                 .bindings
                 .iter()
                 .enumerate()
-                .find(|(i, key)| Some(*i) != index && key.as_ref() == Some(chord))?;
+                .find(|(i, key)| Some(*i) != command && key.as_ref() == Some(chord))?;
             tr(COMMANDS[i].name)
         };
         Some(tf!(
@@ -315,6 +334,12 @@ struct Saved {
     custom_hotkey: Option<u32>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     key_bindings: BTreeMap<String, Option<Chord>>,
+    #[serde(
+        default,
+        deserialize_with = "mappings::read",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    input_mappings: Vec<Mapping>,
 }
 
 impl From<Saved> for Shortcuts {
@@ -357,6 +382,14 @@ impl From<Saved> for Shortcuts {
         {
             keys.global_hotkey = global;
         }
+        // A bad row must not discard the user's other preferences or displace
+        // an existing global or app shortcut. The first valid mapping wins.
+        for mapping in saved.input_mappings {
+            if keys.mappings.len() == Self::MAX_MAPPINGS {
+                break;
+            }
+            let _ = keys.put_mapping(None, mapping);
+        }
         keys
     }
 }
@@ -365,6 +398,7 @@ impl From<Shortcuts> for Saved {
     fn from(keys: Shortcuts) -> Self {
         let mut saved = Saved {
             shortcuts: "twdDufFj".chars().collect(),
+            input_mappings: keys.mappings,
             ..Default::default()
         };
         if keys.global_hotkey <= 3 {
@@ -432,6 +466,52 @@ mod tests {
             assert!(keys.action(&press("ctrl-alt-cmd-n"), false).is_none());
             keys.set(i, spec.default_key());
         }
+    }
+
+    #[test]
+    fn numbered_tabs_support_rebinding_and_releasing_their_defaults() {
+        let mut keys = Shortcuts::default();
+        for (i, digit) in [
+            "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let slot = COMMANDS
+                .iter()
+                .position(|spec| matches!(spec.action, Action::Select(n) if n==i))
+                .unwrap();
+            for files in [false, true] {
+                assert!(
+                    matches!(keys.action(&press(digit), files), Some(Action::Select(n)) if n == i)
+                );
+            }
+            assert!(keys.mapping_conflict(None, &chord(digit)).is_some());
+            keys.set(slot, None);
+            assert!(keys.mapping_conflict(None, &chord(digit)).is_none());
+        }
+        keys.set(index("select_tab_3"), Some(chord("cmd-alt-3")));
+        keys.put_mapping(
+            None,
+            Mapping {
+                chord: chord("cmd-3"),
+                kind: MappingKind::Text,
+                value: "logs".into(),
+            },
+        )
+        .unwrap();
+        let loaded: Shortcuts =
+            serde_json::from_value(serde_json::to_value(keys).unwrap()).unwrap();
+        assert!(loaded.valid());
+        for files in [false, true] {
+            assert!(loaded.action(&press("cmd-1"), files).is_none());
+            assert!(loaded.action(&press("cmd-3"), files).is_none());
+            assert!(matches!(
+                loaded.action(&press("cmd-alt-3"), files),
+                Some(Action::Select(2))
+            ));
+        }
+        assert_eq!(loaded.mapping(&press("cmd-3")).unwrap().value, "logs");
     }
 
     #[test]

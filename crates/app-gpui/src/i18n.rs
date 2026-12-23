@@ -163,6 +163,16 @@ fn english_label(label: &str) -> &str {
         "分屏与外观" => "Panes and appearance",
         "查找与编辑" => "Search and editing",
         "连接与传输" => "Connections and transfers",
+        "标签定位" => "Tab selection",
+        "切换到第 1 个标签" => "Switch to tab 1",
+        "切换到第 2 个标签" => "Switch to tab 2",
+        "切换到第 3 个标签" => "Switch to tab 3",
+        "切换到第 4 个标签" => "Switch to tab 4",
+        "切换到第 5 个标签" => "Switch to tab 5",
+        "切换到第 6 个标签" => "Switch to tab 6",
+        "切换到第 7 个标签" => "Switch to tab 7",
+        "切换到第 8 个标签" => "Switch to tab 8",
+        "切换到第 9 个标签" => "Switch to tab 9",
         "上一个标签" => "Previous tab",
         "下一个标签" => "Next tab",
         "上一个分屏" => "Previous pane",
@@ -349,6 +359,7 @@ fn english_label(label: &str) -> &str {
         }
         "分屏与会话" => "Panes & Sessions",
         "快捷键" => "Shortcuts",
+        "组合键" => "Shortcut",
         "输入字体名称搜索，按 Esc 返回。" => {
             "Type a font name to filter. Esc goes back."
         }

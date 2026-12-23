@@ -1,3 +1,5 @@
+mod mappings;
+
 use super::*;
 use crate::terminal::{
     Shortcuts, hint, hotkey,
@@ -8,12 +10,13 @@ use crate::terminal::{
 pub(super) enum Target {
     Global,
     Command(usize),
+    Mapping,
 }
 
 impl Target {
     fn index(self) -> Option<usize> {
         match self {
-            Self::Global => None,
+            Self::Global | Self::Mapping => None,
             Self::Command(i) => Some(i),
         }
     }
@@ -27,6 +30,8 @@ pub(super) struct Editor {
     pub query: String,
     pub searching: bool,
     changed_only: bool,
+    pub mapping_page: bool,
+    pub draft: Option<mappings::Draft>,
 }
 
 impl Editor {
@@ -46,6 +51,10 @@ impl Editor {
             Some(_) => tf!(
                 "按下含 ⌘ 的组合键，⌫ 清除，Esc 取消",
                 "Press a shortcut with ⌘. Delete clears, Esc cancels."
+            ),
+            None if self.mapping_page => tf!(
+                "映射仅在终端输入时生效。内容以明文保存，请勿存放密码。",
+                "Mappings apply to terminal input only. Saved as plain text. Avoid secrets."
             ),
             None => tf!(
                 "点击右侧快捷键即可更改，设置自动保存。",
@@ -73,6 +82,16 @@ impl Workspace {
         };
         let editor = &mut state.keys;
         self.error = None;
+        if target == Target::Mapping {
+            if let Some(draft) = &mut editor.draft {
+                match draft.record(key, &self.prefs.shortcuts) {
+                    Ok(()) => editor.cancel(),
+                    Err(message) => editor.warning = Some(message),
+                }
+            }
+            cx.notify();
+            return;
+        }
         if let Some(chord) = &key
             && let Some(message) = self.prefs.shortcuts.conflict(
                 target.index(),
@@ -111,6 +130,7 @@ impl Workspace {
                 self.prefs.shortcuts.global_hotkey = choice;
             }
             Target::Command(i) => self.prefs.shortcuts.set(i, key),
+            Target::Mapping => unreachable!("handled by the mapping editor"),
         }
         editor.cancel();
         self.save(cx, None);
@@ -136,6 +156,12 @@ impl Workspace {
     }
 
     pub(super) fn reset_keys(&mut self, cx: &mut Context<Self>) {
+        let mut defaults = self.prefs.shortcuts.clone();
+        if let Err(message) = defaults.reset_actions() {
+            self.error = Some(message);
+            cx.notify();
+            return;
+        }
         if let Err(code) = hotkey::register(0) {
             self.error = Some(tf!(
                 "无法关闭全局快捷键（{code}）",
@@ -149,7 +175,7 @@ impl Workspace {
         if let Some(st) = &mut self.settings {
             st.keys = Editor::default();
         }
-        self.prefs.shortcuts = Shortcuts::default();
+        self.prefs.shortcuts = defaults;
         self.save(cx, None);
         cx.notify();
     }
@@ -279,15 +305,6 @@ impl Workspace {
     ) -> gpui::Stateful<gpui::Div> {
         let recording = editor.recording == Some(target);
         let i = target.index().unwrap_or(COMMANDS.len());
-        let label = if recording {
-            tr("请按组合键…").to_string()
-        } else if let Some(key) = key {
-            key.label()
-        } else if target == Target::Global {
-            tf!("未启用", "Off")
-        } else {
-            tf!("未设置", "Unassigned")
-        };
         let mut row = div()
             .id(("key-row", i))
             .flex()
@@ -323,70 +340,95 @@ impl Workspace {
                     ),
             );
         }
-        row.child(
-            div()
-                .id(("record", i))
-                .flex()
-                .items_center()
-                .justify_center()
-                .min_w(px(108.))
-                .h(px(27.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .border_1()
-                .border_color(if recording {
-                    theme::accent_cyan()
-                } else {
-                    theme::border()
-                })
-                .bg(if recording {
-                    theme::bg_selected()
-                } else {
-                    theme::bg_elevated().into()
-                })
-                .text_color(if recording || changed {
-                    theme::accent_cyan()
-                } else if key.is_none() {
-                    theme::text_muted()
-                } else {
-                    theme::text_primary()
-                })
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .hover(|d| {
-                    d.border_color(theme::border_glow())
-                        .text_color(theme::accent_cyan())
-                })
-                .child(label)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |s, _, window, cx| {
-                        s.error = None;
-                        s.settings_marked.clear();
-                        let e = &mut s.settings.as_mut().unwrap().keys;
-                        e.cancel();
-                        if !recording {
-                            e.recording = Some(target);
-                            #[cfg(target_os = "macos")]
-                            if let Some(mut keys) = hotkey::capture(window) {
-                                e.global_capture = Some(cx.spawn(async move |this, cx| {
-                                    while let Some(choice) = keys.recv().await {
-                                        let _ = this.update(cx, |s, cx| {
-                                            if s.settings.as_ref().and_then(|st| st.keys.recording)
-                                                == Some(target)
-                                                && let Some(chord) = Chord::from_global(choice)
-                                            {
-                                                s.set_key(target, Some(chord), cx);
-                                            }
-                                        });
-                                    }
-                                }));
+        row.child(self.record_button(editor, target, key, changed, cx))
+    }
+
+    fn toggle_recording(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.settings_marked.clear();
+        let Some(st) = &mut self.settings else { return };
+        let e = &mut st.keys;
+        let recording = e.recording == Some(target);
+        e.cancel();
+        if !recording {
+            e.recording = Some(target);
+            #[cfg(target_os = "macos")]
+            if let Some(mut keys) = hotkey::capture(window) {
+                e.global_capture = Some(cx.spawn(async move |this, cx| {
+                    while let Some(choice) = keys.recv().await {
+                        let _ = this.update(cx, |s, cx| {
+                            if s.settings.as_ref().and_then(|st| st.keys.recording) == Some(target)
+                                && let Some(chord) = Chord::from_global(choice)
+                            {
+                                s.set_key(target, Some(chord), cx);
                             }
-                        }
-                        cx.notify();
-                    }),
-                ),
-        )
+                        });
+                    }
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    fn record_button(
+        &self,
+        editor: &Editor,
+        target: Target,
+        key: Option<&Chord>,
+        changed: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let recording = editor.recording == Some(target);
+        let i = target.index().unwrap_or(COMMANDS.len());
+        let label = if recording {
+            tr("请按组合键…").to_string()
+        } else if let Some(key) = key {
+            key.label()
+        } else if target == Target::Global {
+            tf!("未启用", "Off")
+        } else {
+            tf!("未设置", "Unassigned")
+        };
+        div()
+            .id(("record", i))
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(108.))
+            .h(px(27.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .border_1()
+            .border_color(if recording {
+                theme::accent_cyan()
+            } else {
+                theme::border()
+            })
+            .bg(if recording {
+                theme::bg_selected()
+            } else {
+                theme::bg_elevated().into()
+            })
+            .text_color(if recording || changed {
+                theme::accent_cyan()
+            } else if key.is_none() {
+                theme::text_muted()
+            } else {
+                theme::text_primary()
+            })
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .hover(|d| {
+                d.border_color(theme::border_glow())
+                    .text_color(theme::accent_cyan())
+            })
+            .child(label)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, _, window, cx| {
+                    s.toggle_recording(target, window, cx);
+                }),
+            )
     }
 
     pub(super) fn shortcut_list(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {
