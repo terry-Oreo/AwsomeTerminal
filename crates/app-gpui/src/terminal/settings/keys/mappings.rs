@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    app::tab_btn,
     terminal::shortcuts::{Mapping, MappingKind},
     text_input::TextInput,
 };
@@ -87,6 +86,7 @@ impl Workspace {
                 )
         });
         let new = original.is_none();
+        state.scroll.set_offset(Default::default());
         state.keys.draft = Some(Draft {
             chord: original.as_ref().map(|m| m.chord.clone()),
             kind: original.as_ref().map_or(MappingKind::Text, |m| m.kind),
@@ -161,19 +161,19 @@ impl Workspace {
             ("app-shortcuts", tf!("应用操作", "Actions"), false),
             ("input-mappings", tf!("按键映射", "Input Mappings"), true),
         ] {
-            tabs = tabs.child(tab_btn(
-                id,
-                label,
-                editor.mapping_page == mappings,
-                cx.listener(move |s, _, _, cx| {
-                    let Some(state) = &mut s.settings else { return };
-                    s.settings_marked.clear();
-                    s.error = None;
-                    state.keys.cancel();
-                    state.keys.mapping_page = mappings;
-                    cx.notify();
-                }),
-            ));
+            tabs = tabs.child(
+                segment(id, label, editor.mapping_page == mappings).on_click(cx.listener(
+                    move |s, _, _, cx| {
+                        let Some(state) = &mut s.settings else { return };
+                        s.settings_marked.clear();
+                        s.error = None;
+                        state.keys.cancel();
+                        state.scroll.set_offset(Default::default());
+                        state.keys.mapping_page = mappings;
+                        cx.notify();
+                    },
+                )),
+            );
         }
         tabs
     }
@@ -182,10 +182,8 @@ impl Workspace {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        button("new-mapping", tf!("新建映射", "New Mapping"), true).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|s, _, w, cx| s.edit_mapping(None, w, cx)),
-        )
+        button("new-mapping", tf!("新建映射", "New Mapping"), true)
+            .on_click(cx.listener(|s, _, w, cx| s.edit_mapping(None, w, cx)))
     }
 
     pub(in crate::terminal::settings) fn mapping_list(
@@ -217,43 +215,42 @@ impl Workspace {
         for (i, mapping) in self.prefs.shortcuts.mappings.iter().enumerate() {
             let original = mapping.clone();
             list = list.child(
-                div()
-                    .id(("input-mapping", i))
-                    .flex()
-                    .items_center()
-                    .h(px(44.))
-                    .gap(px(10.))
-                    .px(px(10.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(theme::bg_hover()))
-                    .child(
-                        div()
-                            .w(px(102.))
-                            .text_color(theme::accent_cyan())
-                            .child(mapping.chord.label()),
-                    )
-                    .child(
-                        div()
-                            .w(px(92.))
-                            .text_color(theme::text_secondary())
-                            .child(kind_label(mapping.kind)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(theme::mono_font())
-                            .child(mapping.value.clone()),
-                    )
-                    .child(Icon::Edit.view(15.))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, _, w, cx| {
-                            s.edit_mapping(Some(original.clone()), w, cx)
-                        }),
-                    ),
+                button_base(
+                    div().id(("input-mapping", i)),
+                    format!("{} · {}", mapping.chord.label(), kind_label(mapping.kind)),
+                )
+                .flex()
+                .items_center()
+                .h(px(44.))
+                .gap(px(10.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::bg_hover()))
+                .child(
+                    div()
+                        .w(px(102.))
+                        .text_color(theme::accent_cyan())
+                        .child(mapping.chord.label()),
+                )
+                .child(
+                    div()
+                        .w(px(92.))
+                        .text_color(theme::text_secondary())
+                        .child(kind_label(mapping.kind)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::mono_font())
+                        .child(mapping.value.clone()),
+                )
+                .child(Icon::Edit.view(15.))
+                .on_click(
+                    cx.listener(move |s, _, w, cx| s.edit_mapping(Some(original.clone()), w, cx)),
+                ),
             );
         }
         list
@@ -265,10 +262,7 @@ impl Workspace {
             ("mapping-text", MappingKind::Text),
             ("mapping-sequence", MappingKind::Sequence),
         ] {
-            kinds = kinds.child(tab_btn(
-                id,
-                kind_label(kind),
-                kind == draft.kind,
+            kinds = kinds.child(segment(id, kind_label(kind), kind == draft.kind).on_click(
                 cx.listener(move |s, _, w, cx| {
                     let Some(state) = &mut s.settings else { return };
                     state.keys.cancel();
@@ -338,21 +332,18 @@ impl Workspace {
                         d.child(
                             button("delete-mapping", label, false)
                                 .text_color(theme::accent_red())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|s, _, _, cx| s.delete_mapping(cx)),
-                                ),
+                                .on_click(cx.listener(|s, _, _, cx| s.delete_mapping(cx))),
                         )
                     })
                     .child(div().flex_1())
-                    .child(button("cancel-mapping", tr("取消"), false).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, _, cx| s.finish_mapping(false, cx)),
-                    ))
-                    .child(button("save-mapping", tr("保存"), true).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, _, cx| s.finish_mapping(true, cx)),
-                    )),
+                    .child(
+                        button("cancel-mapping", tr("取消"), false)
+                            .on_click(cx.listener(|s, _, _, cx| s.finish_mapping(false, cx))),
+                    )
+                    .child(
+                        button("save-mapping", tr("保存"), true)
+                            .on_click(cx.listener(|s, _, _, cx| s.finish_mapping(true, cx))),
+                    ),
             )
     }
 }
@@ -369,8 +360,8 @@ fn button(
     label: impl Into<gpui::SharedString>,
     primary: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+    let label = label.into();
+    button_base(div().id(id), label.clone())
         .flex()
         .items_center()
         .justify_center()
@@ -384,5 +375,5 @@ fn button(
             d.bg(theme::accent_cyan()).text_color(theme::on_accent())
         })
         .hover(|d| d.opacity(0.85))
-        .child(label.into())
+        .child(label)
 }

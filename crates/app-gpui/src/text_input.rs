@@ -2,7 +2,8 @@ use crate::theme;
 use gpui::{Bounds, Pixels, ShapedLine, TextAlign, canvas, fill, point, size};
 use gpui::{
     ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 
 use std::ops::Range;
@@ -17,6 +18,7 @@ pub struct TextInput {
     placeholder: SharedString,
     masked: bool,
     address: bool,
+    embedded: bool,
     connected: Option<String>,
     selected_all: bool,
     layout: Option<(ShapedLine, Pixels)>,
@@ -34,6 +36,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             masked: false,
             address: false,
+            embedded: false,
             connected: None,
             selected_all: false,
             layout: None,
@@ -50,6 +53,12 @@ impl TextInput {
 
     pub fn composing(&self) -> bool {
         self.composition.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
+    /// Used when the input shares a single frame with a control, e.g. search or connect.
+    pub fn embedded(mut self) -> Self {
+        self.embedded = true;
+        self
     }
 
     pub fn address(mut self) -> Self {
@@ -70,6 +79,13 @@ impl TextInput {
         }
         self.selected_all = false;
         cx.notify();
+    }
+
+    /// Synchronize a linked control without moving keyboard focus to this field.
+    pub fn replace_value(&mut self, value: String, cx: &mut Context<Self>) {
+        self.clear(cx);
+        self.value = value;
+        self.cursor = self.value.len();
     }
 
     pub fn focus_and_select(
@@ -421,9 +437,15 @@ impl Render for TextInput {
             self.cursor
         };
         let entity = cx.entity();
-        let font_size = px(13.);
+        let font_size = px(if self.address && self.connected.is_none() {
+            14.
+        } else {
+            13.
+        });
         div()
             .id(("text-input", cx.entity_id()))
+            .role(gpui::Role::TextInput)
+            .aria_label(crate::i18n::tr(&self.placeholder).to_owned())
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -454,28 +476,34 @@ impl Render for TextInput {
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
             .items_center()
-            .h(px(32.))
             .min_w_0()
-            .px(px(10.))
-            .rounded(px(7.))
-            .bg(theme::bg_base())
-            .border_1()
-            .border_color(if focused {
-                theme::accent_cyan()
-            } else {
-                theme::border()
+            .when(self.embedded, |d| {
+                d.h(px(if self.address && self.connected.is_none() {
+                    32.
+                } else {
+                    24.
+                }))
             })
-            .when(!focused, |d| {
-                d.hover(|s| s.border_color(theme::border_glow()))
+            .when(!self.embedded, |d| {
+                d.h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .bg(theme::bg_base())
+                    .border_1()
+                    .border_color(if focused {
+                        theme::accent_cyan()
+                    } else {
+                        theme::border()
+                    })
+                    .when(!focused, |d| {
+                        d.hover(|s| s.border_color(theme::border_glow()))
+                    })
             })
-            .text_size(px(12.5))
+            .text_size(font_size)
             .cursor_text()
             .overflow_hidden()
-            .when(self.address, |d| {
-                d.font_family(theme::mono_font()).text_size(font_size)
-            })
             .when(self.address && !placeholder, |d| {
-                d.gap(px(8.)).child(
+                d.font_family(theme::mono_font()).gap(px(8.)).child(
                     div()
                         .flex_none()
                         .text_size(px(10.))

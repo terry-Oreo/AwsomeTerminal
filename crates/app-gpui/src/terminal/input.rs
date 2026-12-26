@@ -8,14 +8,15 @@ use alacritty_terminal::{
     vi_mode::ViMotion,
 };
 use gpui::{
-    Bounds, ClipboardItem, Context, EntityInputHandler, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, ScrollEvent, UTF16Selection, Window, px,
+    Bounds, ClipboardItem, Context, EntityInputHandler, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent, UTF16Selection, Window, px,
 };
 use std::ops::Range;
 
 #[derive(Clone, Default)]
 pub(super) struct SearchState {
     pub query: String,
+    pub caret_bounds: Option<Bounds<Pixels>>,
     pub regex: bool,
     pub case_sensitive: bool,
     pub invalid_regex: bool,
@@ -186,10 +187,6 @@ impl Workspace {
             if let Some(s) = self.search.as_mut() {
                 s.match_count = 0;
             }
-            self.error = Some(tf!(
-                "未找到   {query}▏     Esc 退出",
-                "No matches   {query}▏     Esc Close"
-            ));
         }
     }
 
@@ -348,6 +345,46 @@ impl Workspace {
     }
 
     pub(super) fn key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        // An open tab menu takes precedence over the previously focused panel.
+        if self.rename.is_some() || self.tab_menu.is_some() {
+            if self.tab_key(&event.keystroke, w, cx) {
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+            return;
+        }
+        if self.resource_key(event, w, cx) {
+            return;
+        }
+        if self
+            .activity
+            .as_ref()
+            .is_some_and(|panel| panel.focus_handle(cx).contains_focused(w, cx))
+            && !self.file_overlay(cx)
+        {
+            // Navigation can leave the panel open. Other keystrokes belong
+            // to its selected task and must never leak through to the shell.
+            if let Some(
+                action @ (Action::Progress
+                | Action::Files
+                | Action::Sidebar
+                | Action::Tab
+                | Action::Select(_)
+                | Action::CycleTab(_)),
+            ) = self
+                .prefs
+                .shortcuts
+                .action(&event.keystroke, self.show_files)
+            {
+                self.action(action, w, cx);
+                w.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.sidebar_key(event, w, cx) {
+            return;
+        }
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let m = ks.modifiers;
@@ -364,13 +401,6 @@ impl Workspace {
                 self.dismiss_operations(w, cx);
                 w.prevent_default();
                 cx.stop_propagation();
-            }
-            return;
-        }
-        if self.rename.is_some() || self.tab_menu.is_some() {
-            if self.tab_key(ks, w, cx) {
-                cx.stop_propagation();
-                w.prevent_default();
             }
             return;
         }
@@ -518,8 +548,12 @@ impl Workspace {
                                 if let Some(item) = cx.read_from_clipboard()
                                     && let Some(text) = item.text()
                                 {
-                                    pane.record_paste(&text);
-                                    pane.session.paste(&text);
+                                    if text.contains(['\r', '\n']) {
+                                        self.start_paste_edit(text);
+                                    } else {
+                                        pane.record_paste(&text);
+                                        pane.session.paste(&text);
+                                    }
                                 }
                             }
                             "c" => {
@@ -856,6 +890,7 @@ impl EntityInputHandler for Workspace {
         self.rename
             .as_ref()
             .map(|edit| edit.bounds)
+            .or_else(|| self.search.as_ref()?.caret_bounds)
             .or_else(|| self.current().map(|p| p.cursor))
     }
     fn character_index_for_point(

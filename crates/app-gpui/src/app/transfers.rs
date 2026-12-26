@@ -36,15 +36,7 @@ impl MySftpApp {
             );
             return;
         }
-        let count = paths.len();
-        self.set_status(
-            tf!(
-                "正在上传 {count} 个项目到 {target_dir}...",
-                "Uploading {count} items to {target_dir}…"
-            ),
-            false,
-            cx,
-        );
+        // In-flight transfers are represented by the workspace toolbar badge.
         cx.spawn(async move |this, cx| {
             let rt = Arc::clone(&bridge.rt);
             let connection = bridge.clone();
@@ -158,11 +150,20 @@ impl MySftpApp {
         let bridge = self.bridge.clone();
         let count = entries.len();
         let navigation = self.navigation;
-        self.set_status(
-            tf!("正在下载 {count} 项…", "Downloading {count} items…"),
-            false,
-            cx,
-        );
+        // Recursive matches can have the same basename in different folders.
+        let mut names = std::collections::HashSet::new();
+        if self.browser.recursive() && entries.iter().any(|e| !names.insert(e.name.to_lowercase()))
+        {
+            self.set_status(
+                tf!(
+                    "同名项目请分别下载到不同目录",
+                    "Download items with the same name to separate folders"
+                ),
+                true,
+                cx,
+            );
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let connection = bridge.clone();
             let res = bridge

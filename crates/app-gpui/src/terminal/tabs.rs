@@ -17,6 +17,38 @@ enum TabId {
     File(gpui::EntityId),
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TabMenu {
+    /// None presents the switcher. Actions always target a stable tab identity.
+    target: Option<TabId>,
+    x: Pixels,
+    highlighted: usize,
+}
+
+impl TabMenu {
+    pub(super) fn is_picker(self) -> bool {
+        self.target.is_none()
+    }
+
+    fn new(target: Option<TabId>, x: Pixels, viewport: Pixels, highlighted: usize) -> Self {
+        let mut menu = Self {
+            target,
+            x,
+            highlighted,
+        };
+        menu.x = x.min(viewport - menu.width() - px(8.)).max(px(8.));
+        menu
+    }
+
+    fn width(&self) -> Pixels {
+        px(if self.is_picker() { 320. } else { 196. })
+    }
+
+    fn step(&mut self, next: bool, count: usize) {
+        self.highlighted = adjacent_tab(next, self.highlighted, count).unwrap_or(0);
+    }
+}
+
 struct Drag {
     owner: gpui::WindowId,
     tab: TabId,
@@ -163,8 +195,53 @@ fn adjacent_tab(next: bool, selected: usize, count: usize) -> Option<usize> {
     Some((selected + if next { 1 } else { count - 1 }) % count)
 }
 
+/// Use the shortest directory suffix that identifies each connection. Tie-break
+/// identical paths in tab order. User-assigned titles bypass this step entirely.
+fn directory_titles(tabs: Vec<(String, Option<String>)>, include_single: bool) -> Vec<String> {
+    let mut groups = std::collections::HashMap::<&str, Vec<usize>>::new();
+    for (index, (label, path)) in tabs.iter().enumerate() {
+        if path.is_some() {
+            groups.entry(label).or_default().push(index);
+        }
+    }
+    let mut titles = tabs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
+    for (host, ids) in groups
+        .into_iter()
+        .filter(|(_, ids)| include_single || ids.len() > 1)
+    {
+        let paths: Vec<_> = ids
+            .iter()
+            .map(|&i| tabs[i].1.as_deref().unwrap().trim_end_matches('/'))
+            .collect();
+        for (i, &index) in ids.iter().enumerate() {
+            let path = paths[i];
+            let mut suffix = if path.is_empty() { "/" } else { path };
+            for (at, _) in path.rmatch_indices('/') {
+                let candidate = &path[at + 1..];
+                if paths
+                    .iter()
+                    .all(|&other| other == path || !other.ends_with(&path[at..]))
+                {
+                    suffix = candidate;
+                    break;
+                }
+            }
+            titles[index] = if host.is_empty() {
+                suffix.to_owned()
+            } else {
+                format!("{host} · {suffix}")
+            };
+            if paths.iter().filter(|&&other| other == path).count() > 1 {
+                let ordinal = paths[..=i].iter().filter(|&&other| other == path).count();
+                titles[index].push_str(&format!(" ({ordinal})"));
+            }
+        }
+    }
+    titles
+}
+
 impl Workspace {
-    fn visible_tab_selection(&self) -> (usize, usize) {
+    pub(super) fn visible_tab_selection(&self) -> (usize, usize) {
         if self.show_files {
             (self.file_index, self.files.len())
         } else {
@@ -189,31 +266,110 @@ impl Workspace {
         }
     }
 
-    fn tab_title(&self, i: usize, cx: &gpui::App) -> String {
-        if self.show_files {
+    /// Use the shortest unique directory for shells, and add the path to
+    /// file connections only when several tabs point at the same host.
+    pub(super) fn navigation_titles(&self, cx: &gpui::App) -> Vec<String> {
+        let tabs = if self.show_files {
+            self.files
+                .iter()
+                .map(|tab| {
+                    if let Some(custom) = &tab.name {
+                        return (custom.clone(), None);
+                    }
+                    let file = tab.file.read(cx);
+                    (
+                        file.tab_title(),
+                        file.connection_info().map(|(_, _, path)| path),
+                    )
+                })
+                .collect()
+        } else {
+            self.tabs
+                .iter()
+                .map(|tab| {
+                    if let Some(custom) = &tab.name {
+                        return (custom.clone(), None);
+                    }
+                    let pane = &tab.panes[tab.active];
+                    if pane.exited {
+                        return (tr("已退出").into(), None);
+                    }
+                    let host = pane.active_remote().map(|r| r.host.as_str());
+                    match pane.active_remote_cwd() {
+                        Some(dir) => (
+                            host.unwrap_or_default().to_owned(),
+                            Some(dir.to_string_lossy().into_owned()),
+                        ),
+                        None => (host.unwrap_or(&pane.title).to_owned(), None),
+                    }
+                })
+                .collect()
+        };
+        directory_titles(tabs, !self.show_files)
+    }
+
+    pub(super) fn open_tab_menu(
+        &mut self,
+        i: usize,
+        x: Pixels,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.tab_id(i) {
+            self.tab_menu = Some(TabMenu::new(Some(id), x, w.viewport_size().width, 0));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn open_tab_picker(&mut self, x: Pixels, w: &Window, cx: &mut Context<Self>) {
+        let (selected, count) = self.visible_tab_selection();
+        if count < 2 {
+            return;
+        }
+        self.tab_menu = Some(TabMenu::new(
+            None,
+            x - px(160.),
+            w.viewport_size().width,
+            selected,
+        ));
+        self.tab_picker_scroll.scroll_to_item(selected);
+        cx.notify();
+    }
+
+    fn choose_tab_menu(&mut self, row: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.tab_menu.take() else {
+            return;
+        };
+        let count = self.visible_tab_selection().1;
+        cx.notify();
+        if let Some(id) = menu.target {
+            let Some(i) = (0..count).find(|&i| self.tab_id(i) == Some(id)) else {
+                return;
+            };
+            match row {
+                0 => self.begin_rename(i, w, cx),
+                1 => self.move_tab(i, w, cx),
+                2 => self.close_tab(i, w, cx),
+                _ => {}
+            }
+        } else if row < count {
+            self.action(Action::Select(row), w, cx);
+        }
+    }
+
+    pub(super) fn begin_rename(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_id(i).is_none() {
+            return;
+        }
+        self.action(Action::Select(i), w, cx);
+        let value = if self.show_files {
             let tab = &self.files[i];
             tab.name
                 .clone()
                 .unwrap_or_else(|| tab.file.read(cx).tab_title())
         } else {
-            let tab = &self.tabs[i];
-            let pane = &tab.panes[tab.active];
-            tab.name.clone().unwrap_or_else(|| {
-                if pane.exited {
-                    tr("已退出").into()
-                } else {
-                    pane.title.clone()
-                }
-            })
-        }
-    }
-
-    fn begin_rename(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.tab_id(i).is_none() {
-            return;
-        }
-        self.action(Action::Select(i), w, cx);
-        let value = self.tab_title(i, cx);
+            self.navigation_titles(cx).swap_remove(i)
+        };
         self.rename = Some(Rename {
             caret: value.len(),
             value,
@@ -248,9 +404,25 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.tab_menu.take().is_some() {
+        if let Some(mut menu) = self.tab_menu {
+            let count = if menu.is_picker() {
+                self.visible_tab_selection().1
+            } else {
+                3
+            };
+            match ks.key.as_str() {
+                "up" | "down" => {
+                    menu.step(ks.key == "down", count);
+                    if menu.is_picker() {
+                        self.tab_picker_scroll.scroll_to_item(menu.highlighted);
+                    }
+                    self.tab_menu = Some(menu);
+                }
+                "enter" | "space" => self.choose_tab_menu(menu.highlighted, w, cx),
+                _ => self.tab_menu = None,
+            }
             cx.notify();
-            return ks.key == "escape";
+            return true;
         }
         let Some(edit) = &mut self.rename else {
             return false;
@@ -289,6 +461,9 @@ impl Workspace {
         self.maximized = false;
         self.hovered_link = None;
         self.show_files = !self.files.is_empty() && (self.show_files || self.tabs.is_empty());
+        if self.tabs.is_empty() {
+            self.prefs.selected = self.prefs.local_default_index();
+        }
         if self.tabs.is_empty() && self.files.is_empty() {
             self.checkpoint(w);
             if moving || matches!(tab, MovedTab::File(_)) {
@@ -307,7 +482,56 @@ impl Workspace {
         Some(tab)
     }
 
-    fn close_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.tab_menu = None;
+        if !self.show_files
+            && let Some(tab) = self.tabs.get(i)
+            && tab.panes.len() > 1
+        {
+            let sessions: Vec<_> = tab.panes.iter().map(|p| p.session.id).collect();
+            let count = tab.panes.iter().filter(|p| !p.exited).count();
+            let name = self.navigation_titles(cx).swap_remove(i);
+            let title = tf!("关闭标签“{name}”？", "Close “{name}”?");
+            let panes = sessions.len();
+            let message = tf!(
+                "将关闭 {panes} 个分屏并结束其中 {count} 个运行中的会话。",
+                "This will close {panes} panes and end {count} running sessions."
+            );
+            let reply = w.prompt(
+                gpui::PromptLevel::Warning,
+                &title,
+                Some(&message),
+                &[
+                    gpui::PromptButton::cancel(tr("取消")),
+                    gpui::PromptButton::new(tr("关闭标签")),
+                ],
+                cx,
+            );
+            let main = self.main_window.downcast::<Self>().unwrap();
+            cx.spawn(async move |_, cx| {
+                if matches!(reply.await, Ok(1)) {
+                    let _ = main.update(cx, |s, w, cx| {
+                        if !s.show_files
+                            && let Some(index) = s.tabs.iter().position(|t| {
+                                t.panes
+                                    .iter()
+                                    .map(|p| p.session.id)
+                                    .eq(sessions.iter().copied())
+                            })
+                        {
+                            s.close_confirmed(index, w, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        self.close_confirmed(i, w, cx);
+    }
+
+    fn close_confirmed(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(MovedTab::Terminal(tab)) = self.remove_tab(i, w, cx, false) {
             for pane in tab.panes {
                 pane.session.close();
@@ -329,6 +553,7 @@ impl Workspace {
                 self.tabs.push(tab);
             }
             MovedTab::File(tab) => {
+                self.prefs.selected = self.prefs.local_default_index();
                 tab.file
                     .update(cx, |file, _| file.window = w.window_handle());
                 self.attach_file(tab.file, tab.name, w, cx);
@@ -337,7 +562,7 @@ impl Workspace {
         }
     }
 
-    fn move_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn move_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.tab_menu = None;
         let Some(id) = self.tab_id(i) else { return };
         let source = self.main_window.downcast::<Self>().unwrap();
@@ -394,6 +619,9 @@ impl Workspace {
         };
         div()
             .id("rename-tab")
+            .role(gpui::Role::TextInput)
+            .aria_label(tr("重命名标签"))
+            .aria_value(edit.value.clone())
             .flex_none()
             .flex()
             .items_center()
@@ -461,90 +689,169 @@ impl Workspace {
             .on_mouse_down_out(cx.listener(|s, _, w, cx| s.finish_rename(true, w, cx)))
     }
 
-    pub(super) fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn grant_label(&self, i: usize) -> Option<gpui::Div> {
+        let mut grants = self
+            .tabs
+            .get(i)?
+            .panes
+            .iter()
+            .filter(|p| !p.exited)
+            .filter_map(|p| p.mcp.as_ref());
+        let writable = grants.clone().any(|g| g.access == mcp::Access::ReadWrite);
+        grants.next()?;
+        let color = if writable {
+            theme::accent_amber()
+        } else {
+            theme::accent_cyan()
+        };
+        Some(
+            div()
+                .flex_none()
+                .px(px(4.))
+                .rounded(px(4.))
+                .bg(theme::tint(color, 0.1))
+                .text_size(px(11.))
+                .text_color(color)
+                .child(if writable { "MCP RW" } else { "MCP R" }),
+        )
+    }
+
+    pub(super) fn tab_strip(
+        &self,
+        titles: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (selected, count) = self.visible_tab_selection();
         let mut strip = div()
             .id("sessions")
+            .role(gpui::Role::TabList)
+            .aria_label(tf!("标签页", "Tabs"))
             .track_scroll(&self.tab_scroll)
             .flex()
+            .flex_initial()
+            .w(px(208. * count as f32))
+            .text_size(px(12.))
+            .h(px(34.))
             .items_center()
             .min_w_0()
             .gap(px(2.))
             .overflow_x_scroll();
-        let (selected, count) = self.visible_tab_selection();
-        for i in 0..count {
-            let active = selected == i;
+        for (i, title) in titles.into_iter().enumerate() {
+            let active = i == selected;
             if active && let Some(edit) = &self.rename {
                 strip = strip.child(self.rename_view(edit, cx));
                 continue;
             }
-            let title = self.tab_title(i, cx);
-            let id = self.tab_id(i).unwrap();
             let drag = Drag {
                 owner: self.main_window.window_id(),
-                tab: id,
+                tab: self.tab_id(i).unwrap(),
                 title: title.clone(),
             };
             let color = if active {
                 theme::accent_cyan()
             } else {
-                theme::text_muted()
+                theme::text_secondary()
             };
             let icon = if self.show_files {
-                Some(Icon::Folder)
+                Some(
+                    if self.files[i]
+                        .file
+                        .read(cx)
+                        .connection_info()
+                        .is_some_and(|(_, p, _)| p == "S3")
+                    {
+                        Icon::Cloud
+                    } else {
+                        Icon::Folder
+                    },
+                )
             } else {
                 let tab = &self.tabs[i];
                 let pane = &tab.panes[tab.active];
                 if pane.exited {
                     None
+                } else if tab.panes.len() > 1 {
+                    Some(Icon::Split)
                 } else if pane.active_remote().is_some() {
                     Some(Icon::Server)
                 } else {
                     Some(Icon::Terminal)
                 }
             };
-            let mut tab = div()
+            let help = self
+                .prefs
+                .shortcuts
+                .hint(&format!("select_tab_{}", i + 1), &title);
+            let tab = div()
                 .id(("tab", i))
+                .role(gpui::Role::Tab)
+                .aria_label(title.clone())
+                .aria_selected(active)
                 .group("workspace-tab")
-                .flex_none()
+                .flex_1()
+                .min_w(px(144.))
                 .flex()
                 .items_center()
-                .gap(px(7.))
-                .pl(px(10.))
-                .pr(px(5.))
-                .h(px(28.))
-                .rounded(px(7.))
+                .gap(px(5.))
+                .px(px(5.))
+                .h(px(29.))
+                .rounded(px(9.))
                 .cursor_pointer()
                 .border_1()
                 .border_color(gpui::transparent_black())
-                .when(active, |d| d.bg(theme::bg_active()))
+                .when(active, |d| d.bg(theme::control_surface()).shadow_sm())
                 .when(!active, |d| d.hover(|d| d.bg(theme::bg_hover())))
-                .when_some(icon, |d, icon| d.child(icon.view(15.).text_color(color)))
-                .when(icon.is_none(), |d| d.child(theme::dot(false)))
-                .when(count > 1, |d| {
-                    d.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::text_muted())
-                            .child((i + 1).to_string()),
-                    )
-                })
                 .tooltip(hint(format!(
                     "{}\n{}",
-                    title,
+                    help,
                     tr("双击改名，右键查看更多操作")
                 )))
                 .child(
                     div()
-                        .max_w(px(150.))
-                        .truncate()
-                        .when(active, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                        .text_color(if active {
-                            theme::text_primary()
-                        } else {
-                            theme::text_secondary()
-                        })
-                        .child(title),
+                        .id(("close-tab", i))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("{} · {}", tr("关闭标签"), title))
+                        .size(px(20.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .opacity(0.)
+                        .group_hover("workspace-tab", |d| d.opacity(1.))
+                        .hover(|d| d.bg(theme::tint(theme::text_primary(), 0.1)))
+                        .tooltip(hint(tr("关闭标签")))
+                        .child(Icon::Close.view(13.).text_color(theme::text_primary()))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.close_tab(i, w, cx);
+                        })),
                 )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .when_some(icon, |d, icon| d.child(icon.view(15.).text_color(color)))
+                        .when(icon.is_none(), |d| d.child(theme::dot(false)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(active, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                                .text_color(if active {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child(title),
+                        )
+                        .when(!self.show_files, |d| d.children(self.grant_label(i))),
+                )
+                .child(div().w(px(20.)).flex_none())
                 .on_click(cx.listener(move |s, e: &gpui::ClickEvent, w, cx| {
                     if e.click_count() == 2 {
                         s.begin_rename(i, w, cx);
@@ -555,9 +862,7 @@ impl Workspace {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
-                        s.tab_menu =
-                            Some((i, e.position.x.min(w.viewport_size().width - px(190.))));
-                        cx.notify();
+                        s.open_tab_menu(i, e.position.x, w, cx);
                     }),
                 )
                 .on_mouse_down(
@@ -583,116 +888,116 @@ impl Workspace {
                     } else {
                         reorder(&mut s.tabs, &mut s.active, from, i);
                     }
+                    s.tab_scroll.scroll_to_item(s.visible_tab_selection().0);
                     s.global_search = None;
                     s.tool = None;
                     s.hits.clear();
                     s.checkpoint(w);
                     cx.notify();
                 }));
-            if !self.show_files {
-                let mut grants = self.tabs[i].panes.iter().filter_map(|p| p.mcp.as_ref());
-                let writable = grants.clone().any(|g| g.access == mcp::Access::ReadWrite);
-                if grants.next().is_some() {
-                    tab = tab.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(if writable {
-                                theme::accent_amber()
-                            } else {
-                                theme::accent_cyan()
-                            })
-                            .child(if writable { "MCP RW" } else { "MCP R" }),
-                    );
-                }
-            }
-            strip = strip.child(
-                tab.child(
-                    div()
-                        .id(("close-tab", i))
-                        .group("close-tab")
-                        .size(px(19.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .when(!active, |d| {
-                            d.opacity(0.)
-                                .group_hover("workspace-tab", |d| d.opacity(1.))
-                        })
-                        .hover(|d| d.bg(theme::tint(theme::text_primary(), 0.1)))
-                        .tooltip(hint(tr("关闭标签")))
-                        .child(
-                            Icon::Close
-                                .view(13.)
-                                .text_color(theme::text_muted())
-                                .group_hover("close-tab", |i| i.text_color(theme::text_primary())),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, _, w, cx| {
-                                cx.stop_propagation();
-                                s.close_tab(i, w, cx);
-                            }),
-                        ),
-                ),
-            );
+            strip = strip.child(tab);
         }
         strip
     }
 
     pub(super) fn tab_menu_view(
         &self,
-        i: usize,
-        x: Pixels,
+        state: TabMenu,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let mut menu = div()
             .id("tab-menu")
+            .role(gpui::Role::Menu)
             .absolute()
-            .left(x)
-            .top(px(34.))
-            .w(px(178.))
+            .left(state.x)
+            .top(px(chrome::BAR_HEIGHT - 4.))
+            .w(state.width())
             .occlude()
-            .rounded(px(9.))
+            .rounded(px(12.))
             .shadow_lg()
             .p(px(5.))
-            .bg(theme::bg_elevated())
             .border_1()
             .border_color(theme::border())
+            .bg(theme::bg_elevated())
             .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                 s.tab_menu = None;
                 cx.notify();
             }));
-        for (icon, label, action) in [
-            (
-                Icon::Edit,
-                tr("重命名标签"),
-                Self::begin_rename as fn(&mut Self, usize, &mut Window, &mut Context<Self>),
-            ),
-            (Icon::PopOut, tr("移到独立窗口"), Self::move_tab),
-            (Icon::Close, tr("关闭标签"), Self::close_tab),
-        ] {
+        let (selected, count) = self.visible_tab_selection();
+        let picker = state.is_picker();
+        let items = [
+            (Icon::Edit, tr("重命名标签")),
+            (Icon::PopOut, tr("移到独立窗口")),
+            (Icon::Close, tr("关闭标签")),
+        ];
+        let titles = picker.then(|| self.navigation_titles(cx));
+        if picker {
+            menu = menu
+                .max_h(px(362.))
+                .overflow_y_scroll()
+                .track_scroll(&self.tab_picker_scroll);
+        }
+        for row in 0..if picker { count } else { items.len() } {
+            let (icon, label) = if let Some(titles) = &titles {
+                (
+                    (row == selected).then_some(Icon::Check),
+                    titles[row].clone(),
+                )
+            } else {
+                (Some(items[row].0), items[row].1.to_owned())
+            };
+            let binding = if picker {
+                self.prefs
+                    .shortcuts
+                    .hint(&format!("select_tab_{}", row + 1), "")
+            } else {
+                String::new()
+            };
             menu = menu.child(
                 div()
-                    .id(label)
+                    .id(("tab-menu-item", row))
+                    .role(gpui::Role::MenuItem)
+                    .aria_label(label.clone())
                     .flex()
                     .items_center()
-                    .gap(px(9.))
+                    .flex_none()
+                    .gap(px(8.))
                     .h(px(30.))
                     .px(px(9.))
                     .text_size(px(13.))
-                    .rounded(px(5.))
+                    .rounded(px(7.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(theme::bg_hover()))
-                    .child(icon.view(15.))
-                    .child(label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, _, w, cx| {
-                            cx.stop_propagation();
-                            action(s, i, w, cx);
-                        }),
-                    ),
+                    .when(row == state.highlighted, |d| d.bg(theme::bg_selected()))
+                    .on_mouse_move(cx.listener(move |s, _, _, cx| {
+                        if let Some(menu) = &mut s.tab_menu
+                            && menu.highlighted != row
+                        {
+                            menu.highlighted = row;
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().w(px(16.)).flex_none().when_some(icon, |d, i| {
+                        d.child(
+                            i.view(15.)
+                                .when(picker, |i| i.text_color(theme::accent_cyan())),
+                        )
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(picker && !self.show_files, |d| {
+                        d.children(self.grant_label(row))
+                    })
+                    .when(!binding.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::text_muted())
+                                .child(binding),
+                        )
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.choose_tab_menu(row, w, cx);
+                    })),
             );
         }
         menu
@@ -702,6 +1007,71 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_picker_stays_in_window_and_wraps_at_both_ends() {
+        let mut menu = TabMenu::new(None, px(950.), px(960.), 4);
+        assert_eq!(menu.x + menu.width(), px(952.));
+        menu.step(true, 5);
+        assert_eq!(menu.highlighted, 0);
+        menu.step(false, 5);
+        assert_eq!(menu.highlighted, 4);
+        assert_eq!(TabMenu::new(None, px(-100.), px(960.), 0).x, px(8.));
+    }
+
+    #[test]
+    fn local_shells_use_distinct_directories_without_overwriting_custom_names() {
+        let local = |path: &str| (String::new(), Some(path.into()));
+        assert_eq!(
+            directory_titles(
+                vec![
+                    local("/code/atlas"),
+                    local("/tmp/atlas"),
+                    local("/tmp/atlas"),
+                    local("/"),
+                    ("prod".into(), Some("/opt/site".into())),
+                    ("custom".into(), None),
+                ],
+                true
+            ),
+            [
+                "code/atlas",
+                "tmp/atlas (1)",
+                "tmp/atlas (2)",
+                "/",
+                "prod · site",
+                "custom"
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_hosts_use_the_shortest_unique_directory_suffix() {
+        let tab = |path: &str| ("dev-01".into(), Some(path.into()));
+        assert_eq!(
+            directory_titles(
+                vec![
+                    tab("/srv/atlas"),
+                    tab("/log/atlas/"),
+                    tab("/log/atlas"),
+                    tab("/"),
+                    ("logs".into(), None)
+                ],
+                false
+            ),
+            [
+                "dev-01 · srv/atlas",
+                "dev-01 · log/atlas (1)",
+                "dev-01 · log/atlas (2)",
+                "dev-01 · /",
+                "logs"
+            ]
+        );
+        assert_eq!(
+            directory_titles(vec![tab("/tmp"), ("custom".into(), None)], false),
+            ["dev-01", "custom"]
+        );
+    }
 
     #[test]
     fn bracket_shortcuts_cycle_tabs_without_stealing_pane_keys() {

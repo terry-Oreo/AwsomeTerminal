@@ -3,7 +3,8 @@ use crate::browser_state::pattern;
 
 impl MySftpApp {
     pub(super) fn search_tree(&mut self, term: &str, cx: &mut Context<Self>) {
-        if term.trim().is_empty() {
+        if term.trim().is_empty() || self.has_overlay() || self.loading.is_some() || self.connecting
+        {
             return;
         }
         let Some(session) = self.bridge.current_session() else {
@@ -47,14 +48,7 @@ impl MySftpApp {
         });
         self.search = Some(task.abort_handle());
         let id = task.id();
-        self.set_status(
-            tf!(
-                "正在递归搜索，按 Esc 停止",
-                "Searching subfolders. Esc to stop."
-            ),
-            false,
-            cx,
-        );
+        self.set_status("", false, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -62,15 +56,15 @@ impl MySftpApp {
                     return;
                 }
                 s.search = None;
-                if generation != s.navigation || s.browser.filter != term || s.modal.is_some() {
+                if generation != s.navigation || s.browser.filter != term {
                     return;
                 }
                 match result {
                     Ok(Ok(entries)) => {
-                        s.set_status(tf!("找到 {} 项", "{} results", entries.len()), false, cx);
-                        if !entries.is_empty() {
-                            s.modal = Some(ModalState::Search(entries));
-                        }
+                        s.browser.set_search_results(entries);
+                        s.context_menu = None;
+                        s.file_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        s.set_status("", false, cx);
                     }
                     Ok(Err(e)) => s.set_status(e.to_string(), true, cx),
                     Err(e) => s.set_status(e.to_string(), true, cx),
@@ -78,66 +72,5 @@ impl MySftpApp {
             });
         })
         .detach();
-    }
-
-    pub(super) fn search_results(count: usize, cx: &mut Context<Self>) -> gpui::Div {
-        let rows = uniform_list(
-            "search-rows",
-            count,
-            cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
-                let Some(ModalState::Search(entries)) = &s.modal else {
-                    return Vec::new();
-                };
-                range
-                    .filter_map(|i| {
-                        let entry = entries.get(i)?;
-                        let dest = if entry.kind == FileKind::Directory {
-                            entry.path.clone()
-                        } else {
-                            entry.path.parent()?
-                        };
-                        Some(
-                            div()
-                                .id(("search-row", i))
-                                .h(px(27.))
-                                .text_size(px(12.))
-                                .cursor_pointer()
-                                .hover(|d| d.bg(theme::bg_hover()))
-                                .truncate()
-                                .child(entry.path.to_string())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |s, _, _, cx| {
-                                        s.modal = None;
-                                        s.filter_input.update(cx, |f, cx| f.clear(cx));
-                                        s.browser.set_filter(String::new());
-                                        s.navigate_to(dest.clone(), cx);
-                                    }),
-                                ),
-                        )
-                    })
-                    .collect()
-            }),
-        );
-        div()
-            .flex()
-            .flex_col()
-            .w(px(620.))
-            .p(px(16.))
-            .gap(px(10.))
-            .rounded(px(8.))
-            .bg(theme::bg_elevated())
-            .child(modal_header(
-                tf!(
-                    "找到 {count} 项 · 点击打开所在目录",
-                    "{count} results · Click to open folder"
-                ),
-                "search-close",
-                cx.listener(|s, _, _, cx| {
-                    s.modal = None;
-                    cx.notify();
-                }),
-            ))
-            .child(rows.h(px(320.)).w_full())
     }
 }

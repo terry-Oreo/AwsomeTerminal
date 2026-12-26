@@ -234,19 +234,11 @@ use crate::terminal::mcp::{Access, Config};
 use std::time::Instant;
 
 fn card() -> gpui::Div {
-    div()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap(px(9.))
-        .p(px(12.))
-        .rounded(px(10.))
-        .bg(theme::bg_surface())
-        .border_1()
-        .border_color(theme::border())
+    section().gap(px(9.)).p(px(12.))
 }
 
-fn heading(icon: Icon, label: &'static str) -> gpui::Div {
+fn heading(icon: Icon, label: impl Into<gpui::SharedString>) -> gpui::Div {
+    let label = label.into();
     div()
         .flex()
         .items_center()
@@ -262,8 +254,8 @@ fn heading(icon: Icon, label: &'static str) -> gpui::Div {
 }
 
 fn control(id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+    button_base(div().id(id), label)
+        .border_color(theme::border())
         .flex_none()
         .px(px(10.))
         .py(px(5.))
@@ -307,29 +299,27 @@ fn guide_button(
     primary: bool,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement + use<> {
-    control(id, label, primary).on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |s, _, _, cx| {
-            if let Some(st) = &mut s.settings {
-                st.guide = next.map(|step| match step {
-                    Guide::Verify { .. } => Guide::Verify {
-                        since: Instant::now(),
-                        copied: false,
-                    },
-                    step => step,
-                });
-                st.mcp_copied = None;
-            }
-            s.error = None;
-            cx.notify();
-        }),
-    )
+    control(id, label, primary).on_click(cx.listener(move |s, _, _, cx| {
+        if let Some(st) = &mut s.settings {
+            st.scroll.set_offset(Default::default());
+            st.guide = next.map(|step| match step {
+                Guide::Verify { .. } => Guide::Verify {
+                    since: Instant::now(),
+                    copied: false,
+                },
+                step => step,
+            });
+            st.mcp_copied = None;
+        }
+        s.error = None;
+        cx.notify();
+    }))
 }
 
 impl Workspace {
     pub(super) fn mcp_settings(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {
         let (state, count, last) = self.mcp_status();
-        let mut summary = heading(Icon::Network, tr("终端共享"))
+        let mut summary = heading(Icon::Network, tf!("请求活动", "Request activity"))
             .child(div().size(px(7.)).rounded_full().bg(state.color()))
             .child(div().text_color(state.color()).child(state.label()))
             .when_some(last, |d, mode| {
@@ -337,6 +327,9 @@ impl Workspace {
             })
             .child(
                 div()
+                    .border_l_1()
+                    .border_color(theme::border_strong())
+                    .pl(px(10.))
                     .text_color(theme::text_secondary())
                     .child(tf!("已共享 {count} 个分屏", "{count} shared panes")),
             );
@@ -353,8 +346,8 @@ impl Workspace {
                     true,
                     cx,
                 )))
-                .child(self.client_card(settings, cx))
-                .child(self.access_card(cx));
+                .child(self.access_card(cx))
+                .child(self.client_card(settings, cx));
         };
         summary = summary.child(guide_button("leave-guide", tr("退出向导"), None, false, cx));
         let mut progress = div().flex().gap(px(6.));
@@ -484,7 +477,7 @@ impl Workspace {
                     .when(!success, |d| d.child(tr("在已配置的客户端中发送下方提示，收到新请求后此页自动更新。"))
                     .child(div().rounded(px(7.)).p(px(10.)).bg(theme::bg_base()).child(prompt))
                     .child(div().flex().child(control("copy-test",if copied {tr("已复制")} else {tr("复制验证提示")},true)
-                        .on_mouse_down(MouseButton::Left,cx.listener(move |s,_,_,cx|{
+                        .on_click(cx.listener(move |s,_,_,cx|{
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(prompt.to_owned()));
                             if let Some(st)=&mut s.settings {st.guide=Some(Guide::Verify{since,copied:true});}
                             cx.notify();
@@ -519,16 +512,13 @@ impl Workspace {
             !enabled,
         )
         .when(enabled, |d| d.text_color(theme::accent_amber()))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|s, _, _, cx| {
-                s.error = s.toggle_mcp_http(cx).err().map(|e| format!("MCP · {e}"));
-                if let Some(st) = &mut s.settings {
-                    st.mcp_copied = None;
-                }
-                cx.notify();
-            }),
-        )
+        .on_click(cx.listener(|s, _, _, cx| {
+            s.error = s.toggle_mcp_http(cx).err().map(|e| format!("MCP · {e}"));
+            if let Some(st) = &mut s.settings {
+                st.mcp_copied = None;
+            }
+            cx.notify();
+        }))
     }
 
     fn client_card(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {
@@ -543,22 +533,19 @@ impl Workspace {
                 },
                 true,
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |s, _, _, cx| {
-                    match kind.copy_text(s.mcp_http.as_ref()) {
-                        Ok(text) => {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                            if let Some(st) = &mut s.settings {
-                                st.mcp_copied = Some(kind);
-                            }
-                            s.error = None;
+            .on_click(cx.listener(move |s, _, _, cx| {
+                match kind.copy_text(s.mcp_http.as_ref()) {
+                    Ok(text) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        if let Some(st) = &mut s.settings {
+                            st.mcp_copied = Some(kind);
                         }
-                        Err(e) => s.error = Some(e.to_string()),
+                        s.error = None;
                     }
-                    cx.notify();
-                }),
-            )
+                    Err(e) => s.error = Some(e.to_string()),
+                }
+                cx.notify();
+            }))
         };
         let mut options = div().flex().items_center().gap(px(5.)).flex_wrap().when(
             selected != Config::Url,
@@ -578,17 +565,19 @@ impl Workspace {
             (Config::Path, tr("手动填写")),
             (Config::Url, "HTTP"),
         ] {
-            options = options.child(control(label, label, kind == selected).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |s, _, _, cx| {
-                    if let Some(st) = &mut s.settings {
-                        st.setup = Setup::Idle;
-                        st.mcp_client = kind;
-                        st.mcp_copied = None;
-                    }
-                    cx.notify();
-                }),
-            ));
+            options = options.child(
+                control(label, label, kind == selected)
+                    .role(gpui::Role::RadioButton)
+                    .aria_toggled((kind == selected).into())
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(st) = &mut s.settings {
+                            st.setup = Setup::Idle;
+                            st.mcp_client = kind;
+                            st.mcp_copied = None;
+                        }
+                        cx.notify();
+                    })),
+            );
         }
         let http = selected == Config::Url;
         let mut top = heading(Icon::Connect, tr("客户端配置")).child(
@@ -729,39 +718,59 @@ impl Workspace {
                     (Access::ReadWrite, tr("读写")),
                 ] {
                     line = line.child(
-                        div()
-                            .id(label)
-                            .cursor_pointer()
-                            .rounded(px(5.))
-                            .px(px(9.))
-                            .py(px(5.))
-                            .text_color(theme::text_secondary())
-                            .when(access == current, |d| {
-                                if access == Access::ReadWrite {
-                                    d.bg(theme::tint(theme::accent_amber(), 0.14))
-                                        .text_color(theme::accent_amber())
-                                } else {
-                                    d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
-                                }
-                            })
-                            .hover(|d| d.bg(theme::bg_hover()))
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |s, _, _, cx| {
-                                    s.error = s
-                                        .set_mcp_access(id, access, cx)
-                                        .err()
-                                        .map(|e| format!("MCP · {e}"));
-                                    cx.notify();
-                                }),
-                            ),
+                        button_base(
+                            div().id(label),
+                            format!("{}.{} · {target} · {label}", ti + 1, pi + 1),
+                        )
+                        .role(gpui::Role::RadioButton)
+                        .aria_toggled((access == current).into())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded(px(5.))
+                        .px(px(9.))
+                        .py(px(5.))
+                        .text_color(theme::text_secondary())
+                        .when(access == current, |d| {
+                            if access == Access::ReadWrite {
+                                d.bg(theme::tint(theme::accent_amber(), 0.14))
+                                    .text_color(theme::accent_amber())
+                            } else {
+                                d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
+                            }
+                        })
+                        .hover(|d| d.bg(theme::bg_hover()))
+                        .child(
+                            Icon::Check
+                                .view(13.)
+                                .when(access != current, |d| d.opacity(0.)),
+                        )
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.error = s
+                                .set_mcp_access(id, access, cx)
+                                .err()
+                                .map(|e| format!("MCP · {e}"));
+                            cx.notify();
+                        })),
                     );
                 }
                 body = body.child(line);
             }
         }
         body.when(count == 0, |d| d.child(tr("没有运行中的终端会话")))
+            .when(
+                self.tabs
+                    .iter()
+                    .flat_map(|t| &t.panes)
+                    .any(|p| p.mcp.is_some() && !p.exited),
+                |d| {
+                    d.child(caption(tr(
+                        "仅本次共享。关闭分屏或退出应用后，需重新授权。",
+                    )))
+                },
+            )
     }
 }
 

@@ -1043,7 +1043,7 @@ fn metric_card(
         .child(div().pt(px(2.)).child(sparkline))
 }
 
-pub fn toolbar_pill(monitor: &Entity<DebugMonitor>, cx: &App) -> impl IntoElement {
+pub fn toolbar_pill(monitor: &Entity<DebugMonitor>, compact: bool, cx: &App) -> impl IntoElement {
     let m = monitor.read(cx);
     let expanded = m.expanded;
     let status_color = m.status_color();
@@ -1074,6 +1074,12 @@ pub fn toolbar_pill(monitor: &Entity<DebugMonitor>, cx: &App) -> impl IntoElemen
 
     div()
         .id("debug-pill")
+        .role(gpui::Role::Button)
+        .aria_label(tr("Debug 监控与日志"))
+        .aria_expanded(expanded)
+        .tooltip(crate::terminal::hint(format!(
+            "{fps} FPS  ·  CPU {cpu:.1}%  ·  {mem}  ·  {log_label}"
+        )))
         .flex_none()
         .h(px(26.))
         .px(px(8.))
@@ -1098,12 +1104,14 @@ pub fn toolbar_pill(monitor: &Entity<DebugMonitor>, cx: &App) -> impl IntoElemen
         })
         .child(div().size(px(6.)).rounded_full().bg(status_color))
         .child(div().text_color(fps_color).child(format!("{fps:>3} FPS")))
-        .child(div().text_color(theme::text_muted()).child("·"))
-        .child(div().text_color(cpu_color).child(format!("CPU {cpu:.1}%")))
-        .child(div().text_color(theme::text_muted()).child("·"))
-        .child(div().text_color(theme::text_primary()).child(mem))
-        .child(div().text_color(theme::text_muted()).child("·"))
-        .child(div().text_color(log_color).child(log_label))
+        .when(!compact, |d| {
+            d.child(div().text_color(theme::text_muted()).child("·"))
+                .child(div().text_color(cpu_color).child(format!("CPU {cpu:.1}%")))
+                .child(div().text_color(theme::text_muted()).child("·"))
+                .child(div().text_color(theme::text_primary()).child(mem))
+                .child(div().text_color(theme::text_muted()).child("·"))
+                .child(div().text_color(log_color).child(log_label))
+        })
         .child(div().text_color(theme::text_muted()).child(chevron))
 }
 

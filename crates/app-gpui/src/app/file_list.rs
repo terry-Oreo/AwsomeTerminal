@@ -1,25 +1,91 @@
 use super::*;
 
+// The name column absorbs the remaining space. Even at the largest widths,
+// metadata columns leave at least 100 pt for names in the 600 pt viewport.
+#[derive(Clone, Copy)]
+pub(super) struct ColumnWidths {
+    size: Pixels,
+    permissions: Pixels,
+    modified: Pixels,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            size: px(110.),
+            permissions: px(110.),
+            modified: px(154.),
+        }
+    }
+}
+
+impl ColumnWidths {
+    fn width(self, column: SortColumn) -> Pixels {
+        match column {
+            SortColumn::Size => self.size,
+            SortColumn::Permissions => self.permissions,
+            SortColumn::Modified => self.modified,
+            SortColumn::Name => px(0.),
+        }
+    }
+
+    pub(super) fn resize(&mut self, column: SortColumn, width: Pixels) {
+        match column {
+            SortColumn::Size => self.size = width.clamp(px(78.), px(140.)),
+            SortColumn::Permissions => self.permissions = width.clamp(px(94.), px(146.)),
+            SortColumn::Modified => self.modified = width.clamp(px(132.), px(182.)),
+            SortColumn::Name => {}
+        }
+    }
+}
+
 impl MySftpApp {
-    pub(super) fn connection_start(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn connection_start(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         if let Some(failure) = &self.s3_failure {
             return failure.panel(&self.bookmarks.s3, cx);
         }
-        let protocols = [
-            (
-                "new-sftp",
-                "SFTP",
-                BookmarkCategory::Sftp,
-                ProtocolKind::Sftp,
-            ),
-            (
-                "new-ftp",
-                "FTP / FTPS",
-                BookmarkCategory::Ftp,
-                ProtocolKind::Ftps,
-            ),
-            ("new-s3", "S3", BookmarkCategory::S3, ProtocolKind::S3),
-        ];
+        let focus = self.quick_connect_input.focus_handle(cx);
+        let focused = focus.is_focused(window);
+        let address = div()
+            .w_full()
+            .max_w(px(554.))
+            .mt(px(20.))
+            .rounded(px(15.))
+            .p(px(3.))
+            .when(focused, |d| d.bg(theme::tint(theme::accent_cyan(), 0.13)))
+            .child(
+                div()
+                    .id("quick-address")
+                    .flex()
+                    .items_center()
+                    .h(px(48.))
+                    .w_full()
+                    .pl(px(15.))
+                    .pr(px(6.))
+                    .gap(px(12.))
+                    .rounded(px(12.))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(if focused {
+                        theme::accent_cyan()
+                    } else {
+                        theme::border_strong()
+                    })
+                    .shadow_sm()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .cursor_text()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| w.focus(&focus, cx))
+                            .child(self.quick_connect_input.clone()),
+                    )
+                    .child(self.connect_button(false, cx)),
+            );
         div()
             .size_full()
             .flex()
@@ -27,101 +93,181 @@ impl MySftpApp {
             .items_center()
             .justify_center()
             .px(px(24.))
-            .pb(px(24.))
+            .pb(px(42.))
             .child(Icon::Remote.view(44.).text_color(theme::accent_cyan()))
             .child(
                 div()
-                    .mt(px(16.))
-                    .text_size(px(22.))
+                    .mt(px(13.))
+                    .text_size(px(21.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(tr("连接到服务器")),
             )
-            .child(
-                div()
-                    .mt(px(6.))
-                    .text_size(px(13.))
-                    .text_color(theme::text_secondary())
-                    .child(tf!(
-                        "输入主机名、SSH 别名或完整地址，按回车连接。",
-                        "Enter a hostname, SSH alias or URL and press Return."
-                    )),
-            )
-            .child(
-                div()
-                    .mt(px(22.))
-                    .w_full()
-                    .max_w(px(574.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.quick_connect_input.clone()),
-                    )
-                    .child(self.connect_button(false, cx)),
-            )
-            .child(
-                div()
-                    .mt(px(14.))
-                    .flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(px(13.))
-                    .text_color(theme::text_secondary())
-                    .child(small_btn(
-                        "empty-open-bookmarks",
-                        tr("打开书签"),
-                        cx.listener(|s, _, w, cx| {
-                            w.focus(&s.focus_handle, cx);
-                            s.toggle_bookmarks(cx);
-                        }),
-                    ))
-                    .child(tool_separator())
-                    .child(
-                        div()
-                            .ml(px(8.))
-                            .text_color(theme::text_muted())
-                            .child(tf!("新建书签", "New bookmark")),
-                    )
-                    .children(
-                        protocols
-                            .into_iter()
-                            .map(|(id, label, category, protocol)| {
-                                small_btn(
-                                    id,
-                                    label,
-                                    cx.listener(move |s, _, w, cx| {
-                                        cx.stop_propagation();
-                                        s.bookmark_category = category;
-                                        s.toggle_bookmarks(cx);
-                                        s.open_bookmark_modal(w, protocol, None, None, cx);
-                                    }),
-                                )
+            .child(address)
+            .when(!self.connecting, |d| {
+                d.child(
+                    div()
+                        .mt(px(11.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(file_link(
+                            "empty-open-bookmarks",
+                            Icon::Bookmark,
+                            tr("书签"),
+                            cx.listener(|s, _, w, cx| s.command(FileCommand::Bookmarks, w, cx)),
+                        ))
+                        .child(file_link(
+                            "empty-new-bookmark",
+                            Icon::Plus,
+                            tf!("新建书签", "New Bookmark"),
+                            cx.listener(|s, _, w, cx| {
+                                s.bookmark_category = BookmarkCategory::All;
+                                s.toggle_bookmarks(cx);
+                                s.open_bookmark_modal(w, ProtocolKind::Sftp, None, None, cx);
                             }),
-                    ),
+                        ))
+                        .child(file_link(
+                            "open-volume",
+                            Icon::Drive,
+                            tf!("挂载卷", "Mounted Folder"),
+                            cx.listener(|s, _, _, cx| s.pick_volume(false, cx)),
+                        ))
+                        .child(file_link(
+                            "open-cryptomator",
+                            Icon::Lock,
+                            "Cryptomator",
+                            cx.listener(|s, _, w, cx| s.cryptomator(w, cx)),
+                        )),
+                )
+            })
+            .when(
+                !self.status_message.is_empty()
+                    && (!self.connecting || self.quick_connect_input.read(cx).value().is_empty()),
+                |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .mt(px(12.))
+                            .max_w(px(548.))
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .child(self.operation_notice(cx)),
+                    )
+                },
             )
     }
 
-    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn file_status(&self) -> impl IntoElement + use<> {
+        let total = self.browser.visible_indices.len();
+        let selected = self.browser.selected.len();
+        let count = if selected > 0 {
+            tf!(
+                "已选 {selected} 项，共 {total} 项",
+                "{selected} of {total} selected"
+            )
+        } else if total == 1 {
+            tf!("1 项", "1 item")
+        } else {
+            tf!("{total} 项", "{total} items")
+        };
+        let summary = if self.loading.is_some() || (total == 0 && self.search.is_some()) {
+            String::new()
+        } else if self.search.is_some() {
+            tf!(
+                "正在搜索子目录，按 Esc 停止",
+                "Searching subfolders. Esc to stop."
+            )
+        } else if self.browser.recursive() {
+            tf!("含子目录 · {count}", "Including subfolders · {count}")
+        } else if !self.browser.filter.is_empty() {
+            tf!(
+                "回车搜索子目录 · {count}",
+                "Return to search subfolders · {count}"
+            )
+        } else {
+            count
+        };
+        let (_, protocol, _) = self.connection_info().unwrap_or_default();
+        let label = if self.connecting {
+            tr("连接中…").to_owned()
+        } else {
+            tf!("{protocol} · 已连接", "{protocol} · Connected")
+        };
+        div()
+            .h(px(24.))
+            .flex_none()
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .bg(theme::bg_surface())
+            .text_size(px(12.))
+            .text_color(theme::text_secondary())
+            .child(div().flex_1().min_w_0().truncate().child(summary))
+            .child(
+                theme::dot(true)
+                    .flex_none()
+                    .when(self.connecting, |d| d.bg(theme::accent_amber())),
+            )
+            .child(
+                div()
+                    .id("transfer-connection")
+                    .flex_none()
+                    .tooltip(crate::terminal::hint(self.address.clone()))
+                    .child(label),
+            )
+    }
+
+    pub(super) fn reveal_cursor(&self) {
+        if let Some(row) = self.browser.cursor_row() {
+            self.file_scroll
+                .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
+        } else {
+            self.file_scroll
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        }
+    }
+
+    pub(super) fn clear_filter(&mut self, cx: &mut Context<Self>) {
         if let Some(task) = self.search.take() {
             task.abort();
-            self.set_status(tr("已取消"), false, cx);
+            self.set_status("", false, cx);
         }
         self.filter_input.update(cx, |f, cx| f.clear(cx));
         self.browser.set_filter(String::new());
+        self.context_menu = None;
+        self.reveal_cursor();
         cx.notify();
     }
 
-    fn empty_directory(&self, cx: &Context<Self>) -> gpui::Div {
-        let filtered = !self.browser.filter.trim().is_empty();
-        let message = if filtered {
-            tf!("没有匹配的文件", "No matching files")
+    pub(super) fn open_entry(&mut self, entry: &FileEntry, cx: &mut Context<Self>) {
+        if entry.is_dir_or_link_to_dir() {
+            self.navigate_to(entry.path.clone(), cx);
+        } else if let Some(ed) = self.default_file_editor() {
+            self.open_file_in_editor(entry.path.clone(), ed, cx);
         } else {
-            tf!("此文件夹为空", "This folder is empty")
+            self.quick_look(cx);
+        }
+    }
+
+    fn empty_directory(&self, cx: &Context<Self>) -> gpui::Div {
+        let filtered = !self.browser.filter.is_empty();
+        let (icon, message) = if let Some(dir) = &self.loading {
+            (Icon::Refresh, tf!("正在加载 {dir}…", "Loading {dir}…"))
+        } else if self.search.is_some() {
+            (
+                Icon::Search,
+                tf!("正在搜索子目录…", "Searching subfolders…"),
+            )
+        } else if filtered && crate::browser_state::pattern(&self.browser.filter).is_err() {
+            (
+                Icon::Search,
+                tf!("请检查正则表达式", "Check the regular expression"),
+            )
+        } else if filtered {
+            (Icon::Search, tf!("没有匹配的文件", "No matching files"))
+        } else {
+            (Icon::Folder, tf!("此文件夹为空", "This folder is empty"))
         };
         div()
             .size_full()
@@ -132,33 +278,32 @@ impl MySftpApp {
             .gap(px(10.))
             .text_size(px(14.))
             .text_color(theme::text_secondary())
-            .child(Icon::Folder.view(32.).text_color(theme::text_muted()))
-            .child(message)
-            .when(filtered, |d| {
+            .child(icon.view(32.).text_color(theme::text_muted()))
+            .child(
+                div()
+                    .max_w(gpui::relative(0.9))
+                    .truncate()
+                    .text_ellipsis_middle()
+                    .child(message),
+            )
+            .when(filtered && self.loading.is_none(), |d| {
                 d.child(small_btn(
                     "clear-filter-empty",
-                    tf!("清除筛选", "Clear filter"),
-                    cx.listener(|s, _, _, cx| s.clear_filter(cx)),
+                    tf!("清除筛选", "Clear Filter"),
+                    cx.listener(|s, _, w, cx| {
+                        s.clear_filter(cx);
+                        w.focus(&s.focus_handle, cx);
+                    }),
                 ))
             })
-            .when(
-                !filtered
-                    && self
-                        .bridge
-                        .current_capabilities()
-                        .contains(Capabilities::WRITE),
-                |d| {
-                    d.child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(theme::text_muted())
-                            .child(tf!(
-                                "拖入文件或文件夹即可上传",
-                                "Drop files or folders here to upload"
-                            )),
-                    )
-                },
-            )
+            .when(!filtered && self.can_command(FileCommand::Upload), |d| {
+                d.child(action_btn(
+                    "empty-upload",
+                    tf!("上传…", "Upload…"),
+                    theme::accent_cyan(),
+                    cx.listener(|s, _, w, cx| s.command(FileCommand::Upload, w, cx)),
+                ))
+            })
     }
 
     fn path_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -166,82 +311,193 @@ impl MySftpApp {
             .id("file-path")
             .flex_1()
             .min_w_0()
-            .mr(px(10.))
-            .h(px(32.));
-        if self.path_input.focus_handle(cx).is_focused(window) {
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .gap(px(4.));
+        let path = self.path_input.focus_handle(cx).is_focused(window);
+        let address = self.quick_connect_input.focus_handle(cx).is_focused(window);
+        if path || address {
+            let input = if path {
+                self.path_input.clone()
+            } else {
+                self.quick_connect_input.clone()
+            };
             return bar
                 .on_mouse_down_out(cx.listener(|s, _, w, cx| {
-                    if s.path_input.focus_handle(cx).is_focused(w) {
+                    if s.path_input.focus_handle(cx).is_focused(w)
+                        || s.quick_connect_input.focus_handle(cx).is_focused(w)
+                    {
                         w.focus(&s.focus_handle, cx);
+                        cx.notify();
                     }
                 }))
-                .child(self.path_input.clone());
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(28.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .px(px(9.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(theme::accent_cyan())
+                        .bg(theme::bg_base())
+                        .child(input),
+                )
+                .when(address, |d| d.child(self.connect_button(true, cx)))
+                .when(path, |d| {
+                    d.child(small_btn(
+                        "path-go",
+                        tr("前往目录"),
+                        cx.listener(|s, _, w, cx| {
+                            let value = s.path_input.read(cx).value().to_owned();
+                            w.focus(&s.focus_handle, cx);
+                            s.open_path(&value, cx);
+                            cx.notify();
+                        }),
+                    ))
+                })
+                .child(small_btn(
+                    "path-cancel",
+                    tr("取消"),
+                    cx.listener(|s, _, w, cx| {
+                        w.focus(&s.focus_handle, cx);
+                        cx.notify();
+                    }),
+                ));
         }
 
         let crumbs = self.browser.breadcrumbs();
         let depth = crumbs.len();
-        bar.flex()
-            .items_center()
-            .gap(px(4.))
-            .px(px(9.))
-            .rounded(px(7.))
-            .bg(theme::bg_base())
-            .border_1()
-            .border_color(theme::border())
-            .hover(|s| s.border_color(theme::border_glow()))
-            .cursor_text()
-            .tooltip(crate::terminal::hint(tf!(
-                "点击编辑路径，回车前往，Esc 取消",
-                "Click to edit the path, Return to go, Esc to cancel"
-            )))
-            .on_mouse_down(
-                MouseButton::Left,
+        let root_icon = if self.bridge.s3.get().is_some() {
+            Icon::Cloud
+        } else {
+            Icon::Remote
+        };
+        let edit_hint = tf!("编辑目录  ⌘L", "Edit Path  ⌘L");
+        let first = depth.saturating_sub(4).max(1);
+        bar.child(
+            div()
+                .id("file-path-root")
+                .flex_none()
+                .size(px(26.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .role(gpui::Role::Button)
+                .aria_label(tf!("根目录", "Root Folder"))
+                .hover(|d| d.bg(theme::bg_hover()))
+                .tooltip(crate::terminal::hint(if depth == 1 {
+                    edit_hint.clone()
+                } else {
+                    tf!("根目录", "Root Folder")
+                }))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if depth == 1 {
+                        s.edit_location(w, cx)
+                    } else {
+                        s.navigate_to(RemotePath::root(), cx)
+                    }
+                }))
+                .child(root_icon.view(15.).text_color(theme::text_secondary())),
+        )
+        .child(
+            div()
+                .id("path-crumbs")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .overflow_hidden()
+                .cursor_text()
+                .tooltip(crate::terminal::hint(edit_hint.clone()))
+                .on_click(cx.listener(|s, _, w, cx| s.edit_location(w, cx)))
+                .text_size(px(13.))
+                .when(depth == 1, |d| d.child("/"))
+                .when(first > 1, |d| {
+                    d.child(div().text_color(theme::text_muted()).child("…"))
+                })
+                .children(
+                    crumbs
+                        .into_iter()
+                        .enumerate()
+                        .skip(first)
+                        .map(|(i, (seg, path))| {
+                            let current = i + 1 == depth;
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(div().flex_none().text_color(theme::text_muted()).child("›"))
+                                .child(
+                                    div()
+                                        .id(("crumb", i))
+                                        .min_w_0()
+                                        .max_w(px(if current { 240. } else { 120. }))
+                                        .truncate()
+                                        .text_ellipsis_middle()
+                                        .text_size(px(13.))
+                                        .px(px(4.))
+                                        .py(px(3.))
+                                        .rounded(px(4.))
+                                        .text_color(theme::text_secondary())
+                                        .role(gpui::Role::Button)
+                                        .aria_label(seg.clone())
+                                        .when(!current, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|d| d.bg(theme::bg_hover()))
+                                                .tooltip(crate::terminal::hint(path.to_string()))
+                                                .on_click(cx.listener(move |s, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    s.navigate_to(path.clone(), cx);
+                                                }))
+                                        })
+                                        .when(current, |d| {
+                                            d.font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .hover(|d| d.bg(theme::bg_hover()))
+                                        })
+                                        .child(seg),
+                                )
+                        }),
+                ),
+        )
+        .when(self.browser.recursive(), |d| {
+            d.child(tiny_btn(
+                "return-from-search",
+                tf!("返回目录", "Back to Folder"),
                 cx.listener(|s, _, w, cx| {
-                    w.prevent_default();
-                    s.edit_location(w, cx);
+                    s.clear_filter(cx);
+                    w.focus(&s.focus_handle, cx);
+                }),
+            ))
+        })
+        .child(
+            search_box(
+                "filter-field",
+                &self.filter_input,
+                window,
+                cx,
+                cx.listener(|s, _, w, cx| {
+                    s.clear_filter(cx);
+                    w.focus(&s.focus_handle, cx);
                 }),
             )
-            .child(Icon::Folder.view(16.).text_color(theme::accent_cyan()))
-            .child(
-                div()
-                    .id("path-crumbs")
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .overflow_x_scroll()
-                    .children(crumbs.into_iter().enumerate().map(|(i, (seg, path))| {
-                        div()
-                            .id(("crumb", i))
-                            .flex_none()
-                            .max_w(px(232.))
-                            .truncate()
-                            .px(px(5.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .text_size(px(13.))
-                            .text_color(theme::text_secondary())
-                            .when(i + 1 < depth, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.bg(theme::bg_hover()))
-                                    .tooltip(crate::terminal::hint(path.to_string()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |s, _, _, cx| {
-                                            cx.stop_propagation();
-                                            s.navigate_to(path.clone(), cx);
-                                        }),
-                                    )
-                            })
-                            .when(i + 1 == depth, |d| {
-                                d.cursor_text()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_primary())
-                            })
-                            .child(if i < 2 { seg } else { format!("/ {seg}") })
-                    })),
-            )
-            .child(Icon::Edit.view(14.).text_color(theme::text_muted()))
+            .w(px(184.))
+            .flex_none()
+            .tooltip(crate::terminal::hint(tf!(
+                "回车搜索子目录，re: 使用正则表达式",
+                "Return to search subfolders. Use re: for regular expressions."
+            ))),
+        )
     }
 
     pub(super) fn render_file_browser(
@@ -250,7 +506,9 @@ impl MySftpApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let row_count = self.browser.visible_indices.len();
-
+        let show_permissions = self.bridge.s3.get().is_none();
+        let loading = self.loading.is_some();
+        let active = window.is_window_active();
         div()
             .flex_1()
             .h_full()
@@ -260,95 +518,92 @@ impl MySftpApp {
             .overflow_hidden()
             .child(
                 div()
-                    .h(px(44.))
+                    .h(px(36.))
                     .flex_none()
-                    .px(px(14.))
-                    .pb(px(6.))
+                    .px(px(12.))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(2.))
                     .bg(theme::bg_surface())
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(small_btn(
-                        "btn-up",
-                        tr("上级"),
-                        cx.listener(|s, _, _, cx| s.go_up_dir(cx)),
-                    ))
-                    .child(small_btn(
-                        "btn-refresh",
-                        tr("刷新"),
-                        cx.listener(|s, _, _, cx| s.refresh_current(cx)),
-                    ))
-                    .child(tool_separator())
-                    .child(self.path_bar(window, cx))
-                    .child(
-                        div()
-                            .w(px(220.))
-                            .flex_none()
-                            .relative()
-                            .child(self.filter_input.clone())
-                            .when(!self.browser.filter.is_empty(), |d| {
-                                d.child(div().absolute().top(px(3.)).right(px(4.)).child(tiny_btn(
-                                    "clear-filter",
-                                    "×",
-                                    cx.listener(|s, _, _, cx| s.clear_filter(cx)),
-                                )))
-                            }),
-                    ),
+                    .children(
+                        [
+                            ("btn-up", FileCommand::Up, Icon::Up, tr("上级")),
+                            (
+                                "btn-refresh",
+                                FileCommand::Refresh,
+                                Icon::Refresh,
+                                tr("刷新"),
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(id, cmd, icon, label)| {
+                            let enabled = self.can_command(cmd);
+                            div()
+                                .id(id)
+                                .role(gpui::Role::Button)
+                                .aria_label(label)
+                                .tooltip(crate::terminal::hint(label))
+                                .size(px(28.))
+                                .flex_none()
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme::text_secondary())
+                                .when(!enabled, |d| d.opacity(0.4))
+                                .when(enabled, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::bg_hover())
+                                                .text_color(theme::text_primary())
+                                        })
+                                        .active(|s| s.bg(theme::bg_active()))
+                                        .on_click(
+                                            cx.listener(move |s, _, w, cx| s.command(cmd, w, cx)),
+                                        )
+                                })
+                                .child(icon.view(15.))
+                        }),
+                    )
+                    .child(div().w(px(5.)))
+                    .child(self.path_bar(window, cx)),
             )
-            // Column headers
+            .when(!loading && !self.status_message.is_empty(), |d| {
+                d.child(self.operation_notice(cx))
+            })
             .child(
                 div()
-                    .h(px(32.))
+                    .h(px(28.))
                     .flex_none()
                     .px(px(16.))
                     .flex()
                     .items_center()
-                    .bg(theme::bg_sidebar())
+                    .bg(theme::bg_base())
                     .border_b_1()
                     .border_color(theme::border())
                     .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme::text_secondary())
-                    .child(self.sort_header(tr("名称"), SortColumn::Name, true, cx))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(110.))
-                            .pr(px(16.))
-                            .text_right()
-                            .child(self.sort_header(tr("大小"), SortColumn::Size, false, cx)),
-                    )
-                    .child(div().flex_none().w(px(110.)).child(self.sort_header(
-                        tr("权限"),
-                        SortColumn::Permissions,
-                        false,
-                        cx,
-                    )))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(160.))
-                            .text_right()
-                            .child(self.sort_header(
-                                tr("修改时间"),
-                                SortColumn::Modified,
-                                false,
-                                cx,
-                            )),
-                    ),
+                    .child(self.sort_header(tr("名称"), SortColumn::Name, cx))
+                    .child(self.sort_header(tr("大小"), SortColumn::Size, cx))
+                    .when(show_permissions, |d| {
+                        d.child(self.sort_header(tr("权限"), SortColumn::Permissions, cx))
+                    })
+                    .child(self.sort_header(tr("修改时间"), SortColumn::Modified, cx)),
             )
-            // Virtualized File List
             .child(
                 div()
+                    .id("remote-directory")
+                    .role(gpui::Role::ListBox)
+                    .aria_label(tf!("远程目录", "Remote Folder"))
                     .flex_1()
+                    .min_h_0()
                     .relative()
                     .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            if this.bridge.current_session().is_some() {
+                            if this.loading.is_none() && this.bridge.current_session().is_some() {
                                 this.context_menu = Some(ContextMenuState {
                                     position: ev.position,
                                     target: ContextTarget::CurrentDir,
@@ -357,28 +612,33 @@ impl MySftpApp {
                             }
                         }),
                     )
-                    .when(row_count == 0, |d| d.child(self.empty_directory(cx)))
-                    .when(row_count > 0, |el| {
+                    .when(row_count == 0 || loading, |d| {
+                        d.child(self.empty_directory(cx))
+                    })
+                    .when(row_count > 0 && !loading, |el| {
                         el.child(
                             uniform_list(
                                 "sftp-file-list",
                                 row_count,
-                                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                                    range
-                                        .filter_map(|row_idx| {
-                                            let entry =
-                                                this.browser.visible_entry(row_idx)?.clone();
-                                            let is_selected = this.browser.is_selected(row_idx);
-                                            Some(this.render_file_row(
-                                                row_idx,
-                                                entry,
-                                                is_selected,
-                                                cx,
-                                            ))
-                                        })
-                                        .collect()
-                                }),
+                                cx.processor(
+                                    move |this, range: std::ops::Range<usize>, _window, cx| {
+                                        range
+                                            .filter_map(|row| {
+                                                let entry =
+                                                    this.browser.visible_entry(row)?.clone();
+                                                Some(this.render_file_row(
+                                                    row,
+                                                    entry,
+                                                    active,
+                                                    show_permissions,
+                                                    cx,
+                                                ))
+                                            })
+                                            .collect()
+                                    },
+                                ),
                             )
+                            .track_scroll(&self.file_scroll)
                             .size_full(),
                         )
                     }),
@@ -389,43 +649,92 @@ impl MySftpApp {
         &self,
         label: &'static str,
         col: SortColumn,
-        flex_grow: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let arrow = if self.browser.sort_col == col {
-            match self.browser.sort_order {
-                SortOrder::Asc => " ▲",
-                SortOrder::Desc => " ▼",
-            }
-        } else {
-            ""
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let active = self.browser.sort_col == col;
+        let icon = match self.browser.sort_order {
+            SortOrder::Asc => Icon::ChevronUp,
+            SortOrder::Desc => Icon::ChevronDown,
         };
-        let mut d = div()
-            .id(("hdr", col as usize))
-            .when(!arrow.is_empty(), |d| d.text_color(theme::accent_cyan()))
-            .cursor_pointer()
-            .hover(|s| s.text_color(theme::text_primary()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.browser.toggle_sort(col);
-                    cx.notify();
-                }),
+        div()
+            .relative()
+            .h_full()
+            .flex()
+            .items_center()
+            .when(col == SortColumn::Name, |d| d.flex_1().min_w_0())
+            .when(col != SortColumn::Name, |d| {
+                d.flex_none().w(self.columns.width(col))
+            })
+            .child(
+                div()
+                    .id(("hdr", col as usize))
+                    .role(gpui::Role::Button)
+                    .aria_label(if active && self.browser.sort_order == SortOrder::Asc {
+                        tf!("{label}，升序", "{label}, ascending")
+                    } else if active {
+                        tf!("{label}，降序", "{label}, descending")
+                    } else {
+                        label.to_string()
+                    })
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .when(
+                        col == SortColumn::Size || col == SortColumn::Modified,
+                        |d| d.justify_end(),
+                    )
+                    .when(col == SortColumn::Size, |d| d.pr(px(12.)))
+                    .when(col == SortColumn::Permissions, |d| d.pl(px(10.)))
+                    .when(active, |d| d.text_color(theme::text_primary()))
+                    .hover(|s| s.text_color(theme::accent_cyan()))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.browser.toggle_sort(col);
+                        s.reveal_cursor();
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .when(active, |d| d.child(icon.view(12.))),
             )
-            .child(format!("{label}{arrow}"));
-        if flex_grow {
-            d = d.flex_1();
-        }
-        d
+            .when(col != SortColumn::Name, |d| {
+                d.child(
+                    div()
+                        .id(("column-divider", col as usize))
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(8.))
+                        .cursor(gpui::CursorStyle::ResizeColumn)
+                        .flex()
+                        .items_center()
+                        .hover(|d| d.bg(theme::bg_hover()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if e.click_count == 2 {
+                                    s.columns.resize(col, ColumnWidths::default().width(col));
+                                    cx.notify();
+                                } else {
+                                    s.resizing = Some((col, e.position.x, s.columns.width(col)));
+                                }
+                            }),
+                        )
+                        .child(div().w(px(1.)).h(px(12.)).bg(theme::border())),
+                )
+            })
     }
-
     fn render_file_row(
         &self,
         row_idx: usize,
         entry: FileEntry,
-        is_selected: bool,
+        active: bool,
+        show_permissions: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_selected = self.browser.is_selected(row_idx);
         let is_dir = entry.is_dir_or_link_to_dir();
         let (icon, badge_color) = if entry.kind == FileKind::Symlink {
             (Icon::Link, theme::badge_link())
@@ -435,9 +744,19 @@ impl MySftpApp {
             (Icon::File, theme::text_secondary())
         };
 
+        let name = if self.browser.recursive() {
+            entry
+                .path
+                .as_str()
+                .strip_prefix(self.browser.current_dir.as_str())
+                .unwrap_or_else(|| entry.path.as_str())
+                .trim_start_matches('/')
+        } else {
+            entry.name.as_str()
+        };
         let display_name = match &entry.metadata.symlink_target {
-            Some(t) => format!("{} -> {t}", entry.name),
-            None => entry.name.clone(),
+            Some(t) => format!("{name} → {t}"),
+            None => name.to_owned(),
         };
         let size_str = if is_dir {
             "—".to_string()
@@ -461,19 +780,35 @@ impl MySftpApp {
 
         let entry_left = entry.clone();
         let entry_right = entry.clone();
-        let default_file_ed = self.default_file_editor();
+        let detail = if show_permissions {
+            format!("{display_name} · {size_str} · {perm_str} · {mtime_str}")
+        } else {
+            format!("{display_name} · {size_str} · {mtime_str}")
+        };
 
+        let activate = cx.listener(move |s, _: &(), w, cx| {
+            w.focus(&s.focus_handle, cx);
+            s.browser.select(row_idx, false, false);
+            cx.notify();
+        });
         div()
             .id(("file-row", row_idx))
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, w, cx| {
+                activate(&(), w, cx)
+            })
             .w_full()
-            .h(px(36.))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(detail)
+            .aria_selected(is_selected)
+            .tooltip(crate::terminal::hint(entry.path.to_string()))
+            .h(px(30.))
             .relative()
             .px(px(16.))
             .flex()
             .items_center()
-            .cursor_pointer()
-            .when(is_selected, |el| {
-                el.bg(theme::bg_selected()).child(selection_bar())
+            .when(is_selected && active, |el| el.bg(theme::bg_selected()))
+            .when(is_selected && !active, |el| {
+                el.bg(theme::tint(theme::text_primary(), 0.115))
             })
             .when(!is_selected, |el| {
                 el.when(row_idx % 2 == 1, |d| {
@@ -498,11 +833,7 @@ impl MySftpApp {
                         (ev.click_count == 1 && !ev.modifiers.platform && !ev.modifiers.shift)
                             .then_some((ev.position, row_idx));
                     if ev.click_count >= 2 {
-                        if entry_left.is_dir_or_link_to_dir() {
-                            this.navigate_to(entry_left.path.clone(), cx);
-                        } else if let Some(ed) = default_file_ed.clone() {
-                            this.open_file_in_editor(entry_left.path.clone(), ed, cx);
-                        }
+                        this.open_entry(&entry_left, cx);
                     } else {
                         cx.notify();
                     }
@@ -538,6 +869,7 @@ impl MySftpApp {
                             .min_w_0()
                             .text_color(theme::text_primary())
                             .truncate()
+                            .text_ellipsis_middle()
                             .when(is_selected, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                             .child(display_name),
                     ),
@@ -545,30 +877,36 @@ impl MySftpApp {
             .child(
                 div()
                     .flex_none()
-                    .w(px(110.))
-                    .pr(px(16.))
+                    .w(self.columns.size)
+                    .pr(px(12.))
+                    .truncate()
                     .text_right()
                     .text_size(px(12.))
                     .font_family(theme::mono_font())
                     .text_color(theme::text_secondary())
                     .child(size_str),
             )
+            .when(show_permissions, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .w(self.columns.permissions)
+                        .pl(px(10.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_family(theme::mono_font())
+                        .text_color(theme::text_secondary())
+                        .when(entry.metadata.permissions.is_none(), |d| {
+                            d.text_color(theme::text_muted())
+                        })
+                        .child(perm_str),
+                )
+            })
             .child(
                 div()
                     .flex_none()
-                    .w(px(110.))
-                    .text_size(px(12.))
-                    .font_family(theme::mono_font())
-                    .text_color(theme::text_secondary())
-                    .when(entry.metadata.permissions.is_none(), |d| {
-                        d.text_color(theme::text_muted())
-                    })
-                    .child(perm_str),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(160.))
+                    .w(self.columns.modified)
+                    .truncate()
                     .text_right()
                     .text_size(px(12.))
                     .font_family(theme::mono_font())
@@ -577,4 +915,19 @@ impl MySftpApp {
             )
             .into_any_element()
     }
+}
+
+#[test]
+fn resizing_preserves_name_width_at_minimum_viewport() {
+    let mut columns = ColumnWidths::default();
+    for col in [
+        SortColumn::Size,
+        SortColumn::Permissions,
+        SortColumn::Modified,
+    ] {
+        columns.resize(col, px(-10.));
+        assert!(columns.width(col) >= px(78.));
+        columns.resize(col, px(2000.));
+    }
+    assert!(px(600.) - px(32.) - columns.size - columns.permissions - columns.modified >= px(100.));
 }

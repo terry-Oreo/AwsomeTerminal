@@ -1,11 +1,5 @@
 use crate::i18n::tr;
-use crate::{
-    app::{tab_btn, tiny_btn},
-    bridge::BackendBridge,
-    icons::Icon,
-    sparkline::speed_sparkline,
-    theme,
-};
+use crate::{app::tiny_btn, bridge::BackendBridge, icons::Icon, sparkline::speed_sparkline, theme};
 use core_model::{TransferDirection, TransferId, TransferRecord, TransferState};
 use core_proto::TransferSnapshot;
 use core_vfs::VfsEvent;
@@ -21,7 +15,30 @@ impl gpui::EventEmitter<HideActivity> for Activity {}
 
 type Row = (Arc<str>, TransferRecord, TransferSnapshot);
 
+fn active(state: TransferState) -> bool {
+    matches!(
+        state,
+        TransferState::Running | TransferState::Queued | TransferState::Paused
+    )
+}
+
+fn pausable(direction: TransferDirection, state: TransferState) -> bool {
+    !direction.is_directory() && matches!(state, TransferState::Running | TransferState::Paused)
+}
+
+fn progress(
+    direction: TransferDirection,
+    state: TransferState,
+    snapshot: TransferSnapshot,
+) -> Option<f64> {
+    (pausable(direction, state) && snapshot.total_bytes > 0).then(|| snapshot.progress_fraction())
+}
+
 pub struct Activity {
+    focus: gpui::FocusHandle,
+    selected: Option<TransferId>,
+    scroll: gpui::ScrollHandle,
+    mount_scroll: gpui::ScrollHandle,
     rows: Vec<Row>,
     recovered: Vec<Row>,
     retrying: std::collections::HashSet<TransferId>,
@@ -33,6 +50,12 @@ pub struct Activity {
     collapsed: bool,
     last: Instant,
     history: Vec<f64>,
+}
+
+impl gpui::Focusable for Activity {
+    fn focus_handle(&self, _: &gpui::App) -> gpui::FocusHandle {
+        self.focus.clone()
+    }
 }
 
 impl Activity {
@@ -73,6 +96,10 @@ impl Activity {
             })
             .collect();
         let mut panel = Self {
+            focus: cx.focus_handle(),
+            selected: None,
+            scroll: gpui::ScrollHandle::new(),
+            mount_scroll: gpui::ScrollHandle::new(),
             recovered,
             retrying: Default::default(),
             retry_message: None,
@@ -94,6 +121,14 @@ impl Activity {
         self.recovered
             .retain(|(_, r, _)| self.bridge.manager.snapshot(r.id).is_none());
         self.rows.extend(self.recovered.iter().cloned());
+        // Transfer order changes while jobs run. Keep the user's selected ID.
+        if !self
+            .rows
+            .iter()
+            .any(|(_, r, _)| Some(r.id) == self.selected)
+        {
+            self.selected = self.rows.first().map(|(_, r, _)| r.id);
+        }
         let dt = self.last.elapsed().as_secs_f64();
         self.speeds.clear();
         let mut samples = HashMap::new();
@@ -166,7 +201,7 @@ impl Activity {
             Some(&detail),
             &[
                 gpui::PromptButton::cancel(tr("取消")),
-                gpui::PromptButton::new(tr("继续")),
+                gpui::PromptButton::new(tf!("重试", "Retry")),
             ],
             cx,
         );
@@ -202,9 +237,120 @@ impl Activity {
         .detach();
     }
 
+    fn cancel(&self, id: TransferId, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, rec, _)) = self
+            .rows
+            .iter()
+            .find(|(_, r, _)| r.id == id && active(r.state))
+        else {
+            return;
+        };
+        let detail = format!(
+            "{source}  {}\n{}",
+            rec.remote_path,
+            rec.local_path.display()
+        );
+        let answer = w.prompt(
+            gpui::PromptLevel::Warning,
+            &tf!("取消这项传输？", "Cancel this transfer?"),
+            Some(&detail),
+            &[
+                gpui::PromptButton::cancel(tf!("继续传输", "Keep Transferring")),
+                gpui::PromptButton::new(tf!("停止传输", "Stop Transfer")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(1) {
+                let _ = this.update(cx, |s, cx| {
+                    s.bridge.manager.cancel(id);
+                    s.sample();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn pause(&mut self, id: TransferId, paused: bool, cx: &mut Context<Self>) {
+        self.bridge.manager.pause(id, paused);
+        self.sample();
+        cx.notify();
+    }
+
+    fn handle_key(&mut self, event: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        if ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt {
+            return;
+        }
+        let key = ks.key.as_str();
+        let row = self
+            .rows
+            .iter()
+            .position(|(_, r, _)| Some(r.id) == self.selected);
+        match key {
+            "escape" => cx.emit(HideActivity),
+            "tab" | "left" | "right" => {
+                self.collapsed = false;
+                self.mounts_view = match key {
+                    "tab" => !self.mounts_view,
+                    "right" => true,
+                    _ => false,
+                };
+            }
+            "up" | "down" => {
+                self.collapsed = false;
+                if self.mounts_view {
+                    let mut offset = self.mount_scroll.offset();
+                    offset.y += px(if key == "up" { 36. } else { -36. });
+                    self.mount_scroll.set_offset(offset);
+                } else if let Some(index) = row {
+                    let next = if key == "up" {
+                        index.saturating_sub(1)
+                    } else {
+                        (index + 1).min(self.rows.len() - 1)
+                    };
+                    self.selected = Some(self.rows[next].1.id);
+                    self.scroll.scroll_to_item(next);
+                }
+            }
+            "enter" | "space" if self.collapsed => self.collapsed = false,
+            "enter" | "space" | "backspace" | "delete" if !self.mounts_view && !self.collapsed => {
+                if let Some(index) = row.filter(|_| !event.is_held) {
+                    let (_, r, snap) = &self.rows[index];
+                    match key {
+                        "space" if pausable(r.direction, r.state) => {
+                            self.pause(r.id, !snap.paused, cx)
+                        }
+                        "backspace" | "delete" if active(r.state) => self.cancel(r.id, w, cx),
+                        "enter"
+                            if r.state == TransferState::Completed && r.direction.is_download() =>
+                        {
+                            cx.reveal_path(&r.local_path)
+                        }
+                        "enter"
+                            if matches!(
+                                r.state,
+                                TransferState::Failed | TransferState::Cancelled
+                            ) && !self.retrying.contains(&r.id) =>
+                        {
+                            self.retry(r.clone(), w, cx)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+        w.prevent_default();
+        cx.stop_propagation();
+    }
+
     fn transfer_row(
         &self,
-        (source, rec, snap): Row,
+        (source, rec, snap): &Row,
+        focused: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = rec.id;
@@ -216,229 +362,251 @@ impl Activity {
             TransferState::Queued => (tr("等待中"), theme::text_secondary()),
             TransferState::Paused => (tr("已暂停"), theme::accent_amber()),
         };
-        let speed = self.speeds.get(&id).copied().unwrap_or_default();
-        let eta = if speed > 0. && snap.total_bytes > snap.bytes_transferred {
-            let secs = ((snap.total_bytes - snap.bytes_transferred) as f64 / speed).ceil() as u64;
-            format!(" · {}:{:02}", secs / 60, secs % 60)
-        } else {
-            String::new()
+        let (direction, route, icon) = match rec.direction {
+            TransferDirection::Upload | TransferDirection::UploadDirectory => (
+                tr("↑ 上传"),
+                tf!("本机 → {source}", "Local → {source}"),
+                Icon::Upload,
+            ),
+            TransferDirection::Download | TransferDirection::DownloadDirectory => (
+                tr("↓ 下载"),
+                tf!("{source} → 本机", "{source} → Local"),
+                Icon::Download,
+            ),
+            TransferDirection::ServerCopy => (tr("复制"), source.to_string(), Icon::Transfer),
+            TransferDirection::Sync => (tr("同步"), source.to_string(), Icon::Transfer),
         };
-        let upload_folder = tf!("↑ 上传目录", "↑ Upload folder");
-        let download_folder = tf!("↓ 下载目录", "↓ Download folder");
-        let direction = match rec.direction {
-            TransferDirection::UploadDirectory => upload_folder.as_str(),
-            TransferDirection::DownloadDirectory => download_folder.as_str(),
-            TransferDirection::Upload => tr("↑ 上传"),
-            TransferDirection::Download => tr("↓ 下载"),
-            TransferDirection::ServerCopy => tr("复制"),
-            TransferDirection::Sync => tr("同步"),
+        let icon = match rec.state {
+            TransferState::Completed => Icon::Check,
+            TransferState::Failed => Icon::Warning,
+            TransferState::Cancelled => Icon::Close,
+            TransferState::Paused => Icon::Pause,
+            _ => icon,
         };
-        let fraction = snap.progress_fraction();
-        let pct = (fraction * 100.).floor() as u32;
-        let progress = if rec.direction.is_directory() {
+        let fraction = progress(rec.direction, rec.state, *snap);
+        let badge = match (rec.state, fraction.map(|f| (f * 100.).floor() as u32)) {
+            (TransferState::Running, Some(pct)) => format!("{pct}%"),
+            (TransferState::Paused, Some(pct)) => format!("{status} {pct}%"),
+            _ => status.to_string(),
+        };
+        let bytes = theme::format_bytes(snap.bytes_transferred);
+        let size = if rec.direction.is_directory() {
             tf!(
-                "已处理 {} 个文件 · {}",
-                "{} files processed · {}",
-                snap.files_completed,
-                theme::format_bytes(snap.bytes_transferred)
+                "已处理 {} 个文件 · {bytes}",
+                "{} files processed · {bytes}",
+                snap.files_completed
             )
-        } else if rec.state == TransferState::Completed || snap.total_bytes == 0 {
-            theme::format_bytes(snap.bytes_transferred)
+        } else if fraction.is_some() {
+            format!("{bytes} / {}", theme::format_bytes(snap.total_bytes))
         } else {
-            format!(
-                "{} / {}   {pct}%",
-                theme::format_bytes(snap.bytes_transferred),
-                theme::format_bytes(snap.total_bytes)
-            )
+            bytes
+        };
+        let transfer = if rec.state == TransferState::Running && !rec.direction.is_directory() {
+            let speed = self.speeds.get(&id).copied().unwrap_or_default();
+            let eta = if speed > 0. && snap.total_bytes > snap.bytes_transferred {
+                let secs =
+                    ((snap.total_bytes - snap.bytes_transferred) as f64 / speed).ceil() as u64;
+                format!(" · {}:{:02}", secs / 60, secs % 60)
+            } else {
+                String::new()
+            };
+            format!("{}{eta}", theme::format_speed(speed))
+        } else {
+            size.clone()
         };
         let title = rec
             .remote_path
             .file_name()
             .unwrap_or(rec.remote_path.as_str())
             .to_owned();
-        let location = format!("{source}   {}", rec.remote_path);
+        let detail = format!(
+            "{direction} · {status} · {size}\n{source}  {}\n{}",
+            rec.remote_path,
+            rec.local_path.display()
+        );
+        let selected = self.selected == Some(id);
+        let action = |name: &'static str, label: String, icon: Icon| {
+            div()
+                .id(SharedString::from(format!("{name}-{id}")))
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .tooltip(crate::terminal::hint(label))
+                .flex_none()
+                .size(px(24.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::bg_active()))
+                .child(icon.view(15.).text_color(theme::text_primary()))
+        };
         div()
+            .id(SharedString::from(format!("transfer-{id}")))
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(format!("{title} · {detail}"))
+            .aria_selected(selected)
             .flex_none()
-            .py(px(10.))
-            .border_b_1()
-            .border_color(theme::border())
+            .py(px(9.))
+            .px(px(6.))
+            .rounded(px(8.))
+            .when(selected && focused, |d| d.bg(theme::bg_selected()))
             .flex()
-            .flex_col()
-            .gap(px(6.))
+            .items_center()
+            .gap(px(7.))
             .text_size(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(theme::text_secondary())
-                            .child(direction.to_string()),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("transfer-{id}")))
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .tooltip(crate::terminal::hint(location.clone()))
-                            .child(title),
-                    )
-                    .child(div().flex_none().text_color(color).child(status))
-                    .when(
-                        matches!(rec.state, TransferState::Failed | TransferState::Cancelled)
-                            && rec.bookmark_id.is_some()
-                            && !self.retrying.contains(&id),
-                        |d| {
-                            let record = rec.clone();
-                            d.child(tiny_btn(
-                                SharedString::from(format!("retry-{id}")),
-                                tf!("重试", "Retry"),
-                                cx.listener(move |s, _, w, cx| s.retry(record.clone(), w, cx)),
-                            ))
-                        },
-                    )
-                    .when(
-                        rec.state == TransferState::Failed && !self.retrying.contains(&id),
-                        |d| {
-                            d.child(tiny_btn(
-                                SharedString::from(format!("dismiss-{id}")),
-                                tf!("移除", "Dismiss"),
-                                cx.listener(move |s, _, _, cx| {
-                                    match s.bridge.manager.retire_interrupted(id) {
-                                        Ok(()) => {
-                                            s.recovered.retain(|(_, r, _)| r.id != id);
-                                            s.sample();
-                                        }
-                                        Err(error) => s.retry_message = Some(error.to_string()),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                        },
-                    )
-                    .when(
-                        rec.direction.is_download() && rec.state == TransferState::Completed,
-                        |d| {
-                            let path = rec.local_path.clone();
-                            d.child(tiny_btn(
-                                SharedString::from(format!("reveal-{id}")),
-                                "Finder",
-                                move |_, _, cx| cx.reveal_path(&path),
-                            ))
-                        },
-                    )
-                    .when(
-                        !rec.direction.is_directory()
-                            && matches!(rec.state, TransferState::Running | TransferState::Paused),
-                        |d| {
-                            d.child(tiny_btn(
-                                SharedString::from(format!("pause-{id}")),
-                                if snap.paused {
-                                    tr("继续")
-                                } else {
-                                    tr("暂停")
-                                },
-                                cx.listener(move |s, _, _, cx| {
-                                    s.bridge.manager.pause(id, !snap.paused);
-                                    s.sample();
-                                    cx.notify()
-                                }),
-                            ))
-                        },
-                    )
-                    .when(
-                        matches!(
-                            rec.state,
-                            TransferState::Running | TransferState::Queued | TransferState::Paused
-                        ),
-                        |d| {
-                            d.child(tiny_btn(
-                                SharedString::from(format!("cancel-{id}")),
-                                tr("取消"),
-                                cx.listener(move |s, _, _, cx| {
-                                    s.bridge.manager.cancel(id);
-                                    cx.notify()
-                                }),
-                            ))
-                        },
-                    ),
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |s, _, w, cx| {
+                    s.selected = Some(id);
+                    w.focus(&s.focus, cx);
+                    cx.notify();
+                }),
             )
+            .child(icon.view(17.).text_color(color))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .text_color(theme::text_secondary())
-                    .child(div().flex_1().min_w_0().truncate().child(location))
-                    .child(div().flex_none().child(progress))
-                    .when(
-                        rec.state == TransferState::Running && !rec.direction.is_directory(),
-                        |d| {
-                            d.child(
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("transfer-name-{id}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .tooltip(crate::terminal::hint(detail))
+                                    .child(title.clone()),
+                            )
+                            .child(div().flex_none().text_color(color).child(badge)),
+                    )
+                    .when_some(fraction, |d, value| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("transfer-progress-{id}")))
+                                .role(gpui::Role::ProgressIndicator)
+                                .aria_label(title)
+                                .aria_min_numeric_value(0.)
+                                .aria_max_numeric_value(100.)
+                                .aria_numeric_value(value * 100.)
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(theme::border())
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(value as f32))
+                                        .rounded_full()
+                                        .bg(color),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_color(theme::text_secondary())
+                            .text_size(px(11.5))
+                            .child(div().flex_1().min_w_0().truncate().child(route))
+                            .child(
                                 div()
                                     .flex_none()
-                                    .child(format!("{}{eta}", theme::format_speed(speed))),
-                            )
-                        },
-                    ),
+                                    .font_family(theme::mono_font())
+                                    .child(transfer),
+                            ),
+                    )
+                    .when_some(rec.error.clone(), |d, msg| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("error-{id}")))
+                                .truncate()
+                                .tooltip(crate::terminal::hint(msg.clone()))
+                                .text_color(color)
+                                .child(msg),
+                        )
+                    }),
             )
             .when(
-                !rec.direction.is_directory()
-                    && snap.total_bytes > 0
-                    && matches!(rec.state, TransferState::Running | TransferState::Paused),
+                matches!(rec.state, TransferState::Failed | TransferState::Cancelled)
+                    && rec.bookmark_id.is_some()
+                    && !self.retrying.contains(&id),
+                |d| {
+                    let record = rec.clone();
+                    d.child(tiny_btn(
+                        SharedString::from(format!("retry-{id}")),
+                        tf!("重试…", "Retry…"),
+                        cx.listener(move |s, _, w, cx| s.retry(record.clone(), w, cx)),
+                    ))
+                },
+            )
+            .when(
+                rec.state == TransferState::Failed && !self.retrying.contains(&id),
                 |d| {
                     d.child(
-                        div().h(px(4.)).rounded(px(2.)).bg(theme::border()).child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(fraction as f32))
-                                .rounded(px(2.))
-                                .bg(color),
+                        action("dismiss", tf!("移除记录", "Dismiss record"), Icon::Close).on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                match s.bridge.manager.retire_interrupted(id) {
+                                    Ok(()) => {
+                                        s.recovered.retain(|(_, r, _)| r.id != id);
+                                        s.sample();
+                                    }
+                                    Err(error) => s.retry_message = Some(error.to_string()),
+                                }
+                                cx.notify();
+                            }),
                         ),
                     )
                 },
             )
-            .when_some(rec.error, |d, msg| {
+            .when(
+                rec.direction.is_download() && rec.state == TransferState::Completed,
+                |d| {
+                    let path = rec.local_path.clone();
+                    d.child(
+                        action(
+                            "reveal",
+                            tf!("在 Finder 中显示", "Show in Finder"),
+                            Icon::Folder,
+                        )
+                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    )
+                },
+            )
+            .when(pausable(rec.direction, rec.state), |d| {
+                let paused = snap.paused;
+                let (label, icon) = if paused {
+                    (tr("继续"), Icon::Play)
+                } else {
+                    (tr("暂停"), Icon::Pause)
+                };
                 d.child(
-                    div()
-                        .id(SharedString::from(format!("error-{id}")))
-                        .truncate()
-                        .tooltip(crate::terminal::hint(msg.clone()))
-                        .text_color(color)
-                        .child(msg),
+                    action("pause", label.to_owned(), icon)
+                        .on_click(cx.listener(move |s, _, _, cx| s.pause(id, !paused, cx))),
+                )
+            })
+            .when(active(rec.state), |d| {
+                d.child(
+                    action("cancel", tf!("取消传输…", "Cancel transfer…"), Icon::Close)
+                        .on_click(cx.listener(move |s, _, w, cx| s.cancel(id, w, cx))),
                 )
             })
     }
 
-    fn mount_activity(&self) -> impl IntoElement + use<> {
-        let mounts = self.bridge.mounted_folders_snapshot();
-        let mut logs = Vec::new();
-        for m in mounts {
-            for log in m.recent_events {
-                logs.push(log);
-            }
-        }
+    fn mount_activity(mounts: Vec<crate::bridge::MountedFolderInfo>) -> impl IntoElement + use<> {
+        let mut logs: Vec<_> = mounts.into_iter().flat_map(|m| m.recent_events).collect();
         logs.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .when(logs.is_empty(), |e| {
-                e.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme::text_muted())
-                        .child(tr(
-                            "尚无按需下载/回传记录。挂载目录后，仅在打开具体文件时触发按需下载。",
-                        )),
-                )
-            })
-            .children(logs.into_iter().take(40).map(|log| {
+        div().flex_none().flex().flex_col().gap(px(6.)).children(
+            logs.into_iter().take(40).enumerate().map(|(i, log)| {
                 let ts = log.timestamp.format("%H:%M:%S").to_string();
                 let (tag, color, desc) = match log.event {
                     VfsEvent::Mounted {
@@ -490,11 +658,12 @@ impl Activity {
                     ),
                 };
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(12.))
-                    .child(div().text_color(theme::text_muted()).child(ts))
+                    .child(div().flex_none().text_color(theme::text_muted()).child(ts))
                     .child(
                         div()
                             .flex_none()
@@ -504,168 +673,317 @@ impl Activity {
                     )
                     .child(
                         div()
+                            .id(("mount-log", i))
                             .flex_1()
                             .min_w_0()
+                            .truncate()
+                            .tooltip(crate::terminal::hint(desc.clone()))
                             .text_color(theme::text_primary())
                             .child(desc),
                     )
-            }))
+            }),
+        )
+    }
+}
+
+fn counted(label: String, count: usize) -> String {
+    if count == 0 {
+        label
+    } else {
+        format!("{label}  {count}")
     }
 }
 
 impl Render for Activity {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let running = self.samples.len()
-            + self
-                .rows
-                .iter()
-                .filter(|(_, r, _)| r.state == TransferState::Paused)
-                .count();
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.rows.iter().filter(|(_, r, _)| active(r.state)).count();
+        let focused = self.focus.is_focused(window) && window.is_window_active();
+        let mounts = self.bridge.mounted_folders_snapshot();
+        let mounts_empty = mounts.iter().all(|m| m.recent_events.is_empty());
+        let empty = if self.mounts_view {
+            mounts_empty
+        } else {
+            self.rows.is_empty()
+        };
+        // Keep both tabs at the same horizontal position when switching views.
+        let compact = self.collapsed || (mounts_empty && self.rows.is_empty());
+        let title = tr("传输进度");
+        let mut tabs = div()
+            .id("activity-tabs")
+            .role(gpui::Role::TabList)
+            .flex()
+            .items_center()
+            .gap(px(2.));
+        for (mount, id, label) in [
+            (
+                false,
+                "tab-xfer",
+                counted(tf!("传输", "Transfers"), running),
+            ),
+            (
+                true,
+                "tab-vfs",
+                counted(tf!("挂载", "Mounts"), mounts.len()),
+            ),
+        ] {
+            let selected = self.mounts_view == mount;
+            tabs = tabs.child(
+                div()
+                    .id(id)
+                    .role(gpui::Role::Tab)
+                    .aria_label(label.clone())
+                    .aria_selected(selected)
+                    .h(px(26.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .text_size(px(13.))
+                    .text_color(theme::text_secondary())
+                    .when(selected, |s| {
+                        s.bg(if focused {
+                            theme::bg_selected()
+                        } else {
+                            theme::bg_active().into()
+                        })
+                        .text_color(theme::text_primary())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |s| {
+                        s.cursor_pointer().hover(|s| s.bg(theme::bg_hover()))
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.mounts_view = mount;
+                        w.focus(&s.focus, cx);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        let (collapse, chevron) = if self.collapsed {
+            (tr("展开"), Icon::ChevronUp)
+        } else {
+            (tr("收起"), Icon::ChevronDown)
+        };
+        let pause_hint = tf!(
+            "↑↓ 选择   空格 暂停或继续   ⌫ 取消",
+            "↑↓ Select   Space Pause or resume   ⌫ Cancel"
+        );
+        let panel = div()
             .id("activity")
+            .role(gpui::Role::Group)
+            .aria_label(title)
+            .aria_description(pause_hint.clone())
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::handle_key))
             .absolute()
-            .right(px(14.))
-            .bottom(px(36.))
+            .right(px(12.))
+            .bottom(px(34.))
             .occlude()
-            .w(px(520.))
+            .w(px(if compact { 304. } else { 372. }))
             .max_w(gpui::relative(0.94))
-            .rounded(px(14.))
+            .rounded(px(12.))
             .border_1()
-            .border_color(theme::border_strong())
-            .shadow_lg()
+            .border_color(theme::border())
+            .shadow_md()
             .bg(theme::bg_surface())
             .overflow_hidden()
             .flex()
             .flex_col()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|s, _, w, cx| {
+                    w.focus(&s.focus, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
-                    .h(px(44.))
-                    .border_b_1()
-                    .border_color(theme::border())
+                    .h(px(42.))
                     .flex_none()
-                    .px(px(12.))
+                    .px(px(8.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(Icon::Transfer.view(17.).text_color(theme::accent_cyan()))
-                    .child(tab_btn(
-                        "tab-xfer",
-                        tf!("传输队列 ({running})", "Transfers ({running})"),
-                        !self.mounts_view,
-                        cx.listener(|s, _, _, cx| {
-                            s.mounts_view = false;
-                            cx.notify()
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "tab-vfs",
-                        tf!(
-                            "挂载动态 ({})",
-                            "Mounts ({})",
-                            self.bridge.mounted_folders_snapshot().len()
-                        ),
-                        self.mounts_view,
-                        cx.listener(|s, _, _, cx| {
-                            s.mounts_view = true;
-                            cx.notify()
-                        }),
-                    ))
+                    .gap(px(4.))
+                    .when(!self.collapsed, |d| d.child(tabs))
+                    .when(self.collapsed, |d| {
+                        d.child(
+                            div()
+                                .pl(px(6.))
+                                .text_size(px(13.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(counted(title.to_string(), running)),
+                        )
+                    })
                     .child(div().flex_1())
-                    .child(tiny_btn(
-                        "collapse",
-                        if self.collapsed {
-                            tr("展开")
-                        } else {
-                            tr("收起")
-                        },
-                        cx.listener(|s, _, _, cx| {
-                            s.collapsed = !s.collapsed;
-                            cx.notify()
-                        }),
-                    ))
-                    .child(tiny_btn(
-                        "hide-activity",
-                        tr("隐藏"),
-                        cx.listener(|_, _, _, cx| cx.emit(HideActivity)),
-                    )),
-            )
-            .when_some(self.retry_message.clone(), |d, message| {
-                d.child(
-                    div()
-                        .px(px(10.))
-                        .text_size(px(12.))
-                        .text_color(theme::accent_amber())
-                        .child(message),
-                )
-            })
-            .when(!self.collapsed, |d| {
-                d.child(
-                    div()
-                        .id("activity-list")
-                        .h(px(if self.rows.is_empty() && !self.mounts_view {
-                            122.
-                        } else {
-                            206.
-                        }))
-                        .bg(theme::bg_sidebar())
-                        .when(self.mounts_view, |d| d.py(px(12.)))
-                        .overflow_y_scroll()
-                        .px(px(14.))
-                        .flex()
-                        .flex_col()
-                        .when(!self.mounts_view, |el| {
-                            el.when(self.rows.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .size_full()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(10.))
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            Icon::Transfer
-                                                .view(24.)
-                                                .text_color(theme::text_muted()),
-                                        )
-                                        .text_color(theme::text_secondary())
-                                        .text_size(px(13.))
-                                        .child(tr("所有标签的上传和下载会显示在这里")),
-                                )
-                            })
-                            .children(
-                                self.rows
-                                    .iter()
-                                    .cloned()
-                                    .map(|row| self.transfer_row(row, cx)),
-                            )
-                        })
-                        .when(self.mounts_view, |el| el.child(self.mount_activity())),
-                )
-            })
-            .when(
-                !self.collapsed && !self.rows.is_empty() && !self.mounts_view,
-                |d| {
-                    d.child(
+                    .child(
                         div()
-                            .h(px(36.))
-                            .border_t_1()
-                            .border_color(theme::border())
-                            .px(px(14.))
+                            .id("collapse")
+                            .role(gpui::Role::Button)
+                            .aria_label(collapse)
+                            .aria_expanded(!self.collapsed)
+                            .tooltip(crate::terminal::hint(collapse))
+                            .size(px(24.))
+                            .rounded(px(6.))
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .justify_center()
+                            .text_color(theme::text_secondary())
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme::bg_hover()))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.collapsed = !s.collapsed;
+                                cx.notify();
+                            }))
+                            .child(chevron.view(14.)),
+                    )
+                    .child(
+                        div()
+                            .id("hide-activity")
+                            .role(gpui::Role::Button)
+                            .aria_label(tr("隐藏"))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(theme::accent_cyan())
+                            .h(px(25.))
+                            .px(px(5.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .hover(|s| s.bg(theme::bg_selected()))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(HideActivity)))
+                            .child(tr("隐藏")),
+                    ),
+            );
+        if self.collapsed {
+            return panel;
+        }
+        panel
+            .when_some(
+                self.retry_message.clone().filter(|_| !self.mounts_view),
+                |d, message| {
+                    d.child(
+                        div()
+                            .id("retry-message")
+                            .mx(px(14.))
+                            .mb(px(6.))
+                            .role(gpui::Role::Status)
+                            .aria_label(message.clone())
+                            .max_h(px(60.))
+                            .overflow_y_scroll()
                             .text_size(px(12.))
                             .text_color(theme::text_secondary())
-                            .child(div().font_family(theme::mono_font()).child(tf!(
-                                "总速率   {}",
-                                "Total   {}",
-                                theme::format_speed(*self.history.last().unwrap())
-                            )))
-                            .child(speed_sparkline(self.history.clone())),
+                            .child(message),
                     )
                 },
             )
+            .child(
+                div()
+                    .id(if self.mounts_view {
+                        "mount-activity"
+                    } else {
+                        "transfer-activity"
+                    })
+                    .role(if self.mounts_view {
+                        gpui::Role::Log
+                    } else {
+                        gpui::Role::ListBox
+                    })
+                    .max_h(px(256.))
+                    .min_h(px(if empty { 42. } else { 36. }))
+                    .overflow_y_scroll()
+                    .track_scroll(if self.mounts_view {
+                        &self.mount_scroll
+                    } else {
+                        &self.scroll
+                    })
+                    .mx(px(8.))
+                    .mb(px(6.))
+                    .flex()
+                    .flex_col()
+                    .when(empty, |d| {
+                        d.child(
+                            div()
+                                .h(px(42.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme::text_secondary())
+                                .text_size(px(13.))
+                                .child(if self.mounts_view {
+                                    tf!("暂无挂载动态", "No mount activity")
+                                } else {
+                                    tf!("暂无传输任务", "No transfers")
+                                }),
+                        )
+                    })
+                    .when(!self.mounts_view, |el| {
+                        el.children(
+                            self.rows
+                                .iter()
+                                .map(|row| self.transfer_row(row, focused, cx)),
+                        )
+                    })
+                    .when(self.mounts_view && !empty, |el| {
+                        el.p(px(6.)).child(Self::mount_activity(mounts))
+                    }),
+            )
+            .when(running > 0 && !self.mounts_view, |d| {
+                d.child(
+                    div()
+                        .id("activity-rate")
+                        .tooltip(crate::terminal::hint(pause_hint))
+                        .h(px(30.))
+                        .flex_none()
+                        .px(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.))
+                        .text_color(theme::text_secondary())
+                        .child(div().font_family(theme::mono_font()).child(tf!(
+                            "总速率   {}",
+                            "Total   {}",
+                            theme::format_speed(*self.history.last().unwrap())
+                        )))
+                        .child(speed_sparkline(self.history.clone())),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn idle_tabs_hide_zero_counts() {
+        assert_eq!(counted("传输".into(), 0), "传输");
+        assert_eq!(counted("Transfers".into(), 12), "Transfers  12");
+    }
+
+    #[test]
+    fn percentages_only_apply_to_active_files_with_a_total() {
+        use TransferDirection::{Download, UploadDirectory};
+        use TransferState::{Completed, Failed, Paused, Running};
+        let metrics = core_proto::TransferMetrics::new(40);
+        metrics.set_bytes_transferred(25);
+        let snapshot = metrics.snapshot();
+        assert_eq!(progress(Download, Running, snapshot), Some(0.625));
+        assert_eq!(progress(Download, Paused, snapshot), Some(0.625));
+        assert_eq!(progress(UploadDirectory, Running, snapshot), None);
+        assert_eq!(
+            progress(
+                Download,
+                Running,
+                TransferSnapshot {
+                    total_bytes: 0,
+                    ..snapshot
+                }
+            ),
+            None
+        );
+        assert_eq!(progress(Download, Completed, snapshot), None);
+        assert_eq!(progress(Download, Failed, snapshot), None);
     }
 }

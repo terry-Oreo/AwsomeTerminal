@@ -5,7 +5,7 @@ use crate::{
     terminal::{Workspace, tabs},
     theme,
 };
-use gpui::{Context, MouseButton, div, prelude::*, px};
+use gpui::{Context, div, prelude::*, px};
 use std::{
     cell::Cell,
     rc::Rc,
@@ -130,8 +130,11 @@ impl Workspace {
     pub(in crate::terminal) fn mcp_badge(
         &self,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         let (state, count, transport) = self.mcp_status();
+        if state == State::Off {
+            return None;
+        }
         let color = state.color();
         let detail = tf!("已共享 {count} 个分屏", "{count} shared panes");
         let hint = format!(
@@ -140,33 +143,30 @@ impl Workspace {
             detail,
             tr("打开 MCP 设置")
         );
-        div()
-            .id("mcp-status")
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(26.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .text_size(px(12.))
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::bg_hover()))
-            .text_color(if state == State::Off {
-                theme::text_muted()
-            } else {
-                theme::text_secondary()
-            })
-            .child(div().size(px(6.)).rounded_full().bg(color))
-            .child(format!("MCP {}", state.label()))
-            .tooltip(tabs::hint(hint))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
+        Some(
+            div()
+                .id("mcp-status")
+                .role(gpui::Role::Button)
+                .aria_label(format!("MCP {} · {}", state.label(), hint))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(22.))
+                .px(px(5.))
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_hover()))
+                .text_color(theme::text_secondary())
+                .child(div().size(px(6.)).rounded_full().bg(color))
+                .child(format!("MCP {}", state.label()))
+                .tooltip(tabs::hint(hint))
+                .on_click(cx.listener(|s, _, _, cx| {
                     cx.stop_propagation();
                     s.open_mcp_settings(cx);
-                }),
-            )
+                })),
+        )
     }
 }
 

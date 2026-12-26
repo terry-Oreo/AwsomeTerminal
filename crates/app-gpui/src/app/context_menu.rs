@@ -13,8 +13,10 @@ impl MySftpApp {
 
         let mut panel = div()
             .id("file-actions")
+            .role(gpui::Role::Menu)
+            .aria_label(tf!("文件操作", "File Actions"))
             .occlude()
-            .max_h(vp.height - px(66.))
+            .max_h(vp.height - px(96.))
             .overflow_y_scroll()
             .w(px(268.))
             .p(px(5.))
@@ -28,6 +30,20 @@ impl MySftpApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         if let ContextTarget::Entry(entry) = &menu.target {
+            if self.browser.recursive()
+                && self.browser.selected.len() == 1
+                && let Some(parent) = entry.path.parent()
+            {
+                panel = panel.child(menu_item(
+                    "open-parent",
+                    tf!("打开所在目录", "Open Containing Folder"),
+                    None,
+                    cx.listener(move |s, _, w, cx| {
+                        w.focus(&s.focus_handle, cx);
+                        s.navigate_to(parent.clone(), cx);
+                    }),
+                ));
+            }
             let save_as = self.browser.selected.len() == 1 && !entry.is_dir_or_link_to_dir();
             panel = panel.child(menu_item(
                 "save-as",
@@ -496,20 +512,17 @@ impl MySftpApp {
                         "ctx-new-dir",
                         tr("新建文件夹"),
                         None,
-                        cx.listener(|this, _, _, cx| {
-                            this.context_menu = None;
-                            let input = cx.new(|cx| TextInput::new("新文件夹名称", cx));
-                            this.modal = Some(ModalState::NewFolder { input });
-                            cx.notify();
-                        }),
+                        cx.listener(|this, _, w, cx| this.command(FileCommand::NewFolder, w, cx)),
                     ))
                     .child(menu_item(
                         "ctx-new-file",
                         tr("新建空文件"),
                         None,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, w, cx| {
                             this.context_menu = None;
-                            let input = cx.new(|cx| TextInput::new("新文件名称", cx));
+                            let input =
+                                cx.new(|cx| TextInput::new("新文件名称", cx).native_input());
+                            w.focus(&input.focus_handle(cx), cx);
                             this.modal = Some(ModalState::NewFile { input });
                             cx.notify();
                         }),

@@ -490,8 +490,20 @@ impl MySftpApp {
     fn exchange_result(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
         let error = result.is_err();
         let text = result.unwrap_or_else(|s| s);
-        self.exchange_notice = Some((text.clone(), error));
-        self.set_status(text, error, cx);
+        if self.bookmarks_open {
+            self.exchange_notice = Some((text, error));
+            cx.notify();
+        } else {
+            self.set_status(text, error, cx);
+        }
+    }
+
+    fn show_imported_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.bookmark_category = BookmarkCategory::All;
+        self.groups.filter = groups::Filter::All;
+        self.bookmark_filter.update(cx, |input, cx| input.clear(cx));
+        self.reload_bookmarks();
+        cx.emit(BookmarksChanged);
     }
 
     pub(super) fn import_batch(&mut self, cx: &mut Context<Self>) {
@@ -499,14 +511,34 @@ impl MySftpApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(tr("选择 JSON 或 CSV 书签文件").into()),
+            prompt: Some(
+                tf!(
+                    "选择 JSON、CSV 或 .duck 书签",
+                    "Choose a JSON, CSV or .duck bookmark file"
+                )
+                .into(),
+            ),
         });
+        let bridge = self.bridge.clone();
         let db = self.bridge.store.clone();
         let rt = self.bridge.rt.clone();
         let window = self.window;
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(mut paths))) = pick.await else { return };
             let Some(path) = paths.pop() else { return };
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("duck")) {
+                let result = rt.spawn_blocking(move || bridge.import_duck_file(&path))
+                    .await.map_err(|_| tr("无法读取书签文件").to_string())
+                    .and_then(|r| r.map_err(|e| tf!("导入 .duck 失败 · {e}", "Could not import .duck bookmark · {e}")));
+                let _ = this.update(cx, |s, cx| {
+                    let message = result.map(|p| {
+                        s.show_imported_bookmarks(cx);
+                        tf!("已导入书签 {}", "Imported bookmark {}", p.nickname)
+                    });
+                    s.exchange_result(message,cx);
+                });
+                return;
+            }
             let source = db.clone();
             let plan = rt.spawn_blocking(move || prepare(&source, &path))
                 .await.unwrap_or_else(|_| Err(tr("无法读取书签文件").into()));
@@ -543,10 +575,7 @@ impl MySftpApp {
                 .await.unwrap_or_else(|_| Err(tr("书签导入失败").into()));
             let _ = this.update(cx, |s, cx| {
                 if result.is_ok() {
-                    s.bookmark_category = BookmarkCategory::All;
-                    s.groups.filter = groups::Filter::All;
-                    s.reload_bookmarks();
-                    cx.emit(BookmarksChanged);
+                    s.show_imported_bookmarks(cx);
                 }
                 let msg = result.map(|_| tf!(
                     "已导入 {count} 条书签，跳过 {skipped} 条重复记录",
@@ -559,13 +588,19 @@ impl MySftpApp {
 
     pub(super) fn export_batch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let mut profiles = Vec::new();
+        let needle = self.bookmark_filter.read(cx).value().trim().to_lowercase();
         for (kind, items) in [
             (BookmarkCategory::Sftp, &self.bookmarks.sftp),
             (BookmarkCategory::S3, &self.bookmarks.s3),
             (BookmarkCategory::Ftp, &self.bookmarks.ftp),
         ] {
             if self.bookmark_category == BookmarkCategory::All || self.bookmark_category == kind {
-                profiles.extend(items.iter().cloned());
+                profiles.extend(
+                    items
+                        .iter()
+                        .filter(|p| bookmark_list::profile_matches(p, &needle))
+                        .cloned(),
+                );
             }
         }
         let count = profiles.len();

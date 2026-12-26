@@ -35,9 +35,17 @@ pub(super) struct Groups {
 }
 
 impl MySftpApp {
+    pub(super) fn show_group_filters(&self) -> bool {
+        !self.groups.catalog.names.is_empty()
+            || self.groups.edit.is_some()
+            || self.groups.error.is_some()
+    }
+
     pub(super) fn reload_bookmarks(&mut self) {
         self.exchange_notice = None;
         self.selected_bookmark = None;
+        self.bookmark_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
         self.pending_delete = None;
         let state = &mut self.groups;
         let Ok(groups) = self.bridge.store.bookmark_groups() else {
@@ -70,7 +78,7 @@ impl MySftpApp {
         cx.notify();
     }
 
-    fn edit_group(&mut self, id: Option<i64>, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_group(&mut self, id: Option<i64>, w: &mut Window, cx: &mut Context<Self>) {
         let value = self
             .groups
             .catalog
@@ -79,7 +87,11 @@ impl MySftpApp {
             .find(|(key, _)| Some(*key) == id)
             .map(|(_, name)| name.clone())
             .unwrap_or_default();
-        let input = cx.new(|cx| TextInput::new("分组名称", cx).with_value(value));
+        let input = cx.new(|cx| {
+            TextInput::new("分组名称", cx)
+                .native_input()
+                .with_value(value)
+        });
         cx.focus_view(&input, w);
         self.groups.edit = Some(Edit::Name(id, input));
         self.groups.error = None;
@@ -202,9 +214,7 @@ impl MySftpApp {
         div()
             .flex_none()
             .px(px(12.))
-            .py(px(5.))
-            .border_b_1()
-            .border_color(theme::border())
+            .py(px(3.))
             .child(row)
             .when_some(state.error, |d, error| {
                 d.child(

@@ -36,6 +36,9 @@ pub struct BrowserState {
     // Index into the immutable directory snapshot. S3 keys and prefixes may share a path.
     pub selected: HashSet<usize>,
     anchor: Option<usize>,
+    cursor: Option<usize>,
+    directory_entries: Option<Arc<Vec<FileEntry>>>,
+    selection_before_filter: Option<(HashSet<usize>, Option<usize>, Option<usize>)>,
     pub filter: String,
     pub sort_col: SortColumn,
     pub sort_order: SortOrder,
@@ -50,6 +53,9 @@ impl BrowserState {
             visible_indices: Vec::new(),
             selected: HashSet::new(),
             anchor: None,
+            cursor: None,
+            directory_entries: None,
+            selection_before_filter: None,
             filter: String::new(),
             sort_col: SortColumn::Name,
             sort_order: SortOrder::Asc,
@@ -58,6 +64,8 @@ impl BrowserState {
     }
 
     pub fn set_directory(&mut self, dir: RemotePath, entries: Vec<FileEntry>) {
+        self.directory_entries = None;
+        self.selection_before_filter = None;
         self.current_dir = dir;
         self.entries = Arc::new(entries);
         self.clear_selection();
@@ -65,19 +73,68 @@ impl BrowserState {
     }
 
     pub fn set_filter(&mut self, filter: String) {
+        if filter == self.filter {
+            return;
+        }
+        if self.filter.is_empty() {
+            self.selection_before_filter =
+                Some((std::mem::take(&mut self.selected), self.anchor, self.cursor));
+        }
+        if let Some(entries) = self.directory_entries.take() {
+            self.entries = entries;
+        }
         self.clear_selection();
         self.filter = filter;
+        if self.filter.is_empty()
+            && let Some((selected, anchor, cursor)) = self.selection_before_filter.take()
+        {
+            self.selected = selected;
+            self.anchor = anchor;
+            self.cursor = cursor;
+        }
         self.rebuild_indices();
+    }
+
+    pub fn recursive(&self) -> bool {
+        self.directory_entries.is_some()
+    }
+
+    pub fn set_search_results(&mut self, entries: Vec<FileEntry>) {
+        // Keep the original snapshot and its exact selection, even for overlapping S3 keys.
+        self.directory_entries
+            .get_or_insert_with(|| Arc::clone(&self.entries));
+        self.entries = Arc::new(entries);
+        self.clear_selection();
+        self.rebuild_indices();
+    }
+
+    pub fn cursor_row(&self) -> Option<usize> {
+        let cursor = self.cursor?;
+        self.visible_indices.iter().position(|&i| i == cursor)
+    }
+
+    pub fn move_cursor(&mut self, down: bool, extend: bool) -> Option<usize> {
+        let last = self.visible_indices.len().checked_sub(1)?;
+        let row = match self.cursor_row() {
+            Some(i) if down => (i + 1).min(last),
+            Some(i) => i.saturating_sub(1),
+            None if down => 0,
+            None => last,
+        };
+        self.select(row, false, extend);
+        Some(row)
     }
 
     pub fn clear_selection(&mut self) {
         self.selected.clear();
         self.anchor = None;
+        self.cursor = None;
     }
 
     pub fn select_all(&mut self) {
         self.selected = self.visible_indices.iter().copied().collect();
         self.anchor = self.visible_indices.first().copied();
+        self.cursor = self.anchor;
     }
 
     pub fn is_selected(&self, row: usize) -> bool {
@@ -90,6 +147,7 @@ impl BrowserState {
         let Some(&index) = self.visible_indices.get(row) else {
             return;
         };
+        self.cursor = Some(index);
         if !toggle {
             self.selected.clear();
         }
@@ -308,4 +366,47 @@ fn object_and_prefix_with_identical_path_are_independently_selectable() {
     assert_eq!(browser.selected.len(), 2);
     browser.select(1, true, false);
     assert_eq!(browser.selected_entries()[0].kind, FileKind::Directory);
+}
+
+#[test]
+fn recursive_search_restores_snapshot_and_keyboard_range_until_navigation() {
+    let file = |path: &str| FileEntry {
+        path: RemotePath::new(path),
+        name: path.rsplit('/').next().unwrap().into(),
+        kind: core_model::FileKind::File,
+        resolved_kind: None,
+        metadata: Default::default(),
+    };
+    let mut b = BrowserState::new();
+    b.set_directory(RemotePath::root(), vec![file("/c"), file("/a"), file("/b")]);
+    let original = Arc::clone(&b.entries);
+    assert_eq!(b.move_cursor(true, false), Some(0));
+    assert_eq!(b.move_cursor(true, true), Some(1));
+    assert_eq!(b.move_cursor(true, true), Some(2));
+    assert_eq!(b.move_cursor(false, true), Some(1));
+    assert_eq!(b.selected.len(), 2);
+    b.set_filter("c".into());
+    b.set_search_results(vec![file("/child/c"), file("/c")]);
+    assert!(b.recursive());
+    b.select_all();
+    b.set_filter("cc".into());
+    assert!(!b.recursive());
+    assert!(b.selected.is_empty());
+    b.set_search_results(Vec::new());
+    b.set_filter(String::new());
+    assert!(Arc::ptr_eq(&b.entries, &original));
+    assert_eq!(b.cursor_row(), Some(1));
+    assert_eq!(
+        b.selected_entries()
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    b.set_filter("c".into());
+    b.set_directory(RemotePath::new("/other"), vec![file("/other/c")]);
+    b.set_filter(String::new());
+    assert!(b.selected.is_empty());
+    assert!(b.cursor_row().is_none());
+    assert_eq!(b.entries[0].path, RemotePath::new("/other/c"));
 }

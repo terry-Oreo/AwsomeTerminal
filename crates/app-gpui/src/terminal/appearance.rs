@@ -1,4 +1,4 @@
-use super::{Preferences, Shortcuts};
+use super::{Action, Preferences, Shortcuts};
 use crate::theme;
 use gpui::{Window, WindowBackgroundAppearance, rgba};
 use serde::{Deserialize, Serialize};
@@ -10,9 +10,6 @@ pub(super) const IMAGES: [&str; 3] = ["填满", "适应", "拉伸"];
 pub(super) const SCROLLBACK_STEPS: [usize; 7] =
     [1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 200_000];
 
-fn default_name() -> String {
-    "配置".into()
-}
 fn default_scrollback() -> usize {
     10_000
 }
@@ -20,7 +17,7 @@ fn default_scrollback() -> usize {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Look {
-    #[serde(default = "default_name")]
+    #[serde(default)]
     pub name: String,
     pub transparency: u8,
     pub blur: bool,
@@ -30,6 +27,8 @@ pub struct Look {
     pub font: String,
     pub alternate: String,
     pub scheme: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom_colors: std::collections::BTreeMap<usize, theme::custom::Edits>,
     pub image: Option<PathBuf>,
     pub opacity: u8,
     pub fit: usize,
@@ -46,7 +45,7 @@ pub struct Look {
 impl Default for Look {
     fn default() -> Self {
         Self {
-            name: "本地".into(),
+            name: theme::scheme(theme::ITERM).name.into(),
             transparency: 5,
             blur: false,
             blur_strength: 80,
@@ -55,6 +54,7 @@ impl Default for Look {
             font: ITERM_FONT.into(),
             alternate: ITERM_FONT.into(),
             scheme: theme::ITERM,
+            custom_colors: Default::default(),
             image: None,
             opacity: 35,
             fit: 0,
@@ -69,11 +69,21 @@ impl Default for Look {
 }
 
 impl Look {
+    pub(super) fn set_scheme(&mut self, index: usize) {
+        if index >= theme::SCHEMES.len() {
+            return;
+        }
+        if self.name == theme::scheme(self.scheme).name {
+            self.name = theme::scheme(index).name.into();
+        }
+        self.scheme = index;
+    }
+
     pub fn percent(&self) -> u8 {
         if self.opaque { 0 } else { self.transparency }
     }
     pub fn appearance(&self) -> WindowBackgroundAppearance {
-        if self.percent() == 0 {
+        if self.percent() == 0 || theme::reduce_transparency() {
             WindowBackgroundAppearance::Opaque
         } else if self.blur && self.blur_strength > 0 {
             WindowBackgroundAppearance::Blurred
@@ -81,14 +91,44 @@ impl Look {
             WindowBackgroundAppearance::Transparent
         }
     }
-    pub fn colors(&self) -> &'static theme::Scheme {
-        theme::scheme(self.scheme)
+    pub fn colors(&self) -> theme::Scheme {
+        let mut colors = *theme::scheme(self.scheme);
+        if let Some(edits) = self.custom_colors.get(&self.scheme) {
+            edits.apply(&mut colors);
+        }
+        colors
+    }
+
+    pub(super) fn activate_theme(&self, ui: theme::UiAppearance, w: &Window) {
+        theme::activate_colors(
+            ui,
+            w.appearance(),
+            &self.colors(),
+            self.custom_colors.get(&self.scheme),
+        );
     }
     pub fn background(&self) -> gpui::Rgba {
-        rgba((self.colors().base << 8) | ((100 - self.percent() as u32) * 255 + 50) / 100)
+        let percent = if theme::reduce_transparency() {
+            0
+        } else {
+            self.percent()
+        };
+        rgba((self.colors().base << 8) | ((100 - percent as u32) * 255 + 50) / 100)
     }
+}
+
+impl Preferences {
+    pub fn install_ui_appearance(&self, cx: &gpui::App) {
+        cx.set_window_appearance(self.ui_appearance.native_override());
+        theme::refresh_display_preferences();
+    }
+
+    pub(super) fn activate_theme(&self, w: &Window) {
+        Look::activate_theme(self, self.ui_appearance, w);
+    }
+
     pub fn apply(&self, w: &mut Window) {
-        theme::activate(self.scheme);
+        self.activate_theme(w);
         w.set_background_appearance(self.appearance());
         #[cfg(target_os = "macos")]
         if self.appearance() == WindowBackgroundAppearance::Blurred {
@@ -124,31 +164,27 @@ impl Look {
 }
 
 fn default_profiles() -> Vec<Look> {
-    vec![
-        Look {
-            name: "本地".into(),
-            ..Default::default()
-        },
-        Look {
-            name: "远端".into(),
-            ..Default::default()
-        },
-        Look {
-            name: "演示".into(),
-            scheme: 2,
-            font_size: 19,
-            transparency: 0,
-            ..Default::default()
-        },
-    ]
+    let mut remote = Look::default();
+    remote.set_scheme(1);
+    let mut presentation = Look {
+        font_size: 19,
+        transparency: 0,
+        ..Default::default()
+    };
+    presentation.set_scheme(2);
+    vec![Look::default(), remote, presentation]
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             language: crate::i18n::Language::default(),
+            ui_appearance: theme::UiAppearance::System,
+            settings_page: Default::default(),
             profiles: default_profiles(),
             themed_profiles: true,
+            local_default: 0,
+            remote_default: 1,
             selected: 0,
             shortcuts: Shortcuts::default(),
             status: Default::default(),
@@ -177,44 +213,55 @@ impl Preferences {
     fn decode(data: &[u8]) -> serde_json::Result<Self> {
         let v: serde_json::Value = serde_json::from_slice(data)?;
         let mut s: Self = serde_json::from_value(v.clone())?;
+        // New installs follow macOS. Existing files retain per-tab chrome until
+        // their owner explicitly chooses a separate interface appearance.
+        if v.get("ui_appearance").is_none() {
+            s.ui_appearance = theme::UiAppearance::Terminal;
+        }
         if s.profiles.is_empty() {
             s.profiles = default_profiles();
         }
         if v.get("profiles").is_none() {
-            let mut first: Look = serde_json::from_value(v)?;
-            first.name = "本地".into();
-            s.profiles[0] = first;
-        } else {
-            let legacy_names = ["本地", "远端", "演示"];
-            for (i, p) in s.profiles.iter_mut().enumerate() {
-                if p.name.trim().is_empty() || (p.name == "配置" && i < 3) {
-                    if let Some(raw_name) = v
-                        .get("profiles")
-                        .and_then(|arr| arr.get(i))
-                        .and_then(|item| item.get("name"))
-                        .and_then(|n| n.as_str())
-                        .filter(|n| !n.trim().is_empty())
-                    {
-                        p.name = raw_name.trim().to_owned();
-                    } else if let Some(default_label) = legacy_names.get(i) {
-                        p.name = (*default_label).to_owned();
-                    } else {
-                        p.name = format!("配置 {}", i + 1);
-                    }
-                }
-            }
+            s.profiles[0] = serde_json::from_value(v.clone())?;
+        }
+        // Older versions treated profile names as roles. Resolve those roles
+        // only on migration, before replacing the original preset names.
+        let legacy = v.get("local_default").is_none() && v.get("remote_default").is_none();
+        if legacy {
+            s.local_default = s
+                .profiles
+                .iter()
+                .position(|p| p.name == "本地")
+                .unwrap_or(0);
+            s.remote_default = s
+                .profiles
+                .iter()
+                .position(|p| p.name == "远端")
+                .unwrap_or(1);
+        }
+        if s.local_default >= s.profiles.len() {
+            s.local_default = 0;
+        }
+        if s.remote_default >= s.profiles.len() {
+            s.remote_default = 1.min(s.profiles.len() - 1);
         }
         if !s.shortcuts.valid() {
             s.shortcuts = Shortcuts::default();
         }
         s.selected = s.selected.min(s.profiles.len() - 1);
-        for p in &mut s.profiles {
+        for (index, p) in s.profiles.iter_mut().enumerate() {
             p.transparency = p.transparency.min(100);
             p.opacity = p.opacity.min(100);
             p.blur_strength = p.blur_strength.min(100);
             p.font_size = p.font_size.clamp(10, 32);
             if p.scheme >= theme::SCHEMES.len() {
                 p.scheme = theme::ITERM;
+            }
+            let old_preset = legacy
+                && (["本地", "远端", "演示"].get(index).copied() == Some(p.name.as_str())
+                    || p.name == "iTerm2 Default");
+            if old_preset || p.name.trim().is_empty() {
+                p.name = theme::scheme(p.scheme).name.into();
             }
             p.cursor = p.cursor.min(CURSORS.len() - 1);
             p.fit = p.fit.min(IMAGES.len() - 1);
@@ -227,9 +274,7 @@ impl Preferences {
         if !self.themed_profiles {
             self.themed_profiles = true;
             let blink = self.blink;
-            self.selected = self.profiles.len();
             self.profiles.push(Look {
-                name: "iTerm2 Default".into(),
                 blink,
                 ..Look::default()
             });
@@ -242,6 +287,10 @@ impl Preferences {
             .ok()
             .and_then(|d| Self::decode(&d).ok())
             .map(Self::upgrade_themes)
+            .map(|mut prefs| {
+                prefs.selected = prefs.local_default_index();
+                prefs
+            })
             .unwrap_or_default()
     }
     pub fn resolve_fonts(&mut self, installed: &[String]) {
@@ -259,16 +308,8 @@ impl Preferences {
     }
 
     pub fn add_profile(&mut self) -> usize {
-        let mut n = self.profiles.len() + 1;
-        let name = loop {
-            let candidate = tf!("配置 {n}", "Profile {n}");
-            if !self.profiles.iter().any(|p| p.name == candidate) {
-                break candidate;
-            }
-            n += 1;
-        };
-        let mut copy = self.profiles[self.selected.min(self.profiles.len() - 1)].clone();
-        copy.name = name;
+        let mut copy = self.profiles[self.selected].clone();
+        copy.name = theme::scheme(copy.scheme).name.into();
         copy.match_host.clear();
         copy.match_path.clear();
         self.profiles.push(copy);
@@ -281,19 +322,49 @@ impl Preferences {
             return false;
         }
         self.profiles.remove(idx);
-        if self.selected >= self.profiles.len() {
-            self.selected = self.profiles.len() - 1;
-        } else if self.selected > idx {
-            self.selected -= 1;
-        }
+        let remap = |index: usize, fallback: usize| {
+            if index == idx {
+                fallback
+            } else {
+                index - usize::from(index > idx)
+            }
+        };
+        self.local_default = remap(self.local_default, 0);
+        self.remote_default = remap(self.remote_default, self.local_default);
+        self.selected = remap(self.selected, self.local_default);
         true
     }
-    pub fn remote_default_index(&self) -> usize {
-        self.profiles
-            .iter()
-            .position(|p| p.name == "远端")
-            .unwrap_or_else(|| 1.min(self.profiles.len() - 1))
+
+    pub(super) fn local_default_index(&self) -> usize {
+        self.local_default
     }
+
+    pub(super) fn remote_default_index(&self) -> usize {
+        self.remote_default
+    }
+
+    pub(super) fn set_default_profile(&mut self, remote: bool, index: usize) {
+        if index < self.profiles.len() {
+            if remote {
+                self.remote_default = index;
+            } else {
+                self.local_default = index;
+            }
+        }
+    }
+
+    pub(super) fn launch_profile(&self, action: &Action, local_cwd: Option<&Path>) -> usize {
+        match action {
+            Action::Split(_) => self.selected,
+            Action::Ssh(_, server, cwd, _) => self
+                .matching_profile(Some(&server.host), cwd.as_deref())
+                .unwrap_or_else(|| self.remote_default_index()),
+            _ => self
+                .matching_profile(None, local_cwd)
+                .unwrap_or_else(|| self.local_default_index()),
+        }
+    }
+
     pub fn matching_profile(&self, host: Option<&str>, cwd: Option<&Path>) -> Option<usize> {
         if let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) {
             let h_lower = h.to_ascii_lowercase();
@@ -336,7 +407,11 @@ impl Preferences {
         None
     }
     pub(super) fn save(&self) -> anyhow::Result<()> {
-        write_json(Self::path(), self)
+        // Keep the legacy selected field useful to older app versions, without
+        // persisting a transient remote profile as the next local session.
+        let mut saved = self.clone();
+        saved.selected = self.local_default_index();
+        write_json(Self::path(), &saved)
     }
 }
 
@@ -397,14 +472,94 @@ pub(super) fn write_json(path: PathBuf, value: &impl Serialize) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::settings::Page;
+
+    #[test]
+    fn edited_colors_persist_by_profile_and_scheme_and_reach_the_pty_palette() {
+        use theme::custom::Slot;
+        let mut prefs = Preferences::default();
+        prefs.settings_page = Page::Colors;
+        let scheme = prefs.scheme;
+        let edits = prefs.custom_colors.entry(scheme).or_default();
+        edits.preset.insert(Slot::Blue, 0x314159);
+        edits.preset.insert(Slot::Background, 0x192433);
+        edits.light.insert(Slot::Accent, 0x305501);
+        edits.bright_bold = Some(false);
+        let mut saved = Preferences::decode(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(saved.settings_page, Page::Colors);
+        assert_eq!(saved.custom_colors[&scheme].light[&Slot::Accent], 0x305501);
+        assert_eq!(super::super::paint::palette_for(4, &saved), 0x314159);
+        assert_eq!(super::super::paint::palette_for(257, &saved), 0x192433);
+        assert!(!saved.colors().bright_bold);
+        saved.set_scheme(5);
+        assert_eq!(saved.colors().base, theme::scheme(5).base);
+        saved.set_scheme(scheme);
+        assert_eq!(saved.colors().base, 0x192433);
+        saved.selected = saved.remote_default_index();
+        saved.set_scheme(scheme);
+        assert_eq!(saved.colors().base, theme::scheme(scheme).base);
+        assert!(saved.colors().bright_bold);
+        saved.selected = saved.local_default_index();
+        assert_eq!(saved.colors().ansi[4], 0x314159);
+    }
+
+    #[test]
+    fn interface_defaults_system_and_upgrades_keep_legacy_colors() {
+        let new = Preferences::default();
+        assert_eq!(new.ui_appearance, theme::UiAppearance::System);
+        assert_eq!(new.settings_page, Page::Appearance);
+        for data in [
+            r#"{"scheme":3}"#,
+            r#"{"profiles":[{"scheme":3}],"themed_profiles":true}"#,
+        ] {
+            let old = Preferences::decode(data.as_bytes()).unwrap();
+            assert_eq!(old.ui_appearance, theme::UiAppearance::Terminal);
+            assert_eq!(old.scheme, 3);
+            assert_eq!(old.settings_page, Page::Appearance);
+            let saved = Preferences::decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+            assert_eq!(saved.ui_appearance, theme::UiAppearance::Terminal);
+            assert_eq!(saved.colors().name, "纸白");
+        }
+    }
+
+    #[test]
+    fn interface_and_category_survive_profile_changes() {
+        let mut prefs = Preferences::default();
+        prefs.ui_appearance = theme::UiAppearance::Light;
+        prefs.settings_page = Page::Shortcuts;
+        prefs.scheme = 1;
+        prefs.selected = 1;
+        prefs.scheme = 3;
+        let saved = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(saved["ui_appearance"], "light");
+        assert_eq!(saved["settings_page"], "shortcuts");
+        let mut loaded = Preferences::decode(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(loaded.scheme, 3);
+        loaded.selected = 0;
+        assert_eq!(loaded.scheme, 1);
+        assert_eq!(loaded.ui_appearance, theme::UiAppearance::Light);
+        assert_eq!(loaded.settings_page, Page::Shortcuts);
+
+        let unknown = Preferences::decode(
+            br#"{"ui_appearance":"future","settings_page":"future","scheme":2}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.ui_appearance, theme::UiAppearance::System);
+        assert_eq!(unknown.settings_page, Page::Appearance);
+        assert_eq!(unknown.scheme, 2);
+    }
+
     #[test]
     fn iterm_upgrade_keeps_existing_profiles_and_respects_later_choices() {
         let legacy = br#"{"profiles":[{"scheme":3,"font":"Menlo","font_size":16}]}"#;
         let mut p = Preferences::decode(legacy).unwrap().upgrade_themes();
         assert_eq!(p.profiles.len(), 2);
         assert_eq!(p.profiles[0].scheme, 3);
-        assert_eq!(p.selected, 1);
-        assert_eq!(p.scheme, theme::ITERM);
+        assert_eq!(p.selected, 0);
+        assert_eq!(p.scheme, 3);
+        assert_eq!(p.local_default_index(), 0);
+        assert_eq!(p.profiles[1].scheme, theme::ITERM);
+        p.selected = 1;
         assert_eq!(
             (p.font_size, p.percent(), p.cursor, p.blink),
             (12, 5, 1, true)
@@ -442,8 +597,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.font_size, 21);
-        assert_eq!(p.profiles[0].name, "本地");
-        assert_eq!(p.profiles[1].name, "远端");
+        assert_eq!(p.profiles[0].name, theme::scheme(theme::ITERM).name);
+        assert_eq!(p.profiles[1].name, theme::scheme(1).name);
         p.selected = 1;
         p.transparency = 49;
         let mut p = Preferences::decode(&serde_json::to_vec(&p).unwrap()).unwrap();
@@ -451,6 +606,94 @@ mod tests {
         p.selected = 0;
         assert_eq!(p.transparency, 67);
         assert!(p.blur);
+    }
+
+    #[test]
+    fn ssh_then_new_local_tab_uses_its_own_defaults_and_matching_rules() {
+        use std::sync::Arc;
+        let mut prefs = Preferences::default();
+        let ssh = |name: &str| {
+            Action::Ssh(
+                vec![],
+                Arc::new(core_model::SftpProfile::new(name)),
+                None,
+                None,
+            )
+        };
+        prefs.profiles[2].match_host = "prod-*".into();
+        prefs.profiles[2].match_path = "/srv/dev".into();
+        for (host, expected) in [("staging", 1), ("prod-db", 2)] {
+            prefs.selected = prefs.launch_profile(&ssh(host), None);
+            assert_eq!(prefs.selected, expected);
+            assert_eq!(prefs.launch_profile(&Action::Split(false), None), expected);
+            assert_eq!(prefs.launch_profile(&Action::Tab, None), 0);
+            assert_eq!(
+                prefs.launch_profile(&Action::Tab, Some(Path::new("/srv/dev/sub"))),
+                2
+            );
+            assert_eq!(
+                prefs.launch_profile(&Action::Tab, Some(Path::new("/srv/other"))),
+                0
+            );
+            assert_eq!(prefs.launch_profile(&ssh("staging"), None), 1);
+        }
+    }
+
+    #[test]
+    fn default_roles_survive_edits_serialization_and_removal() {
+        let mut prefs = Preferences::default();
+        let custom = prefs.add_profile();
+        prefs.name = "开发".into();
+        prefs.set_default_profile(false, custom);
+        prefs.set_default_profile(true, 2);
+        prefs.set_default_profile(false, 99);
+        prefs.selected = 1;
+        prefs.name = "远端".into();
+        let mut p = Preferences::decode(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(p.local_default_index(), custom);
+        assert_eq!(p.remote_default_index(), 2);
+        assert_eq!(p.profiles[1].name, "远端");
+        p.remove_profile(0);
+        assert_eq!(p.local_default_index(), custom - 1);
+        assert_eq!(p.remote_default_index(), 1);
+        assert_eq!(p.profiles[p.local_default_index()].name, "开发");
+        p.remove_profile(1);
+        assert_eq!(p.remote_default_index(), p.local_default_index());
+        p.remove_profile(p.local_default_index());
+        assert_eq!((p.local_default_index(), p.remote_default_index()), (0, 0));
+    }
+
+    #[test]
+    fn preset_names_follow_palettes_and_preserve_custom_legacy_names() {
+        let legacy = r#"{"selected":1,"profiles":[
+            {"name":"本地","scheme":4},{"name":"远端","scheme":0},
+            {"name":"演示","scheme":2},{"name":"工作站","scheme":1},
+            {"scheme":3}
+        ]}"#;
+        let mut p = Preferences::decode(legacy.as_bytes())
+            .unwrap()
+            .upgrade_themes();
+        assert_eq!(p.launch_profile(&Action::Tab, None), 0);
+        assert_eq!(p.remote_default_index(), 1);
+        for i in [0, 1, 2, 4, 5] {
+            let profile = &p.profiles[i];
+            assert_eq!(profile.name, theme::scheme(profile.scheme).name);
+        }
+        p.set_scheme(1);
+        assert_eq!(p.name, theme::scheme(1).name);
+        p.selected = 3;
+        p.set_scheme(4);
+        assert_eq!(p.name, "工作站");
+        p.set_scheme(usize::MAX);
+        assert_eq!(p.scheme, 4);
+        assert_eq!(
+            Preferences::default()
+                .profiles
+                .iter()
+                .map(|p| p.scheme)
+                .collect::<Vec<_>>(),
+            [4, 1, 2]
+        );
     }
 
     #[test]

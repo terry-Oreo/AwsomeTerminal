@@ -134,6 +134,7 @@ impl Workspace {
         }
         editor.cancel();
         self.save(cx, None);
+        crate::terminal::menu::update_menu(&self.prefs, cx);
         cx.notify();
     }
 
@@ -177,6 +178,7 @@ impl Workspace {
         }
         self.prefs.shortcuts = defaults;
         self.save(cx, None);
+        crate::terminal::menu::update_menu(&self.prefs, cx);
         cx.notify();
     }
 
@@ -198,6 +200,12 @@ impl Workspace {
             .child(
                 div()
                     .id("filter-keys")
+                    .role(gpui::Role::SearchInput)
+                    .aria_label(tf!("搜索操作或快捷键", "Search actions or shortcuts"))
+                    .aria_value(editor.query.clone())
+                    .aria_keyshortcuts("⌘F")
+                    .tab_index(0)
+                    .focus_visible(|d| d.border_color(theme::accent_cyan()))
                     .flex_1()
                     .min_w_0()
                     .h(px(32.))
@@ -231,33 +239,34 @@ impl Workspace {
                     )
                     .when(!empty, |d| {
                         d.child(
-                            div()
-                                .id("clear-filter")
+                            button_base(div().id("clear-filter"), tf!("清除搜索", "Clear search"))
+                                .size(px(22.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
                                 .cursor_pointer()
                                 .child(Icon::Close.view(15.))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|s, _, _, cx| {
-                                        s.settings_marked.clear();
-                                        s.settings.as_mut().unwrap().keys.query.clear();
-                                        cx.notify();
-                                    }),
-                                ),
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.settings_marked.clear();
+                                    s.settings.as_mut().unwrap().keys.query.clear();
+                                    cx.notify();
+                                })),
                         )
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, _, cx| {
-                            let e = &mut s.settings.as_mut().unwrap().keys;
-                            e.cancel();
-                            e.searching = true;
-                            cx.notify();
-                        }),
-                    ),
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        let e = &mut s.settings.as_mut().unwrap().keys;
+                        e.cancel();
+                        e.searching = true;
+                        cx.notify();
+                    })),
             )
             .child(
-                div()
-                    .id("changed-only")
+                button_base(div().id("changed-only"), tf!("仅看已修改", "Modified only"))
+                    .role(gpui::Role::CheckBox)
+                    .aria_toggled(editor.changed_only.into())
+                    .rounded(px(6.))
+                    .px(px(4.))
                     .flex()
                     .items_center()
                     .gap(px(7.))
@@ -281,16 +290,13 @@ impl Workspace {
                             }),
                     )
                     .child(tf!("仅看已修改", "Modified only"))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, _, cx| {
-                            s.settings_marked.clear();
-                            let e = &mut s.settings.as_mut().unwrap().keys;
-                            e.cancel();
-                            e.changed_only = !e.changed_only;
-                            cx.notify();
-                        }),
-                    ),
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.settings_marked.clear();
+                        let e = &mut s.settings.as_mut().unwrap().keys;
+                        e.cancel();
+                        e.changed_only = !e.changed_only;
+                        cx.notify();
+                    })),
             )
     }
 
@@ -319,25 +325,24 @@ impl Workspace {
             .child(div().flex_1().min_w_0().truncate().child(tr(name)));
         if changed {
             row = row.child(
-                div()
-                    .id(("undo-key", i))
-                    .size(px(24.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(theme::bg_active()))
-                    .child(Icon::Undo.view(15.))
-                    .tooltip(hint(tr("恢复默认")))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, _, _, cx| {
-                            s.settings_marked.clear();
-                            let default = target.index().and_then(|n| COMMANDS[n].default_key());
-                            s.set_key(target, default, cx);
-                        }),
-                    ),
+                button_base(
+                    div().id(("undo-key", i)),
+                    format!("{} · {}", tr(name), tr("恢复默认")),
+                )
+                .size(px(24.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::bg_active()))
+                .child(Icon::Undo.view(15.))
+                .tooltip(hint(tr("恢复默认")))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.settings_marked.clear();
+                    let default = target.index().and_then(|n| COMMANDS[n].default_key());
+                    s.set_key(target, default, cx);
+                })),
             );
         }
         row.child(self.record_button(editor, target, key, changed, cx))
@@ -389,8 +394,12 @@ impl Workspace {
         } else {
             tf!("未设置", "Unassigned")
         };
-        div()
-            .id(("record", i))
+        let name = match target {
+            Target::Global => tr("全局呼出窗口"),
+            Target::Command(index) => tr(COMMANDS[index].name),
+            Target::Mapping => tr("组合键"),
+        };
+        button_base(div().id(("record", i)), format!("{name} · {label}"))
             .flex()
             .items_center()
             .justify_center()
@@ -423,12 +432,9 @@ impl Workspace {
                     .text_color(theme::accent_cyan())
             })
             .child(label)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |s, _, window, cx| {
-                    s.toggle_recording(target, window, cx);
-                }),
-            )
+            .on_click(cx.listener(move |s, _, window, cx| {
+                s.toggle_recording(target, window, cx);
+            }))
     }
 
     pub(super) fn shortcut_list(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {

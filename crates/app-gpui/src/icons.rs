@@ -27,6 +27,15 @@ pub(crate) fn popup_close(id: &'static str) -> gpui::Stateful<gpui::Div> {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Activity,
+    Download,
+    More,
+    Warning,
+    Play,
+    Pause,
+    Sidebar,
+    ChevronDown,
+    ChevronUp,
     Remote,
     Search,
     Undo,
@@ -73,13 +82,30 @@ impl Icon {
             };
         }
         let data = match self {
+            Self::Activity => path!("M2 12H6L9 4L14 20L17 12H22"),
+            Self::Download => path!("M4 16V20H20V16M12 3V15M7 10L12 15L17 10"),
+            Self::More => path!(
+                "M2 12A10 10 0 1 0 22 12A10 10 0 1 0 2 12ZM7 12H7.5M11.75 12H12.25M16.5 12H17"
+            ),
+            Self::Warning => {
+                path!("M10.3 4Q12 1 13.7 4L22 18.5Q23 21 20 21H4Q1 21 2 18.5ZM12 9V13M12 17V17.2")
+            }
+            Self::Play => path!("M6 4L20 12L6 20Z"),
+            Self::Pause => path!("M7 4H9V20H7ZM15 4H17V20H15Z"),
+            Self::Sidebar => {
+                path!("M5 4H19Q22 4 22 7V17Q22 20 19 20H5Q2 20 2 17V7Q2 4 5 4ZM9 4V20M5 8H6M5 11H6")
+            }
+            Self::ChevronDown => path!("M5 9L12 16L19 9"),
+            Self::ChevronUp => path!("M5 15L12 8L19 15"),
             Self::Remote => path!(
                 "M20 9H4Q2 9 2 7V5Q2 3 4 3H20Q22 3 22 5V7Q22 9 20 9ZM5.5 6H6M9 6H10M10 12H4Q2 12 2 14V16Q2 18 4 18H8M5.5 15H6M13 14H22M19 11L22 14L19 17M20 20H11M14 17L11 20L14 23"
             ),
             Self::Search => path!("M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10ZM15 15L21 21"),
             Self::Undo => path!("M3 10A9 9 0 1 1 4.5 17M3 4V10H9"),
             Self::Server => path!("M3 4H21V10H3ZM3 14H21V20H3ZM6 7H7M6 17H7M11 7H17M11 17H17"),
-            Self::Terminal => path!("M2 5H22V19H2ZM6 9L9 12L6 15M12 15H17"),
+            Self::Terminal => path!(
+                "M5 4H19Q22 4 22 7V17Q22 20 19 20H5Q2 20 2 17V7Q2 4 5 4ZM6 9L9 12L6 15M12 15H17"
+            ),
             Self::Folder => {
                 path!("M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM2 10H22")
             }
@@ -108,7 +134,7 @@ impl Icon {
                 "M12 21A9 9 0 1 1 21 12Q21 15 17 15H15Q12 15 14 18Q16 21 12 21ZM7 11H7.5M10 7H10.5M15 8H15.5"
             ),
             Self::Text => path!("M4 8V4H20V8M12 4V20M8 20H16"),
-            Self::Split => path!("M3 4H21V20H3ZM12 4V20"),
+            Self::Split => path!("M6 4H18Q21 4 21 7V17Q21 20 18 20H6Q3 20 3 17V7Q3 4 6 4ZM12 4V20"),
             Self::Keyboard => {
                 path!("M2 5H22V19H2ZM6 9H7M11 9H12M16 9H17M6 12H7M11 12H12M16 12H17M8 15H16")
             }

@@ -44,13 +44,37 @@ pub(super) enum Capacity {
     Both,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Status {
     hidden: Vec<Item>,
     pub style: Style,
     pub disk: Capacity,
     pub compact: bool,
+    /// Keep metric selections intact while collapsing the graphs into one button.
+    pub expanded: bool,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            hidden: vec![Item::Font],
+            style: Style::default(),
+            disk: Capacity::default(),
+            compact: true,
+            expanded: false,
+        }
+    }
+}
+
+/// Only shorten a local home prefix on a complete path component. A remote
+/// path that happens to use the same username belongs to another machine.
+pub(super) fn path_label(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|dir| path.strip_prefix(dir).ok()) {
+        Some(p) if p.as_os_str().is_empty() => "~".into(),
+        Some(p) => format!("~/{}", p.display()),
+        None => path.to_string_lossy().into_owned(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -111,6 +135,29 @@ pub(super) fn meter(percent: f64, color: gpui::Rgba) -> gpui::Div {
 mod tests {
     use super::*;
     #[test]
+    fn only_the_local_home_directory_is_abbreviated() {
+        use std::path::Path;
+        let home = Some(Path::new("/Users/dev"));
+        for (path, label) in [
+            ("/Users/dev", "~"),
+            ("/Users/dev/工作", "~/工作"),
+            ("/Users/dev2", "/Users/dev2"),
+            ("/", "/"),
+        ] {
+            assert_eq!(path_label(Path::new(path), home), label);
+            assert_eq!(path_label(Path::new(path), None), path);
+        }
+    }
+    #[test]
+    fn an_explicit_status_bar_configuration_survives_an_upgrade() {
+        let old: Status =
+            serde_json::from_str(r#"{"hidden":[],"compact":false,"style":"trend"}"#).unwrap();
+        assert!(old.shows(Item::Font));
+        assert_eq!(old.height(), 28.);
+        assert!(!old.expanded);
+    }
+
+    #[test]
     fn defaults_and_individual_choices_survive_save() {
         let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
         let bar = &mut prefs.status;
@@ -119,6 +166,8 @@ mod tests {
         bar.toggle(Item::Disk);
         assert!(bar.probe() == Some(Probe::Counters));
         bar.toggle(Item::Disk);
+        assert!(!bar.expanded);
+        bar.expanded = true;
         bar.compact = true;
         bar.disk = Capacity::Both;
         bar.style = Style::Meter;
@@ -130,6 +179,7 @@ mod tests {
         bar.toggle(Item::Disk);
         let saved: Preferences =
             serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert!(saved.status.expanded);
         assert!(!saved.status.shows(Item::Path));
         assert!(saved.status.metrics().eq([Item::Disk]));
         assert!(saved.status.probe() == Some(Probe::Disk));

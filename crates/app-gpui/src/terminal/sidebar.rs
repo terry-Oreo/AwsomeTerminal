@@ -1,8 +1,9 @@
 //! A single SSH launcher for both workspace pages. The bookmark popup owns edits.
 use super::*;
+use crate::text_input::TextInput;
 use core_model::SftpProfile;
 
-pub(super) const WIDTH: f32 = 252.;
+pub(super) const WIDTH: f32 = 216.;
 
 enum Row {
     Section(gpui::SharedString),
@@ -16,6 +17,10 @@ enum Row {
 #[derive(Default)]
 pub(super) struct Hosts {
     rows: Vec<Row>,
+    visible: Vec<usize>,
+    selected: Option<usize>,
+    filter: Option<Entity<TextInput>>,
+    scroll: gpui::UniformListScrollHandle,
     pressed: Option<usize>,
 }
 
@@ -53,7 +58,7 @@ impl Hosts {
             };
             hosts.extend(label, saved.remove(&None).unwrap_or_default().into_iter());
         }
-        hosts.extend("~/.ssh/config", aliases);
+        hosts.extend("SSH Config", aliases);
         hosts
     }
 
@@ -79,8 +84,58 @@ impl Hosts {
                 profile: p,
             }
         }));
-        self.rows[start] =
-            Row::Section(format!("{section}  ·  {}", self.rows.len() - start - 1).into());
+        self.rows[start] = Row::Section(section.to_owned().into());
+    }
+
+    fn filter(&mut self, query: &str) {
+        // Preserve original row indices so a filtered selection can never resolve
+        // to a different host when the list is scrolled or narrowed.
+        let query = query.trim().to_lowercase();
+        self.pressed = None;
+        self.visible.clear();
+        let mut section = None;
+        for (i, row) in self.rows.iter().enumerate() {
+            match row {
+                Row::Section(_) => section = Some(i),
+                Row::Host { title, address, .. } => {
+                    if !query.is_empty()
+                        && !title.to_lowercase().contains(&query)
+                        && !address.to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    self.visible.extend(section.take());
+                    self.visible.push(i);
+                }
+            }
+        }
+        self.selected = self
+            .visible
+            .iter()
+            .copied()
+            .find(|i| self.profile(*i).is_some());
+        self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+    }
+
+    fn move_selection(&mut self, up: bool) {
+        let Some(index) = self
+            .selected
+            .and_then(|i| self.visible.binary_search(&i).ok())
+        else {
+            return;
+        };
+        let host = |i: &usize| self.profile(self.visible[*i]).is_some();
+        let next = if up {
+            (0..index).rev().find(host)
+        } else {
+            (index + 1..self.visible.len()).find(host)
+        };
+        if let Some(next) = next {
+            self.selected = Some(self.visible[next]);
+            self.pressed = None;
+            self.scroll
+                .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -130,9 +185,98 @@ fn terminal_args(p: &SftpProfile) -> Vec<String> {
 impl Workspace {
     pub(super) fn load_hosts(&mut self, cx: &mut Context<Self>) {
         if let Some(bridge) = self.backend(cx) {
-            self.ssh_sidebar = Some(Hosts::read(&bridge));
+            let mut hosts = Hosts::read(&bridge);
+            let filter = self
+                .ssh_sidebar
+                .as_ref()
+                .and_then(|h| h.filter.clone())
+                .unwrap_or_else(|| {
+                    let owner = cx.weak_entity();
+                    cx.new(|cx| {
+                        TextInput::new(tf!("搜索主机", "Search hosts"), cx)
+                            .native_input()
+                            .embedded()
+                            .on_change(move |query, _, cx| {
+                                let _ = owner.update(cx, |s, cx| {
+                                    if let Some(hosts) = &mut s.ssh_sidebar {
+                                        hosts.filter(query);
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                    })
+                });
+            hosts.filter(filter.read(cx).value());
+            hosts.filter = Some(filter);
+            self.ssh_sidebar = Some(hosts);
             cx.notify();
         }
+    }
+
+    pub(super) fn toggle_sidebar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(hosts) = self.ssh_sidebar.take() {
+            if hosts
+                .filter
+                .is_some_and(|f| f.focus_handle(cx).is_focused(w))
+            {
+                self.focus_page(w, cx);
+            }
+        } else {
+            self.load_hosts(cx);
+            if let Some(hosts) = &self.ssh_sidebar
+                && !hosts.is_empty()
+                && let Some(filter) = &hosts.filter
+            {
+                w.focus(&filter.focus_handle(cx), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sidebar_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(hosts) = &mut self.ssh_sidebar else {
+            return false;
+        };
+        let Some(filter) = hosts
+            .filter
+            .clone()
+            .filter(|f| f.focus_handle(cx).is_focused(w))
+        else {
+            return false;
+        };
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        if filter.read(cx).composing() {
+            return true;
+        }
+        // Leave editing shortcuts and ordinary keystrokes to TextInput, never
+        // to a PTY. Command shortcuts outside editing are still workspace-wide.
+        if ks.modifiers.platform {
+            return matches!(key, "a" | "c" | "v" | "x");
+        }
+        match key {
+            "up" | "down" => hosts.move_selection(key == "up"),
+            "enter" => {
+                if let Some(index) = hosts.selected.filter(|_| !event.is_held) {
+                    self.launch_host(index, 1, Some(self.show_files), w, cx);
+                }
+            }
+            "escape" if !filter.read(cx).value().is_empty() => {
+                filter.update(cx, |input, cx| input.clear(cx));
+                hosts.filter("");
+            }
+            "escape" => self.focus_page(w, cx),
+            _ => return true,
+        }
+        w.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+        true
     }
 
     fn open_files(&mut self, profile: Option<SftpProfile>, w: &mut Window, cx: &mut Context<Self>) {
@@ -164,6 +308,13 @@ impl Workspace {
         let Some(hosts) = &mut self.ssh_sidebar else {
             return;
         };
+        if button.is_none() && clicks == 1 {
+            hosts.selected = Some(index);
+            if let Some(filter) = &hosts.filter {
+                w.focus(&filter.focus_handle(cx), cx);
+            }
+            cx.notify();
+        }
         let Some(files) = hosts.press(index, clicks, button, self.show_files) else {
             return;
         };
@@ -190,166 +341,140 @@ impl Workspace {
         }
     }
 
-    fn host_row(index: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn host_row(
+        index: usize,
+        row: &Row,
+        selected: bool,
+        files: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         // Keep section and host rows the same height for the virtual list.
         let line = div()
             .id(("ssh-row", index))
-            .h(px(52.))
+            .h(px(30.))
             .w_full()
             .flex()
-            .flex_col()
             .px(px(8.));
-        let action = |id: &'static str, title: &'static str, icon: Option<Icon>| {
-            div()
-                .id((id, index))
-                .group("host-action")
-                .h(px(23.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .tooltip(hint(title))
-                .text_size(px(12.))
-                .text_color(theme::text_muted())
-                .hover(|d| d.bg(theme::bg_base()).text_color(theme::accent_cyan()))
-                .when_some(icon, |d, icon| {
-                    d.w(px(23.)).child(
-                        icon.view(15.)
-                            .text_color(theme::text_muted())
-                            .group_hover("host-action", |i| i.text_color(theme::accent_cyan())),
-                    )
-                })
-                .when(icon.is_none(), |d| d.px(px(5.)).child(title))
-        };
         match row {
             Row::Section(label) => line
-                .justify_end()
-                .pb(px(8.))
-                .truncate()
-                .text_size(px(12.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme::text_muted())
-                .child(label.clone()),
-            Row::Host { title, address, .. } => line
-                .justify_center()
-                .rounded(px(7.))
-                .tooltip(hint(if title == address {
+                .role(gpui::Role::Heading)
+                .items_end()
+                .pb(px(4.))
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_secondary())
+                .child(div().truncate().child(label.clone())),
+            Row::Host { title, address, .. } => {
+                let detail = if title == address {
                     title.to_string()
                 } else {
-                    format!("{title}\n{address}")
-                }))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
-                        s.launch_host(index, e.click_count, None, w, cx)
-                    }),
-                )
-                .hover(|s| s.bg(theme::bg_hover()))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .child(
+                    format!("{title}  ·  {address}")
+                };
+                let open = if files {
+                    tr("双击打开 SFTP")
+                } else {
+                    tr("双击打开 SSH")
+                };
+                let owner = cx.weak_entity();
+                line.role(gpui::Role::ListBoxOption)
+                    .aria_label(detail.clone())
+                    .aria_description(open)
+                    .aria_selected(selected)
+                    .items_center()
+                    .gap(px(7.))
+                    .rounded(px(6.))
+                    .tooltip(hint(format!("{detail}\n{open}")))
+                    .cursor_pointer()
+                    .when(selected, |s| s.bg(theme::bg_selected()))
+                    .when(!selected, |s| s.hover(|s| s.bg(theme::bg_hover())))
+                    .on_a11y_action(gpui::AccessibleAction::Click, move |_, w, cx| {
+                        let _ =
+                            owner.update(cx, |s, cx| s.launch_host(index, 1, Some(files), w, cx));
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
+                            s.launch_host(index, e.click_count, None, w, cx)
+                        }),
+                    )
+                    .child(Icon::Server.view(15.).text_color(theme::accent_cyan()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(selected, |s| s.font_weight(gpui::FontWeight::MEDIUM))
+                            .child(title.clone()),
+                    )
+                    .when(title != address, |d| {
+                        d.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(title.clone()),
+                                .text_size(px(11.))
+                                .text_color(theme::text_secondary())
+                                .child(address.clone()),
                         )
-                        .child(action("term", "SSH", Some(Icon::Terminal)).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
-                                cx.stop_propagation();
-                                s.launch_host(index, e.click_count, Some(false), w, cx)
-                            }),
-                        ))
-                        .child(action("tmux", "tmux", None).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, _: &gpui::MouseDownEvent, w, cx| {
-                                cx.stop_propagation();
-                                if let Some(p) = s
-                                    .ssh_sidebar
-                                    .as_ref()
-                                    .and_then(|h| h.profile(index))
-                                    .cloned()
-                                {
-                                    s.tmux_panel(Some(p), w, cx);
-                                }
-                            }),
-                        ))
-                        .child(action("files", "SFTP", Some(Icon::Folder)).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, e: &gpui::MouseDownEvent, w, cx| {
-                                cx.stop_propagation();
-                                s.launch_host(index, e.click_count, Some(true), w, cx)
-                            }),
-                        )),
-                )
-                .when(title != address, |d| {
-                    d.child(
-                        div()
-                            .text_size(px(12.))
-                            .truncate()
-                            .text_color(theme::text_muted())
-                            .child(address.clone()),
-                    )
-                }),
+                    })
+            }
         }
     }
 
     pub(super) fn host_list(
         &self,
         hosts: &Hosts,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let items = gpui::uniform_list(
             "ssh-hosts",
-            hosts.rows.len(),
+            hosts.visible.len(),
             cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
                 let Some(hosts) = &s.ssh_sidebar else {
                     return vec![];
                 };
                 range
-                    .filter_map(|i| Some(Self::host_row(i, hosts.rows.get(i)?, cx)))
+                    .filter_map(|i| {
+                        let index = *hosts.visible.get(i)?;
+                        Some(Self::host_row(
+                            index,
+                            hosts.rows.get(index)?,
+                            hosts.selected == Some(index),
+                            s.show_files,
+                            cx,
+                        ))
+                    })
                     .collect()
             }),
         )
+        .track_scroll(&hosts.scroll)
         .flex_1()
         .min_h_0();
         let toolbar_icon = |id: &'static str, icon: Icon, tip: &'static str| {
             div()
                 .id(id)
-                .group("sidebar-tool")
-                .size(px(26.))
+                .role(gpui::Role::Button)
+                .aria_label(tip)
+                .size(px(25.))
                 .flex_none()
                 .rounded(px(6.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .tooltip(hint(tip.to_string()))
+                .tooltip(hint(tip))
                 .text_color(theme::text_secondary())
-                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::accent_cyan()))
+                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_primary()))
                 .active(|d| d.bg(theme::bg_selected()))
-                .child(
-                    icon.view(15.)
-                        .group_hover("sidebar-tool", |i| i.text_color(theme::accent_cyan())),
-                )
+                .child(icon.view(15.))
         };
         let header = div()
             .flex()
             .items_center()
-            .gap(px(4.))
-            .h(px(44.))
+            .gap(px(2.))
+            .h(px(38.))
             .flex_none()
-            .px(px(10.))
-            .border_b_1()
-            .border_color(theme::border())
+            .px(px(8.))
             .child(
                 div()
                     .flex_1()
@@ -358,141 +483,156 @@ impl Workspace {
                     .child(tf!("SSH 主机", "SSH Hosts")),
             )
             .child(
-                div()
-                    .id("ssh-manage")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .h(px(26.))
-                    .px(px(7.))
-                    .rounded(px(6.))
-                    .text_size(px(12.))
-                    .text_color(theme::accent_cyan())
-                    .cursor_pointer()
-                    .hover(|d| d.bg(theme::bg_selected()))
-                    .active(|d| d.opacity(0.8))
-                    .child(Icon::Bookmark.view(14.).text_color(theme::accent_cyan()))
-                    .child(tr("管理连接"))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, w, cx| s.open_files(None, w, cx)),
-                    ),
+                toolbar_icon("ssh-manage", Icon::Bookmark, tr("管理连接"))
+                    .on_click(cx.listener(|s, _, w, cx| s.open_files(None, w, cx))),
             )
             .child(
-                toolbar_icon("ssh-refresh", Icon::Refresh, tr("刷新")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|s, _, _, cx| s.load_hosts(cx)),
-                ),
+                toolbar_icon("ssh-refresh", Icon::Refresh, tr("刷新"))
+                    .on_click(cx.listener(|s, _, _, cx| s.load_hosts(cx))),
             )
             .child(
-                toolbar_icon("ssh-close", Icon::Close, tr("关闭")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|s, _, w, cx| s.action(Action::Sidebar, w, cx)),
-                ),
+                toolbar_icon("ssh-close", Icon::Close, tr("关闭"))
+                    .on_click(cx.listener(|s, _, w, cx| s.action(Action::Sidebar, w, cx))),
             );
         let sidebar = div()
+            .id("ssh-sidebar")
+            .role(gpui::Role::Navigation)
+            .aria_label(tf!("SSH 侧栏", "SSH sidebar"))
             .w(px(WIDTH))
             .flex_none()
             .flex()
             .flex_col()
             .bg(theme::bg_sidebar())
-            .when(self.prefs.ssh_sidebar_right, |d| d.border_l_1())
-            .when(!self.prefs.ssh_sidebar_right, |d| d.border_r_1())
-            .border_color(theme::border())
             .text_size(px(13.))
             .child(header);
         if hosts.is_empty() {
             return sidebar.child(Self::empty_host_list(cx));
         }
-        let (icon, target, height) = if self.show_files {
-            (Icon::Folder, tr("双击打开 SFTP"), 28.)
-        } else {
-            (
-                Icon::Terminal,
-                tr("双击打开 SSH"),
-                self.prefs.status.height(),
-            )
-        };
         sidebar
+            .when_some(hosts.filter.clone(), |d, field| {
+                let clear = cx.listener(|s, _, w, cx| {
+                    if let Some(hosts) = &mut s.ssh_sidebar
+                        && let Some(filter) = &hosts.filter
+                    {
+                        filter.update(cx, |input, cx| input.clear(cx));
+                        w.focus(&filter.focus_handle(cx), cx);
+                        hosts.filter("");
+                        cx.notify();
+                    }
+                });
+                d.child(
+                    crate::app::search_box("host-search", &field, window, cx, clear)
+                        .mx(px(10.))
+                        .flex_none(),
+                )
+            })
             .child(
                 div()
+                    .id("ssh-host-list")
+                    .role(gpui::Role::ListBox)
+                    .aria_label(tf!("SSH 主机", "SSH Hosts"))
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .px(px(6.))
+                    .px(px(8.))
+                    .when(hosts.visible.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .mt(px(18.))
+                                .text_center()
+                                .text_color(theme::text_secondary())
+                                .child(tf!("没有匹配的主机", "No matching hosts")),
+                        )
+                    })
                     .child(items),
             )
-            .child(
-                div()
-                    .h(px(height))
-                    .flex_none()
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .text_size(px(12.))
-                    .text_color(theme::text_secondary())
-                    .child(icon.view(14.))
-                    .child(target),
-            )
+            .when_some(hosts.selected, |d, index| {
+                let primary = if self.show_files { "SFTP" } else { "SSH" };
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .text_size(px(12.))
+                        .children(["SSH", "SFTP", "tmux"].into_iter().map(|label| {
+                            div()
+                                .id(label)
+                                .role(gpui::Role::Button)
+                                .aria_label(label)
+                                .flex_1()
+                                .h(px(26.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_color(theme::text_secondary())
+                                .when(label == primary, |d| {
+                                    d.text_color(theme::accent_cyan())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                })
+                                .hover(|d| d.bg(theme::bg_hover()))
+                                .active(|d| d.bg(theme::bg_selected()))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    if label == "tmux" {
+                                        if let Some(p) = s
+                                            .ssh_sidebar
+                                            .as_ref()
+                                            .and_then(|h| h.profile(index))
+                                            .cloned()
+                                        {
+                                            s.tmux_panel(Some(p), w, cx);
+                                        }
+                                    } else {
+                                        s.launch_host(index, 1, Some(label == "SFTP"), w, cx);
+                                    }
+                                }))
+                                .child(label)
+                        })),
+                )
+            })
     }
 
     fn empty_host_list(cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let add = div()
-            .id("ssh-first-bookmark")
-            .flex()
-            .items_center()
-            .justify_center()
-            .mt(px(6.))
-            .px(px(12.))
-            .h(px(30.))
-            .rounded(px(7.))
-            .gap(px(5.))
-            .text_size(px(13.))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(theme::on_accent())
-            .bg(theme::accent_cyan())
-            .cursor_pointer()
-            .hover(|b| b.opacity(0.9))
-            .active(|b| b.opacity(0.75))
-            .child(Icon::Plus.view(15.).text_color(theme::on_accent()))
-            .child(tr("新建主机书签"))
-            .on_click(cx.listener(|s, _, w, cx| {
-                s.open_files(None, w, cx);
-                if let Some(tab) = s.files.get(s.file_index) {
-                    tab.file.update(cx, |app, cx| app.new_ssh_bookmark(w, cx));
-                }
-            }));
         div()
-            .mx(px(24.))
             .flex_1()
-            .pb(px(44.))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.))
-            .child(Icon::Server.view(32.).text_color(theme::text_muted()))
+            .pb(px(38.))
+            .gap(px(4.))
+            .text_color(theme::text_secondary())
+            .child(tf!("暂无主机", "No hosts"))
             .child(
                 div()
-                    .text_size(px(14.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(tr("添加第一台主机")),
-            )
-            .child(
-                div()
-                    .text_center()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(theme::text_secondary())
-                    .child(tr(
+                    .id("ssh-first-bookmark")
+                    .role(gpui::Role::Button)
+                    .aria_label(tr("新建主机书签"))
+                    .tooltip(hint(tr(
                         "一个书签可用于 SSH 和 SFTP。也可以在 ~/.ssh/config 添加别名后刷新。",
-                    )),
+                    )))
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .h(px(28.))
+                    .rounded(px(6.))
+                    .gap(px(4.))
+                    .text_color(theme::accent_cyan())
+                    .cursor_pointer()
+                    .hover(|b| b.bg(theme::bg_selected()))
+                    .child(Icon::Plus.view(14.))
+                    .child(tf!("添加主机…", "Add Host…"))
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.open_files(None, w, cx);
+                        if let Some(tab) = s.files.get(s.file_index) {
+                            tab.file.update(cx, |app, cx| app.new_ssh_bookmark(w, cx));
+                        }
+                    })),
             )
-            .child(add)
     }
 }
 
@@ -536,6 +676,30 @@ mod tests {
         assert!(hosts.profile(1001).is_none());
         assert_eq!(hosts.profile(1002).unwrap().host, "alias");
         assert!(hosts.profile(1003).is_none());
+    }
+
+    #[test]
+    fn search_keeps_only_matching_group_headers_and_enter_targets() {
+        let mut hosts = Hosts::default();
+        let mut dev = SftpProfile::new("dev-01");
+        dev.nickname = "开发机".into();
+        dev.username = Some("alice".into());
+        hosts.extend("SFTP", [dev, SftpProfile::new("demo")].into_iter());
+        hosts.extend("SSH Config", std::iter::once(SftpProfile::new("dev-02")));
+        hosts.filter("开发");
+        assert_eq!(hosts.visible, [0, 1]);
+        assert_eq!(hosts.selected, Some(1));
+        hosts.filter(" ALICE@ ");
+        assert_eq!(hosts.visible, [0, 1]);
+        hosts.filter("DEV-0");
+        assert_eq!(hosts.visible, [0, 1, 3, 4]);
+        hosts.move_selection(false);
+        assert_eq!(hosts.selected, Some(4));
+        hosts.move_selection(true);
+        assert_eq!(hosts.selected, Some(1));
+        hosts.filter("absent");
+        assert_eq!(hosts.selected, None);
+        assert!(hosts.visible.is_empty());
     }
 
     #[test]

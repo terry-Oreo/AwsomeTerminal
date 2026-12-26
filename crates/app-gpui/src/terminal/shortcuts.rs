@@ -96,6 +96,7 @@ impl Command {
             | Action::CycleTab(_)
             | Action::Select(_)
             | Action::Files
+            | Action::Find
             | Action::Bookmarks
             | Action::Progress
             | Action::Sidebar
@@ -512,6 +513,25 @@ mod tests {
             ));
         }
         assert_eq!(loaded.mapping(&press("cmd-3")).unwrap().value, "logs");
+    }
+
+    #[test]
+    fn find_follows_the_current_workspace_and_its_binding() {
+        let mut keys = Shortcuts::default();
+        for files in [true, false] {
+            assert!(matches!(
+                keys.action(&press("cmd-f"), files),
+                Some(Action::Find)
+            ));
+        }
+        keys.set(index("find"), Some(chord("cmd-alt-f")));
+        for files in [true, false] {
+            assert!(keys.action(&press("cmd-f"), files).is_none());
+            assert!(matches!(
+                keys.action(&press("cmd-alt-f"), files),
+                Some(Action::Find)
+            ));
+        }
     }
 
     #[test]

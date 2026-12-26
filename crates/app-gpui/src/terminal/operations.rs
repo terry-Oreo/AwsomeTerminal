@@ -210,8 +210,8 @@ impl Workspace {
                 self.ssh_sidebar = None;
                 self.load_hosts(cx);
                 self.error = Some(tf!(
-                    "请在 SSH 侧栏点主机旁的 tmux",
-                    "Choose tmux beside a host in the SSH sidebar"
+                    "请在 SSH 侧栏选择主机，再点底部的 tmux",
+                    "Select a host in the SSH sidebar, then choose tmux at the bottom"
                 ));
                 cx.notify();
                 return;

@@ -11,6 +11,53 @@ impl MySftpApp {
         cx.notify();
     }
 
+    pub(super) fn finish_create(&mut self, accept: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let (input, folder) = match &self.modal {
+            Some(ModalState::NewFolder { input }) => (input, true),
+            Some(ModalState::NewFile { input }) => (input, false),
+            _ => return,
+        };
+        let name = input.read(cx).value().trim().to_string();
+        if accept && name.is_empty() {
+            w.focus(&input.focus_handle(cx), cx);
+            return;
+        }
+        self.modal = None;
+        w.focus(&self.focus_handle, cx);
+        cx.notify();
+        if !accept {
+            return;
+        }
+        let target = self.browser.current_dir.join(name);
+        let bridge = self.bridge.clone();
+        let navigation = self.navigation;
+        cx.spawn(async move |this, cx| {
+            let rt = bridge.rt.clone();
+            let res = rt
+                .spawn(async move {
+                    if folder {
+                        bridge.mkdir(&target).await
+                    } else {
+                        bridge.touch(&target).await
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.navigation != navigation || app.connecting {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => app.refresh_current(cx),
+                    Ok(Err(e)) => {
+                        app.set_status(tf!("创建失败: {e}", "Could not create: {e}"), true, cx)
+                    }
+                    Err(e) => app.set_status(tf!("任务失败: {e}", "Task failed: {e}"), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_modal(
         &self,
         modal: &ModalState,
@@ -19,7 +66,6 @@ impl MySftpApp {
     ) -> impl IntoElement {
         let card = match modal {
             ModalState::Limits(l) => l.render(cx),
-            ModalState::Search(entries) => Self::search_results(entries.len(), cx),
             ModalState::Object(o) => o.render(cx),
             ModalState::Sync(r) => r.render(cx),
             ModalState::HostKey { prompt, .. } => {
@@ -215,84 +261,21 @@ impl MySftpApp {
                     cx.notify();
                 }),
             ),
-            ModalState::NewFolder { input } => modal_card(
-                tr("新建远端文件夹"),
-                field(Icon::Folder, tr("新文件夹名称"), input),
-                tr("取消"),
-                tr("创建"),
-                cx.listener(|this, _, _, cx| {
-                    this.modal = None;
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::NewFolder { input }) = this.modal.take() {
-                        let name = input.read(cx).value().trim().to_string();
-                        if !name.is_empty() {
-                            let target = this.browser.current_dir.join(name);
-                            let bridge = Arc::clone(&this.bridge);
-                            cx.spawn(async move |this, cx| {
-                                let rt = Arc::clone(&bridge.rt);
-                                let res =
-                                    rt.spawn(async move { bridge.mkdir(&target).await }).await;
-                                let _ = this.update(cx, |app, cx| match res {
-                                    Ok(Ok(())) => app.refresh_current(cx),
-                                    Ok(Err(e)) => app.set_status(
-                                        tf!("创建失败: {e}", "Could not create: {e}"),
-                                        true,
-                                        cx,
-                                    ),
-                                    Err(e) => app.set_status(
-                                        tf!("任务失败: {e}", "Task failed: {e}"),
-                                        true,
-                                        cx,
-                                    ),
-                                });
-                            })
-                            .detach();
-                        }
-                    }
-                    cx.notify();
-                }),
-            ),
-            ModalState::NewFile { input } => modal_card(
-                tr("新建远端空文件"),
-                field(Icon::File, tr("新文件名称"), input),
-                tr("取消"),
-                tr("创建"),
-                cx.listener(|this, _, _, cx| {
-                    this.modal = None;
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| {
-                    if let Some(ModalState::NewFile { input }) = this.modal.take() {
-                        let name = input.read(cx).value().trim().to_string();
-                        if !name.is_empty() {
-                            let target = this.browser.current_dir.join(name);
-                            let bridge = Arc::clone(&this.bridge);
-                            cx.spawn(async move |this, cx| {
-                                let rt = Arc::clone(&bridge.rt);
-                                let res =
-                                    rt.spawn(async move { bridge.touch(&target).await }).await;
-                                let _ = this.update(cx, |app, cx| match res {
-                                    Ok(Ok(())) => app.refresh_current(cx),
-                                    Ok(Err(e)) => app.set_status(
-                                        tf!("创建失败: {e}", "Could not create: {e}"),
-                                        true,
-                                        cx,
-                                    ),
-                                    Err(e) => app.set_status(
-                                        tf!("任务失败: {e}", "Task failed: {e}"),
-                                        true,
-                                        cx,
-                                    ),
-                                });
-                            })
-                            .detach();
-                        }
-                    }
-                    cx.notify();
-                }),
-            ),
+            ModalState::NewFolder { input } | ModalState::NewFile { input } => {
+                let (title, icon, label) = if matches!(modal, ModalState::NewFolder { .. }) {
+                    (tr("新建远端文件夹"), Icon::Folder, tr("新文件夹名称"))
+                } else {
+                    (tr("新建远端空文件"), Icon::File, tr("新文件名称"))
+                };
+                modal_card(
+                    title,
+                    field(icon, label, input),
+                    tr("取消"),
+                    tr("创建"),
+                    cx.listener(|this, _, w, cx| this.finish_create(false, w, cx)),
+                    cx.listener(|this, _, w, cx| this.finish_create(true, w, cx)),
+                )
+            }
             ModalState::Rename { .. } => {
                 let input = match modal {
                     ModalState::Rename { input, .. } => input.clone(),

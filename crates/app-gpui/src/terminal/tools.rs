@@ -32,6 +32,7 @@ pub(super) struct Hit {
 
 #[derive(Clone)]
 struct SearchTarget {
+    group: String,
     session: uuid::Uuid,
     start: Point,
     end: Point,
@@ -94,9 +95,10 @@ impl SearchPane {
                     Point::new(m.end().line, term.last_column()),
                 );
                 hits.push(Hit {
-                    label: format!("{}    {}", self.title, text.trim()),
+                    label: text.trim().to_owned(),
                     value: None,
                     target: Some(SearchTarget {
+                        group: self.title.clone(),
                         session: self.session,
                         start: *m.start(),
                         end: *m.end(),
@@ -114,16 +116,32 @@ impl Workspace {
     fn start_global_search(&mut self, cx: &mut Context<Self>) {
         let pattern =
             super::input::build_search_pattern(&self.tool_query, self.tool_regex, self.tool_case);
+        // Collect only thread-safe terminal handles here. Never borrow another
+        // window or change the active session while the background search runs.
         let mut panes = Vec::new();
-        for (t, tab) in self.tabs.iter().enumerate() {
-            for (i, p) in tab.panes.iter().enumerate() {
-                panes.push(SearchPane {
-                    title: format!("{} · {}    {}", t + 1, i + 1, p.title),
-                    session: p.session.id,
-                    term: p.session.term.clone(),
-                    scrolled: p.session.scrolled.clone(),
-                });
+        let mut collect = |workspace: &Self, window: String| {
+            for (t, tab) in workspace.tabs.iter().enumerate() {
+                for (i, p) in tab.panes.iter().enumerate() {
+                    let name = tab.name.as_deref().unwrap_or(&p.title);
+                    panes.push(SearchPane {
+                        title: format!("{}  ·  {}.{}  {}", window, t + 1, i + 1, name),
+                        session: p.session.id,
+                        term: p.session.term.clone(),
+                        scrolled: p.session.scrolled.clone(),
+                    });
+                }
             }
+        };
+        collect(self, tf!("本窗口", "Here"));
+        for (i, other) in cx
+            .windows()
+            .into_iter()
+            .filter(|h| *h != self.main_window)
+            .filter_map(|h| h.downcast::<Self>())
+            .filter_map(|h| h.read(cx).ok())
+            .enumerate()
+        {
+            collect(other, tf!("窗口 {}", "Window {}", i + 2));
         }
         // Only the current query owns a strong reference. Replacing it
         // cancels scans and invalidates results already waiting on the UI.
@@ -317,6 +335,42 @@ impl Workspace {
         cx.notify();
     }
 
+    fn reveal_search_target(
+        &mut self,
+        target: &SearchTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((tab, pane)) = self.session_position(target.session) else {
+            return false;
+        };
+        if self.operations.is_some()
+            || self.rename.is_some()
+            || self.file_overlay(cx)
+            || self.tool.is_some_and(|t| t != Tool::Global)
+        {
+            return false;
+        }
+        {
+            let session = &self.tabs[tab].panes[pane].session;
+            let mut term = session.term.lock();
+            let Some((a, b)) = target.positions(&term, session.scrolled.load(Ordering::Relaxed))
+            else {
+                return false;
+            };
+            let mut selection = Selection::new(SelectionType::Simple, a, Side::Left);
+            selection.update(b, Side::Right);
+            term.selection = Some(selection);
+            term.scroll_to_point(a);
+        }
+        self.show_files = false;
+        self.tabs[tab].active = pane;
+        self.maximized = false;
+        self.action(Action::Select(tab), w, cx);
+        w.activate_window();
+        true
+    }
+
     fn choose_hit(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.tool == Some(Tool::PasteEdit) {
             let text = self.tool_query.clone();
@@ -341,25 +395,23 @@ impl Workspace {
             return;
         }
         if let Some(target) = hit.target {
-            let Some((t, p)) = self.session_position(target.session) else {
+            // A tab can move or exit while results are visible. Resolve its
+            // stable session ID again rather than trusting the displayed index.
+            let found = self.reveal_search_target(&target, w, cx)
+                || cx
+                    .windows()
+                    .into_iter()
+                    .filter(|h| *h != self.main_window)
+                    .filter_map(|h| h.downcast::<Self>())
+                    .any(|other| {
+                        other
+                            .update(cx, |s, w, cx| s.reveal_search_target(&target, w, cx))
+                            .unwrap_or(false)
+                    });
+            if !found {
                 self.refresh_tool(cx);
                 cx.notify();
                 return;
-            };
-            self.commit_settings_field(cx);
-            self.active = t;
-            self.tabs[t].active = p;
-            self.maximized = false;
-            self.prefs.selected = self.tabs[t].profile;
-            self.prefs.apply(w);
-            let session = &self.tabs[t].panes[p].session;
-            let mut term = session.term.lock();
-            if let Some((a, b)) = target.positions(&term, session.scrolled.load(Ordering::Relaxed))
-            {
-                let mut sel = Selection::new(SelectionType::Simple, a, Side::Left);
-                sel.update(b, Side::Right);
-                term.selection = Some(sel);
-                term.scroll_to_point(a);
             }
         } else if let Some(p) = self.current() {
             match self.tool {
@@ -537,7 +589,7 @@ impl Workspace {
 
     pub(super) fn tool_view(&self, tool: Tool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let title = match tool {
-            Tool::Global => tr("全部终端"),
+            Tool::Global => tr("全局搜索"),
             Tool::History => tr("命令历史"),
             Tool::Dirs => tr("历史目录 (↵ 填入 cd 命令)"),
             Tool::Complete => tr("自动补全"),
@@ -771,6 +823,24 @@ impl Workspace {
                                 .when(i != self.tool_index, |d| {
                                     d.hover(|d| d.bg(theme::bg_hover()))
                                 })
+                                .when_some(hit.target.as_ref(), |d, target| {
+                                    let first_in_group = i == first
+                                        || self.hits[i - 1]
+                                            .target
+                                            .as_ref()
+                                            .is_none_or(|prev| prev.session != target.session);
+                                    d.child(
+                                        div()
+                                            .w(px(200.))
+                                            .flex_none()
+                                            .text_size(px(11.))
+                                            .truncate()
+                                            .text_color(theme::text_secondary())
+                                            .when(first_in_group, |d| {
+                                                d.child(target.group.clone())
+                                            }),
+                                    )
+                                })
                                 .child(div().flex_1().min_w_0().truncate().child(hit.label.clone()))
                                 .when(tool == Tool::PasteHistory, |d| {
                                     let val = hit.value.clone().unwrap_or_default();
@@ -841,6 +911,8 @@ mod tests {
         );
         assert_eq!(hits.len(), 1);
         let target = hits[0].target.as_ref().unwrap();
+        assert_eq!(target.group, "1 · 1");
+        assert!(hits[0].label.contains("needle"));
         assert_eq!(target.end.line.0 - target.start.line.0, 1);
         let (start, _) = target
             .positions(&pane.term.lock(), target.scroll + 2)

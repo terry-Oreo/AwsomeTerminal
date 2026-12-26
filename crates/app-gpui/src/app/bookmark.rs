@@ -97,7 +97,6 @@ impl MySftpApp {
         ssh: Option<&SshConfigHost>,
         cx: &mut Context<Self>,
     ) {
-        self.selected_bookmark = None;
         self.pending_delete = None;
         let source = if let Some(bm) = editing {
             bm.clone()
@@ -234,7 +233,14 @@ impl MySftpApp {
                     self.groups.filter =
                         group.map_or(groups::Filter::Ungrouped, groups::Filter::Group);
                 }
+                if !bookmark_list::profile_matches(
+                    &p,
+                    &self.bookmark_filter.read(cx).value().trim().to_lowercase(),
+                ) {
+                    self.bookmark_filter.update(cx, |input, cx| input.clear(cx));
+                }
                 self.reload_bookmarks();
+                self.selected_bookmark = Some(BookmarkTarget::Saved(p.id));
                 cx.emit(BookmarksChanged);
                 if self.bookmark_category != BookmarkCategory::All {
                     self.bookmark_category = if p.protocol.is_ftp() {
@@ -971,6 +977,8 @@ impl MySftpApp {
         let action = |key: &str, icon: Icon, tip: &'static str, color| {
             div()
                 .id(SharedString::from(format!("{key}-{id}")))
+                .role(gpui::Role::Button)
+                .aria_label(tip)
                 .group("bookmark-action")
                 .flex_none()
                 .size(px(28.))
@@ -988,45 +996,39 @@ impl MySftpApp {
                 )
         };
         let launch = Arc::clone(&bm);
-        row.child(
+        row.child(bind_press(
             action(
                 "connect-bm",
                 Icon::Connect,
                 tr("连接"),
                 theme::accent_cyan(),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |app, e: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if e.click_count == 1 && app.pending_delete.take().is_none() {
-                        app.connect_profile((*launch).clone(), cx);
-                    }
-                    cx.notify();
-                }),
             ),
-        )
-        .child(
-            action("edit-bm", Icon::Edit, tr("编辑书签"), theme::accent_cyan()).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |app, _, w, cx| {
-                    cx.stop_propagation();
-                    app.open_bookmark_modal(w, bm.protocol, Some(&bm), None, cx);
-                }),
-            ),
-        )
-        .child(
-            action("del-bm", Icon::Trash, tr("删除书签"), theme::accent_red()).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |app, _, w, cx| {
-                    cx.stop_propagation();
+            cx.listener(move |app, e: &MouseDownEvent, w, cx| {
+                cx.stop_propagation();
+                if e.click_count <= 1 && app.pending_delete.take().is_none() {
                     w.focus(&app.focus_handle, cx);
-                    app.selected_bookmark = None;
-                    app.pending_delete = Some(id);
-                    cx.notify();
-                }),
-            ),
-        )
+                    app.connect_profile((*launch).clone(), cx);
+                }
+                cx.notify();
+            }),
+        ))
+        .child(bind_press(
+            action("edit-bm", Icon::Edit, tr("编辑书签"), theme::accent_cyan()),
+            cx.listener(move |app, _, w, cx| {
+                cx.stop_propagation();
+                app.open_bookmark_modal(w, bm.protocol, Some(&bm), None, cx);
+            }),
+        ))
+        .child(bind_press(
+            action("del-bm", Icon::Trash, tr("删除书签"), theme::accent_red()),
+            cx.listener(move |app, _, w, cx| {
+                cx.stop_propagation();
+                w.focus(&app.focus_handle, cx);
+                app.selected_bookmark = None;
+                app.pending_delete = Some(id);
+                cx.notify();
+            }),
+        ))
     }
 }
 

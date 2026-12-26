@@ -2,7 +2,7 @@
 use super::*;
 use status::Probe;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     process::Stdio,
     sync::OnceLock,
     time::{Duration, Instant},
@@ -14,16 +14,19 @@ const PROBE: &str = include_str!("probe.sh");
 const PERIOD: Duration = Duration::from_secs(3);
 const POINTS: usize = 40;
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum Target {
     Local,
-    Ssh(Uuid, String),
+    Ssh { session: Uuid, remote: Uuid },
 }
 
 impl Pane {
     fn target(&self) -> Target {
         match self.active_remote() {
-            Some(r) => Target::Ssh(self.session.id, r.host.clone()),
+            Some(r) => Target::Ssh {
+                session: self.session.id,
+                remote: r.id,
+            },
             None => Target::Local,
         }
     }
@@ -187,8 +190,8 @@ async fn collect(target: &Target, probe: Probe) -> Option<Reading> {
             }
             cmd
         }
-        Target::Ssh(id, _) => {
-            let socket = host::socket(*id).ok()?.with_extension("ssh");
+        Target::Ssh { session, .. } => {
+            let socket = host::socket(*session).ok()?.with_extension("ssh");
             if !socket.exists() {
                 return None;
             }
@@ -250,13 +253,13 @@ struct Series {
     last: Option<Sample>,
     disk: Option<Disk>,
     values: VecDeque<[f64; 5]>,
-    pending: bool,
+    pending: Option<u64>,
     failed: bool,
 }
 
 impl Series {
     fn update(&mut self, reading: Option<Reading>) {
-        self.pending = false;
+        self.pending = None;
         self.failed = reading.is_none();
         let (reading, disk) = match reading {
             Some(Reading::Full(sample)) => (Some(sample), sample.disk),
@@ -278,8 +281,73 @@ impl Series {
 
 #[derive(Default)]
 pub(super) struct Monitor {
+    details: bool,
     machines: HashMap<(Target, Probe), Series>,
+    next_request: u64,
     runtime: OnceLock<std::io::Result<tokio::runtime::Runtime>>,
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    target: Target,
+    probe: Probe,
+    id: u64,
+}
+
+impl Monitor {
+    fn begin(
+        &mut self,
+        visible: Option<Target>,
+        probe: Option<Probe>,
+        live: &HashSet<Target>,
+    ) -> Option<Request> {
+        // Inactive tabs retain their last values, graphs and rate baselines.
+        // Only the visible machine should initiate another SSH command.
+        self.machines
+            .retain(|(target, mode), _| Some(*mode) == probe && live.contains(target));
+        if visible.is_none() || probe.is_none() {
+            self.details = false;
+        }
+        let target = visible?;
+        let probe = probe?;
+        let series = self.machines.entry((target, probe)).or_default();
+        if series.pending.is_some() {
+            return None;
+        }
+        let id = self.next_request;
+        self.next_request += 1;
+        series.pending = Some(id);
+        Some(Request { target, probe, id })
+    }
+
+    fn finish(&mut self, request: Request, reading: Option<Reading>) -> bool {
+        // A probe or session can be removed and re-created before a slow
+        // background request finishes. Never overwrite that new series.
+        let Some(series) = self.machines.get_mut(&(request.target, request.probe)) else {
+            return false;
+        };
+        if series.pending != Some(request.id) {
+            return false;
+        }
+        series.update(reading);
+        true
+    }
+}
+
+struct Metric {
+    item: status::Item,
+    title: &'static str,
+    label: &'static str,
+    channel: Option<usize>,
+    rate: Option<f64>,
+    percent: bool,
+    color: gpui::Rgba,
+    value: String,
+    detail: String,
+}
+
+fn toggles_values(key: &gpui::Keystroke) -> bool {
+    !key.modifiers.modified() && matches!(key.key.as_str(), "enter" | "space")
 }
 
 struct Plan {
@@ -297,6 +365,7 @@ fn layout(opts: &status::Status, width: Pixels, priority: bool) -> Plan {
             + if opts.shows(Item::Path) { 115. } else { 0. }
     };
     let mut budget = (width - px(reserve)).max(px(90.));
+    let total = opts.metrics().count();
     let mut count = 0;
     for item in opts.metrics() {
         let cost = match item {
@@ -305,16 +374,18 @@ fn layout(opts: &status::Status, width: Pixels, priority: bool) -> Plan {
             Item::Download | Item::Upload => 105.,
             _ => 79.,
         };
-        if budget < px(cost) {
+        // Keep the +N button visible when any enabled reading is hidden.
+        let more = if count + 1 < total { 32. } else { 0. };
+        if budget < px(cost + more) {
             break;
         }
         budget -= px(cost);
         count += 1;
     }
-    let graphics = if count < opts.metrics().count() {
+    let graphics = if opts.style == status::Style::Plain || count < total {
         0
     } else {
-        (f32::from(budget) / 40.) as usize
+        ((f32::from(budget) / 40.) as usize).min(count)
     };
     Plan { count, graphics }
 }
@@ -326,80 +397,87 @@ impl Workspace {
                 if this.update(cx, |s, cx| s.poll_machines(cx)).is_err() {
                     break;
                 }
-                cx.background_executor().timer(PERIOD).await;
+                // Check the local queue more often than the remote resource probe.
+                for step in 0..3 {
+                    cx.background_executor().timer(PERIOD / 3).await;
+                    if step < 2
+                        && this
+                            .update(cx, |s, cx| s.refresh_transfer_count(cx))
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
             }
         })
         .detach();
     }
 
     pub(super) fn poll_machines(&mut self, cx: &mut Context<Self>) {
+        self.refresh_transfer_count(cx);
         let visible = self
             .current()
             .filter(|p| !self.show_files && !p.exited)
-            .zip(self.prefs.status.probe())
-            .map(|(p, probe)| (p.target(), probe));
-        self.monitor
-            .machines
-            .retain(|target, _| Some(target) == visible.as_ref());
-        if let Some(target) = visible {
-            let series = self.monitor.machines.entry(target.clone()).or_default();
-            if std::mem::replace(&mut series.pending, true) {
-                return;
+            .map(Pane::target);
+        let mut live = HashSet::new();
+        for pane in self
+            .tabs
+            .iter()
+            .flat_map(|tab| &tab.panes)
+            .filter(|p| !p.exited)
+        {
+            live.insert(pane.target());
+            // A shell running an interactive ssh command can return to the Mac.
+            if pane.inferred_remote.is_some() {
+                live.insert(Target::Local);
             }
-            let Ok(runtime) = self.monitor.runtime.get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .enable_all()
-                    .build()
-            }) else {
-                series.update(None);
-                cx.notify();
-                return;
-            };
-            let task = runtime.spawn(sample(target.0.clone(), target.1));
-            cx.spawn(async move |this, cx| {
-                let data = task.await.ok().flatten();
-                let _ = this.update(cx, |s, cx| {
-                    if let Some(series) = s.monitor.machines.get_mut(&target) {
-                        series.update(data);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
         }
+        let Some(request) = self
+            .monitor
+            .begin(visible, self.prefs.status.probe(), &live)
+        else {
+            return;
+        };
+        let Ok(runtime) = self.monitor.runtime.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+        }) else {
+            self.monitor.finish(request, None);
+            cx.notify();
+            return;
+        };
+        let task = runtime.spawn(sample(request.target, request.probe));
+        cx.spawn(async move |this, cx| {
+            let data = task.await.ok().flatten();
+            let _ = this.update(cx, |s, cx| {
+                if s.monitor.finish(request, data)
+                    && !s.show_files
+                    && s.current().is_some_and(|p| p.target() == request.target)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
-    pub(super) fn charts(&self, pane: &Pane, width: Pixels) -> gpui::Div {
-        use status::{Capacity, Item, Style};
-        let options = &self.prefs.status;
-        let series = options
+    fn series(&self, pane: &Pane) -> Option<&Series> {
+        self.prefs
+            .status
             .probe()
-            .and_then(|probe| self.monitor.machines.get(&(pane.target(), probe)));
+            .and_then(|probe| self.monitor.machines.get(&(pane.target(), probe)))
+    }
+
+    fn metrics(&self, pane: &Pane) -> impl Iterator<Item = Metric> + '_ {
+        use status::{Capacity, Item};
+        let options = &self.prefs.status;
+        let series = self.series(pane);
         let last = series.and_then(|s| s.last);
         let disk = series.and_then(|s| s.disk);
         let values = series.and_then(|s| s.values.back());
-        let mut bar = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(if options.compact || width < px(980.) {
-                9.
-            } else {
-                14.
-            }))
-            .pl(px(10.))
-            .border_l_1()
-            .border_color(theme::border())
-            .text_size(px(12.))
-            .text_color(theme::text_secondary());
-        let plan = layout(
-            options,
-            width,
-            self.search.is_some() || self.error.is_some(),
-        );
-        let mut overflow = Vec::new();
-        for (index, item) in options.metrics().enumerate() {
+        options.metrics().filter_map(move |item| {
             let (title, hint, channel) = match item {
                 Item::Cpu => ("CPU", tr("处理器使用率"), Some(0)),
                 Item::Memory => ("RAM", tr("内存使用率"), Some(1)),
@@ -407,7 +485,7 @@ impl Workspace {
                 Item::Download => ("↓", tr("网络接收速率"), Some(3)),
                 Item::Upload => ("↑", tr("网络发送速率"), Some(4)),
                 Item::Disk => ("", tr("系统盘容量未知"), None),
-                _ => continue,
+                _ => return None,
             };
             let rate = match item {
                 Item::Disk => disk.map(Disk::percentage),
@@ -420,6 +498,7 @@ impl Workspace {
                 (Item::Disk, Some(v)) if v >= 95. => theme::accent_red(),
                 (Item::Disk, Some(v)) if v >= 85. => theme::accent_amber(),
                 (Item::Disk, _) => theme::text_secondary(),
+                (Item::Memory | Item::Upload, _) => theme::accent_green(),
                 _ => theme::accent_cyan(),
             };
             let value = match rate {
@@ -449,13 +528,253 @@ impl Workspace {
             } else {
                 format!("{hint}  ·  {value}")
             };
+            Some(Metric {
+                item,
+                label: hint,
+                title,
+                channel,
+                rate,
+                percent,
+                color,
+                value,
+                detail,
+            })
+        })
+    }
+
+    pub(super) fn toggle_resource_details(&mut self, cx: &mut Context<Self>) {
+        self.monitor.details = !self.monitor.details
+            && !self.show_files
+            && self.current().is_some_and(|p| !p.exited)
+            && self.prefs.status.probe().is_some();
+        cx.notify();
+    }
+
+    fn toggle_resource_values(&mut self, cx: &mut Context<Self>) {
+        self.prefs.status.expanded = !self.prefs.status.expanded;
+        self.monitor.details = false;
+        self.save(cx, None);
+        cx.notify();
+    }
+
+    pub(super) fn resource_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.monitor.details {
+            return false;
+        }
+        let visible = !self.show_files
+            && self.current().is_some_and(|p| !p.exited)
+            && self.prefs.status.probe().is_some();
+        if visible && toggles_values(&event.keystroke) {
+            if !event.is_held {
+                self.toggle_resource_values(cx);
+            }
+        } else {
+            self.monitor.details = false;
+            cx.notify();
+            if !visible || event.keystroke.key != "escape" {
+                return false;
+            }
+        }
+        cx.stop_propagation();
+        w.prevent_default();
+        true
+    }
+
+    pub(super) fn resource_details(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let opts = &self.prefs.status;
+        if !self.monitor.details || self.show_files || opts.probe().is_none() {
+            return None;
+        }
+        let pane = self.current().filter(|p| !p.exited)?;
+        let host = pane.active_remote().map_or(tr("本地"), |r| r.host.as_str());
+        let title = tf!("资源详情 · {host}", "Resources · {host}");
+        let action = if opts.expanded {
+            tf!("收起状态栏读数", "Hide Values in Status Bar")
+        } else {
+            tf!("在状态栏显示读数", "Show Values in Status Bar")
+        };
+        let right = if self.prefs.ssh_sidebar_right && self.ssh_sidebar.is_some() {
+            sidebar::WIDTH
+        } else {
+            0.
+        };
+        Some(
+            div()
+                .id("resource-details")
+                .absolute()
+                .occlude()
+                .role(gpui::Role::Group)
+                .aria_label(title.clone())
+                .bottom(px(opts.height() + 6.))
+                .right(px(right + 10.))
+                .w(px(284.))
+                .flex()
+                .flex_col()
+                .p(px(8.))
+                .bg(theme::bg_surface())
+                .rounded(px(12.))
+                .shadow_md()
+                .border_1()
+                .border_color(theme::border())
+                .text_size(px(13.))
+                .on_mouse_down_out(cx.listener(|s, event: &gpui::MouseDownEvent, w, cx| {
+                    // Footer controls can toggle this same popover on click.
+                    if event.position.y < w.viewport_size().height - px(s.prefs.status.height()) {
+                        s.monitor.details = false;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .pl(px(6.))
+                        .pb(px(4.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            crate::icons::popup_close("close-resources")
+                                .role(gpui::Role::Button)
+                                .aria_label(tr("关闭"))
+                                .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_details(cx))),
+                        ),
+                )
+                .children(self.metrics(pane).map(|metric| {
+                    let label = if metric.item == status::Item::Disk {
+                        tf!("系统盘", "System Disk")
+                    } else {
+                        metric.label.to_owned()
+                    };
+                    div()
+                        .id(("detail-item", metric.item as usize))
+                        .role(gpui::Role::Label)
+                        .aria_label(metric.detail.clone())
+                        .tooltip(tabs::hint(metric.detail))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(6.))
+                        .h(px(23.))
+                        .child(div().text_color(theme::text_secondary()).child(label))
+                        .child(
+                            div()
+                                .font_family(theme::mono_font())
+                                .text_size(px(12.))
+                                .child(metric.value),
+                        )
+                }))
+                .child(
+                    div()
+                        .id("status-toggle-values")
+                        .role(gpui::Role::Button)
+                        .aria_label(action.clone())
+                        .aria_description(tf!("按回车键切换", "Press Return to toggle"))
+                        .mt(px(6.))
+                        .h(px(28.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(6.))
+                        .text_color(theme::accent_cyan())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::bg_selected()))
+                        .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_values(cx)))
+                        .child(action)
+                        .child(div().text_color(theme::text_secondary()).child("↩")),
+                ),
+        )
+    }
+
+    pub(super) fn charts(&self, pane: &Pane, width: Pixels, cx: &mut Context<Self>) -> gpui::Div {
+        use status::{Item, Style};
+        let options = &self.prefs.status;
+        if !options.expanded {
+            let label = tf!("资源详情", "Resource Details");
+            return div().flex_none().child(
+                div()
+                    .id("status-resources")
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .aria_expanded(self.monitor.details)
+                    .tooltip(tabs::hint(label))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_details(cx)))
+                    .w(px(28.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .text_color(theme::text_secondary())
+                    .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                    .when(self.monitor.details, |d| {
+                        d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
+                    })
+                    .child(Icon::Activity.view(16.)),
+            );
+        }
+        let series = self.series(pane);
+        let mut bar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(if options.compact || width < px(980.) {
+                9.
+            } else {
+                14.
+            }))
+            .text_size(px(12.))
+            .text_color(theme::text_secondary());
+        let plan = layout(
+            options,
+            width,
+            self.error.is_some() || self.maximized || pane.shell.busy,
+        );
+        let mut overflow = Vec::new();
+        for (
+            index,
+            Metric {
+                item,
+                title,
+                channel,
+                rate,
+                percent,
+                color,
+                value,
+                detail,
+                ..
+            },
+        ) in self.metrics(pane).enumerate()
+        {
             if index >= plan.count {
                 overflow.push(detail);
                 continue;
             }
             let mut cell = div()
                 .id(("status-metric", item as usize))
+                .role(gpui::Role::Button)
+                .aria_label(detail.clone())
+                .aria_expanded(self.monitor.details)
                 .tooltip(tabs::hint(detail))
+                .cursor_pointer()
+                .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_details(cx)))
+                .h(px(21.))
                 .flex()
                 .items_center()
                 .gap(px(4.))
@@ -504,9 +823,20 @@ impl Workspace {
             bar = bar.child(
                 div()
                     .id("status-more")
+                    .role(gpui::Role::Button)
+                    .aria_label(tf!(
+                        "资源详情，还有 {} 项",
+                        "Resources, {} more",
+                        overflow.len()
+                    ))
+                    .aria_expanded(self.monitor.details)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_details(cx)))
+                    .h(px(21.))
+                    .flex()
+                    .items_center()
                     .rounded(px(4.))
                     .px(px(4.))
-                    .bg(theme::bg_surface())
                     .hover(|d| d.bg(theme::bg_selected()))
                     .tooltip(tabs::hint(overflow.join("\n")))
                     .text_color(theme::text_secondary())
@@ -520,17 +850,113 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_tabs_and_files_retains_values_and_rate_baselines() {
+        let mut monitor = Monitor::default();
+        let local = Target::Local;
+        let ssh = Target::Ssh {
+            session: Uuid::new_v4(),
+            remote: Uuid::new_v4(),
+        };
+        let live = HashSet::from([local, ssh]);
+        let mode = Some(Probe::All);
+        let first = Sample::parse("oreo 20 100 50 100 0 0 200 400 100 20").unwrap();
+        let mut next = Sample::parse("oreo 25 120 75 100 2 8 400 800 100 30").unwrap();
+        next.at = first.at + Duration::from_secs(2);
+        for data in [first, next] {
+            let request = monitor.begin(Some(local), mode, &live).unwrap();
+            assert!(monitor.finish(request, Some(Reading::Full(data))));
+        }
+        assert_eq!(monitor.machines.len(), 1);
+        let remote = monitor.begin(Some(ssh), mode, &live).unwrap();
+        assert!(monitor.begin(None, mode, &live).is_none());
+        assert!(monitor.begin(Some(ssh), mode, &live).is_none());
+        let returning = monitor.begin(Some(local), mode, &live).unwrap();
+        assert!(monitor.finish(remote, Some(Reading::Full(first))));
+        let cached = &monitor.machines[&(local, Probe::All)];
+        assert_eq!(cached.disk.unwrap().available, 30);
+        assert_eq!(
+            cached.values.back().copied(),
+            Some([25., 75., 25., 100., 200.])
+        );
+        let mut latest = next;
+        latest.at += PERIOD;
+        assert!(monitor.finish(returning, Some(Reading::Full(latest))));
+        let request = monitor.begin(Some(ssh), mode, &live).unwrap();
+        assert_eq!(
+            monitor.machines[&(ssh, Probe::All)].disk.unwrap().available,
+            20
+        );
+        assert!(monitor.finish(request, None));
+        assert_eq!(monitor.machines[&(local, Probe::All)].values.len(), 2);
+    }
+
+    #[test]
+    fn closed_sessions_and_replaced_probes_ignore_late_results() {
+        let mut monitor = Monitor::default();
+        let remote = Uuid::new_v4();
+        let ssh = || Target::Ssh {
+            session: Uuid::new_v4(),
+            remote,
+        };
+        let (a, b) = (ssh(), ssh());
+        let live = HashSet::from([a, b]);
+        let mode = Some(Probe::All);
+        let closed = monitor.begin(Some(a), mode, &live).unwrap();
+        let previous = monitor.begin(Some(b), mode, &live).unwrap();
+        assert_eq!(monitor.machines.len(), 2);
+        let live = HashSet::from([b]);
+        assert!(monitor.begin(Some(b), mode, &live).is_none());
+        assert_eq!(monitor.machines.len(), 1);
+        assert!(!monitor.finish(closed, None));
+        let disk = monitor.begin(Some(b), Some(Probe::Disk), &live).unwrap();
+        let current = monitor.begin(Some(b), mode, &live).unwrap();
+        assert!(!monitor.finish(previous, None));
+        assert!(!monitor.finish(disk, None));
+        assert!(monitor.finish(current, None));
+        assert!(monitor.begin(Some(b), None, &live).is_none());
+        assert!(monitor.machines.is_empty());
+    }
+
+    #[test]
+    fn only_unmodified_actions_toggle_resource_values() {
+        for key in ["enter", "space"] {
+            assert!(toggles_values(&gpui::Keystroke::parse(key).unwrap()));
+        }
+        for key in ["escape", "ctrl-space", "cmd-enter", "e"] {
+            assert!(!toggles_values(&gpui::Keystroke::parse(key).unwrap()));
+        }
+    }
+
     #[test]
     fn footer_reflows_for_sidebar_and_search() {
         let mut opts = status::Status::default();
+        opts.expanded = true;
         assert_eq!(layout(&opts, px(960. - sidebar::WIDTH), false).count, 3);
         assert_eq!(layout(&opts, px(1280.), false).count, 6);
         assert_eq!(layout(&opts, px(710.), true).graphics, 0);
         opts.disk = status::Capacity::Both;
-        assert_eq!(layout(&opts, px(708.), false).count, 3);
+        // The wider disk readout must also leave room for the +N button.
+        assert_eq!(layout(&opts, px(708.), false).count, 2);
+        assert_eq!(layout(&opts, px(740.), false).count, 3);
         opts.toggle(status::Item::Cpu);
         opts.toggle(status::Item::Memory);
         assert!(layout(&opts, px(690.), false).count >= 1);
+    }
+
+    #[test]
+    fn graphics_disappear_before_values_and_plain_never_plots() {
+        let mut opts = status::Status::default();
+        opts.expanded = true;
+        let full = layout(&opts, px(1280.), false);
+        assert_eq!(full.graphics, full.count);
+        let values = layout(&opts, px(910.), false);
+        assert_eq!((values.count, values.graphics), (6, 0));
+        let narrow = layout(&opts, px(645.), false);
+        assert_eq!((narrow.count, narrow.graphics), (3, 0));
+        opts.style = status::Style::Plain;
+        assert_eq!(layout(&opts, px(1280.), false).graphics, 0);
     }
 
     #[test]
@@ -595,9 +1021,12 @@ mod tests {
 
     #[tokio::test]
     async fn missing_remote_socket_does_not_sample_local_disk() {
-        let target = Target::Ssh(Uuid::new_v4(), "fixture".into());
+        let target = Target::Ssh {
+            session: Uuid::new_v4(),
+            remote: Uuid::new_v4(),
+        };
         for probe in [Probe::All, Probe::Disk, Probe::Counters] {
-            assert!(sample(target.clone(), probe).await.is_none());
+            assert!(sample(target, probe).await.is_none());
         }
     }
 

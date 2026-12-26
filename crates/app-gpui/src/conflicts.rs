@@ -1,9 +1,12 @@
 //! One decision scope per user action, including all files in a directory.
-use crate::i18n::tr;
+use crate::theme;
 use core_proto::{ConflictContext, ConflictResolution as Decision};
-use gpui::{AnyWindowHandle, AsyncApp, PromptButton, PromptLevel};
+use gpui::{AnyWindowHandle, AsyncApp};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::Cell;
+use std::ffi::{CString, c_char, c_void};
 use std::future::Future;
+use tokio::sync::oneshot;
 
 tokio::task_local! {
     static BATCH: (bool, Cell<Option<Decision>>);
@@ -23,25 +26,80 @@ pub fn remember(choice: Decision) {
     BATCH.with(|(_, previous)| previous.set(Some(choice)));
 }
 
-fn describe(size: Option<u64>, time: Option<i64>) -> String {
+fn describe(size: Option<u64>, time: Option<i64>, exact: bool) -> String {
     let time = time
         .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
         .map(|t| t.with_timezone(&chrono::Local).format("%F %T").to_string())
         .unwrap_or_else(|| "—".into());
-    format!(
-        "{} B   {time}",
-        size.map(|s| s.to_string()).unwrap_or_else(|| "—".into())
-    )
+    let size = match size {
+        Some(n) if exact => format!("{n} B"),
+        Some(n) => theme::format_bytes(n),
+        None => "—".into(),
+    };
+    format!("{size}    {time}")
 }
 
-fn choice(index: usize) -> Decision {
+fn comparison(host: &str, upload: bool, ctx: &ConflictContext) -> [[String; 3]; 2] {
+    let local = tf!("本机", "Local");
+    let remote = tf!("远端 · {host}", "Remote · {host}");
+    // Rounded sizes must never conceal a difference between conflicting files.
+    let exact = ctx.local_size != ctx.remote_size
+        && ctx.local_size.map(theme::format_bytes) == ctx.remote_size.map(theme::format_bytes);
+    let mut endpoints = [
+        [
+            local,
+            ctx.local_path.display().to_string(),
+            describe(ctx.local_size, ctx.local_mtime, exact),
+        ],
+        [
+            remote,
+            ctx.remote_path.to_string(),
+            describe(ctx.remote_size, ctx.remote_mtime, exact),
+        ],
+    ];
+    if !upload {
+        endpoints.swap(0, 1);
+    }
+    endpoints[0][0] = tf!("来源 · {}", "From · {}", endpoints[0][0]);
+    endpoints[1][0] = tf!("目标 · {}", "To · {}", endpoints[1][0]);
+    endpoints
+}
+
+fn choice(index: isize) -> Decision {
     match index {
-        1 => Decision::Skip,
-        2 => Decision::Rename,
+        1 => Decision::Rename,
+        2 => Decision::Skip,
         3 => Decision::Resume,
         4 => Decision::Overwrite,
         _ => Decision::Cancel,
     }
+}
+
+type Reply = oneshot::Sender<(Decision, bool)>;
+
+unsafe extern "C" {
+    fn oreo_conflict_sheet(
+        view: *mut c_void,
+        reply: *mut c_void,
+        prompt: *const *const c_char,
+        source: *const *const c_char,
+        target: *const *const c_char,
+        actions: *const *const c_char,
+    );
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn oreo_conflict_reply(raw: *mut Reply, button: isize, apply: bool) {
+    // OreoConflictReply owns this sender and consumes it exactly once.
+    let reply = unsafe { Box::from_raw(raw) };
+    let decision = choice(button);
+    let _ = reply.send((decision, apply && decision != Decision::Cancel));
+}
+
+fn strings<const N: usize>(values: [String; N]) -> [CString; N] {
+    values.map(|s| {
+        CString::new(s.replace(char::is_control, "�")).expect("control characters removed")
+    })
 }
 
 pub async fn ask(
@@ -51,56 +109,97 @@ pub async fn ask(
     ctx: ConflictContext,
     cx: &mut AsyncApp,
 ) -> (Decision, bool) {
-    let local = ctx.local_path.display();
-    let remote = ctx.remote_path;
-    let a = describe(ctx.local_size, ctx.local_mtime);
-    let b = describe(ctx.remote_size, ctx.remote_mtime);
-    let detail = tf!(
-        "本地  {local}\n{a}\n远端  {host}  {remote}\n{b}\n续传无法匹配时会重新传输并覆盖目标。",
-        "Local  {local}\n{a}\nRemote  {host}  {remote}\n{b}\nResume replaces the destination if a full transfer is needed."
-    );
-    let title = if upload {
-        tf!("上传目标已存在", "Upload destination exists")
-    } else {
-        tf!("下载目标已存在", "Download destination exists")
+    let prompt = strings([
+        if upload {
+            tf!(
+                "上传目录中已有同名文件",
+                "A file with this name exists on the server"
+            )
+        } else {
+            tf!(
+                "下载目录中已有同名文件",
+                "A file with this name exists in the download folder"
+            )
+        },
+        tf!(
+            "无法续传时将从头传输并覆盖目标文件。",
+            "If resuming is not possible, the transfer starts over and replaces the destination file."
+        ),
+        tf!(
+            "应用到本批剩余冲突",
+            "Apply to remaining conflicts in this batch"
+        ),
+    ]);
+    let [source, target] = comparison(host, upload, &ctx).map(strings);
+    let actions = strings([
+        tf!("保留两份", "Keep Both"),
+        tf!("跳过", "Skip"),
+        tf!("续传", "Resume"),
+        tf!("覆盖", "Replace"),
+        tf!("取消", "Cancel"),
+    ]);
+    let (reply, answer) = oneshot::channel();
+    let Ok(true) = window.update(cx, |_, w, _| {
+        let Ok(handle) = HasWindowHandle::window_handle(w) else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return false;
+        };
+        // AppKit copies all UTF-8 strings before returning. Only the reply is
+        // transferred to the sheet, which can outlive its originating file tab.
+        unsafe {
+            oreo_conflict_sheet(
+                handle.ns_view.as_ptr(),
+                Box::into_raw(Box::new(reply)).cast(),
+                prompt.each_ref().map(|s| s.as_ptr()).as_ptr(),
+                source.each_ref().map(|s| s.as_ptr()).as_ptr(),
+                target.each_ref().map(|s| s.as_ptr()).as_ptr(),
+                actions.each_ref().map(|s| s.as_ptr()).as_ptr(),
+            )
+        }
+        true
+    }) else {
+        return (Decision::Cancel, false);
     };
-    let mut all = false;
-    loop {
-        let mut buttons = vec![
-            PromptButton::cancel(tr("取消")),
-            PromptButton::new(tf!("跳过", "Skip")),
-            PromptButton::new(tf!("保留两份", "Keep Both")),
-            PromptButton::new(tf!("续传", "Resume")),
-            PromptButton::new(tf!("覆盖", "Overwrite")),
-        ];
-        if !all {
-            buttons.push(PromptButton::new(tf!(
-                "为本批剩余冲突选择操作…",
-                "Choose for all remaining conflicts…"
-            )));
-        }
-        let message = if all {
-            tf!("对本批所有剩余冲突执行", "Apply to all remaining conflicts")
-        } else {
-            title.clone()
-        };
-        let Ok(answer) = window.update(cx, |_, w, cx| {
-            w.prompt(PromptLevel::Warning, &message, Some(&detail), &buttons, cx)
-        }) else {
-            return (Decision::Cancel, false);
-        };
-        let index = answer.await.unwrap_or(0);
-        if index == 5 && !all {
-            all = true;
-        } else {
-            return (choice(index), all);
-        }
-    }
+    answer.await.unwrap_or((Decision::Cancel, false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sheet_defaults_to_non_destructive_action_and_orders_by_direction() {
+        assert_eq!(choice(1), Decision::Rename);
+        assert_eq!(choice(2), Decision::Skip);
+        assert_eq!(choice(3), Decision::Resume);
+        assert_eq!(choice(4), Decision::Overwrite);
+        assert_eq!(choice(5), Decision::Cancel);
+        assert_eq!(choice(-999), Decision::Cancel);
+        let mut ctx = ConflictContext {
+            local_path: "/local/atlas".into(),
+            remote_path: core_model::RemotePath::new("/remote/atlas"),
+            local_size: None,
+            remote_size: Some(4096),
+            local_mtime: None,
+            remote_mtime: Some(0),
+        };
+        for upload in [true, false] {
+            let rows = comparison("dev-01", upload, &ctx);
+            let local = &rows[usize::from(!upload)];
+            let remote = &rows[usize::from(upload)];
+            assert_eq!(local[1], "/local/atlas");
+            assert_eq!(local[2], "—    —");
+            assert!(remote[0].contains("dev-01"));
+            assert_eq!(remote[1], "/remote/atlas");
+            assert!(remote[2].contains("4.0 KiB"));
+        }
+        ctx.local_size = Some(4097);
+        let rows = comparison("dev-01", true, &ctx);
+        assert!(rows[0][2].starts_with("4097 B"));
+        assert!(rows[1][2].starts_with("4096 B"));
+    }
 
     #[tokio::test]
     async fn decisions_are_local_to_a_batch_and_fail_closed() {

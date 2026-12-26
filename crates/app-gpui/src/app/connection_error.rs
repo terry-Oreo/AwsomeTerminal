@@ -146,11 +146,18 @@ impl S3Failure {
                             .flex()
                             .items_center()
                             .gap(px(8.))
+                            .flex_wrap()
+                            .child(action_btn(
+                                "retry-s3",
+                                tf!("重试", "Retry"),
+                                theme::accent_cyan(),
+                                cx.listener(|app, _, w, cx| app.retry_failed(w, cx)),
+                            ))
                             .when(stored, |d| {
                                 d.child(action_btn(
                                     "edit-failed-s3",
                                     tr("编辑书签"),
-                                    theme::accent_cyan(),
+                                    theme::bg_active(),
                                     cx.listener(move |app, _, w, cx| {
                                         app.bookmark_category = BookmarkCategory::S3;
                                         app.toggle_bookmarks(cx);
@@ -172,17 +179,17 @@ impl S3Failure {
                                 "empty-open-bookmarks",
                                 tr("打开书签"),
                                 cx.listener(|app, _, w, cx| {
-                                    w.focus(&app.focus_handle, cx);
-                                    app.toggle_bookmarks(cx);
+                                    app.command(FileCommand::Bookmarks, w, cx);
                                 }),
                             ))
                             .child(small_btn(
                                 "back-address",
                                 tr("修改地址"),
                                 cx.listener(|app, _, w, cx| {
-                                    app.s3_failure = None;
-                                    w.focus(&app.quick_connect_input.focus_handle(cx), cx);
-                                    cx.notify();
+                                    app.set_status("", false, cx);
+                                    app.quick_connect_input.update(cx, |input, cx| {
+                                        input.focus_and_select(None, w, cx)
+                                    });
                                 }),
                             )),
                     ),
@@ -213,5 +220,161 @@ mod tests {
         );
         assert!(advice(&CoreError::Disconnected("offline".into())).contains("HTTPS"));
         assert!(advice(&CoreError::AuthFailed("SignatureDoesNotMatch".into())).contains("签名"));
+    }
+}
+
+// Reconnect only. A failed upload is deliberately never replayed here.
+pub(super) enum Retry {
+    Profile(Box<SftpProfile>, String),
+    Typed(Option<String>),
+    External(String, Option<PathBuf>, RemotePath),
+    Directory(RemotePath),
+}
+
+impl MySftpApp {
+    pub(super) fn invalid_address(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_status(message, true, cx);
+        self.retry = Some(Retry::Typed(None));
+    }
+
+    pub(super) fn retry_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connecting || self.has_overlay() {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        match self.retry.take() {
+            Some(Retry::Profile(profile, _)) => self.connect_profile(*profile, cx),
+            Some(Retry::External(name, mount, root)) => self.open_external(name, mount, root, cx),
+            Some(Retry::Directory(dir)) => self.navigate_to(dir, cx),
+            Some(Retry::Typed(_)) => {
+                let uri = self.quick_connect_input.read(cx).value().to_owned();
+                self.connect_from_uri(&uri, window, cx);
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn edit_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let retry = self.retry.take();
+        self.set_status("", false, cx);
+        let value = match retry {
+            Some(Retry::Directory(dir)) => {
+                self.path_input.update(cx, |input, cx| {
+                    input.focus_and_select(Some(dir.as_str()), window, cx);
+                });
+                return;
+            }
+            Some(Retry::Profile(profile, address)) => {
+                if let Some(saved) = self
+                    .bridge
+                    .list_bookmarks()
+                    .into_iter()
+                    .find(|p| p.id == profile.id)
+                {
+                    self.bookmark_category = if saved.is_s3() {
+                        BookmarkCategory::S3
+                    } else if saved.protocol.is_ftp() {
+                        BookmarkCategory::Ftp
+                    } else {
+                        BookmarkCategory::Sftp
+                    };
+                    self.toggle_bookmarks(cx);
+                    self.open_bookmark_modal(window, saved.protocol, Some(&saved), None, cx);
+                    return;
+                }
+                Some(address)
+            }
+            Some(Retry::External(_, Some(_), _)) => {
+                self.pick_volume(false, cx);
+                return;
+            }
+            Some(Retry::External(name, None, root)) => Some(format!("rclone://{name}{root}")),
+            Some(Retry::Typed(_)) | None => None,
+        };
+        self.quick_connect_input.update(cx, |input, cx| {
+            input.focus_and_select(value.as_deref(), window, cx);
+        });
+    }
+
+    pub(super) fn operation_notice(&self, cx: &Context<Self>) -> gpui::Div {
+        let failed = self.status_is_error;
+        let message = tr(&self.status_message).to_owned();
+        let color = if failed {
+            theme::accent_red()
+        } else {
+            theme::text_secondary()
+        };
+        let target = match self.retry.as_ref() {
+            Some(Retry::Profile(_, address)) => Some(address.clone()),
+            Some(Retry::Typed(address)) => address.clone(),
+            Some(Retry::Directory(dir)) => Some(dir.to_string()),
+            Some(Retry::External(_, Some(mount), _)) => Some(mount.display().to_string()),
+            Some(Retry::External(name, None, _)) => Some(format!("rclone://{name}")),
+            _ => None,
+        };
+        div()
+            .flex_none()
+            .w_full()
+            .px(px(14.))
+            .py(px(6.))
+            .gap(px(8.))
+            .flex()
+            .items_center()
+            .text_size(px(12.))
+            .bg(theme::tint(color, 0.055))
+            .when(failed, |d| {
+                d.child(Icon::Warning.view(16.).text_color(color))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .when_some(target, |d, target| {
+                        d.child(
+                            div()
+                                .id("failed-target")
+                                .text_color(theme::text_primary())
+                                .tooltip(crate::terminal::hint(target.clone()))
+                                .truncate()
+                                .text_ellipsis_middle()
+                                .child(target),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("transfer-status-message")
+                            .tooltip(crate::terminal::hint(message.clone()))
+                            .text_color(color)
+                            .truncate()
+                            .child(message),
+                    ),
+            )
+            .when(self.retry.is_some(), |d| {
+                let label = if matches!(self.retry, Some(Retry::Directory(_))) {
+                    tf!("编辑路径", "Edit Path")
+                } else {
+                    tf!("编辑连接", "Edit Connection")
+                };
+                d.child(tiny_btn(
+                    "retry-operation",
+                    tf!("重试", "Retry"),
+                    cx.listener(|s, _, w, cx| s.retry_failed(w, cx)),
+                ))
+                .child(tiny_btn(
+                    "edit-operation",
+                    label,
+                    cx.listener(|s, _, w, cx| s.edit_failed(w, cx)),
+                ))
+            })
+            .when(!self.connecting && self.search.is_none(), |d| {
+                d.child(
+                    crate::icons::popup_close("dismiss-operation").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, cx| s.set_status("", false, cx)),
+                    ),
+                )
+            })
     }
 }

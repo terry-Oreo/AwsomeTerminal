@@ -226,6 +226,21 @@ impl TransferManager {
         self
     }
 
+    /// Cheap toolbar count across all connections. Paused jobs are still pending.
+    pub fn active_count(&self) -> usize {
+        self.active
+            .lock()
+            .expect("active mutex poisoned")
+            .values()
+            .filter(|item| {
+                matches!(
+                    item.record.lock().expect("rec mutex poisoned").state,
+                    TransferState::Queued | TransferState::Running | TransferState::Paused
+                )
+            })
+            .count()
+    }
+
     /// Keep running jobs visible even during a directory transfer with many small files.
     pub fn activity(&self, recent: usize) -> Vec<(Arc<str>, TransferRecord, TransferSnapshot)> {
         let mut rows: Vec<_> = {
@@ -1245,6 +1260,7 @@ mod activity_tests {
         let (second, right) = register(&b);
         drop(a);
         assert_eq!(root.activity(0).len(), 2);
+        assert_eq!(root.active_count(), 2);
         assert!(root.retire_interrupted(first).is_err());
         assert_eq!(
             store.get_transfer(first).unwrap().unwrap().bookmark_id,
@@ -1252,6 +1268,7 @@ mod activity_tests {
         );
         root.pause(first, true);
         assert_eq!(root.snapshot(first).unwrap().0, TransferState::Paused);
+        assert_eq!(root.active_count(), 2);
         assert!(!root.snapshot(second).unwrap().1.paused);
         root.pause(first, false);
         assert!(root.cancel(first));
@@ -1259,6 +1276,7 @@ mod activity_tests {
         assert!(!right.is_cancelled());
         root.update_active_state(first, TransferState::Cancelled, 16, None);
         let rows = root.activity(1);
+        assert_eq!(root.active_count(), 1);
         assert_eq!(rows[0].0.as_ref(), "backup");
         assert_eq!(rows[0].1.id, second);
         assert_eq!(rows[1].0.as_ref(), "archive");
@@ -1267,6 +1285,7 @@ mod activity_tests {
         assert_eq!(rows[1].2.bytes_transferred, 16);
         b.update_active_state(second, TransferState::Completed, 32, None);
         assert!(root.activity(0).is_empty());
+        assert_eq!(root.active_count(), 0);
         assert_eq!(root.activity(1).len(), 1);
         root.retire_interrupted(first).unwrap();
         assert!(store.get_transfer(first).unwrap().is_none());

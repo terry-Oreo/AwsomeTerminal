@@ -92,8 +92,9 @@ fn main() -> anyhow::Result<()> {
             let mut notification_clicks = terminal::notifications::install(cx);
             let mut preferences = Preferences::load();
             preferences.language.activate();
+            preferences.install_ui_appearance(cx);
             preferences.install_global_hotkey();
-            terminal::install_menu(cx);
+            terminal::install_menu(&preferences,cx);
             #[cfg(target_os = "macos")]
             install_app_icon();
             let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
@@ -157,7 +158,7 @@ fn workspace_options(preferences: &Preferences, bounds: Bounds<gpui::Pixels>) ->
         titlebar: Some(TitlebarOptions {
             title: Some("OreoTerm · Terminal".into()),
             appears_transparent: true,
-            traffic_light_position: Some(gpui::point(px(12.), px(12.))),
+            traffic_light_position: Some(gpui::point(px(12.), px(16.))),
         }),
         ..Default::default()
     }

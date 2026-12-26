@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-OreoTerm is a Rust terminal for macOS with an integrated SFTP and S3 browser. The desktop app opens a local login shell in a PTY. Each tab or split owns its own process and scrollback. The file browser and its backend are initialized when you open **File Transfer**.
+OreoTerm is a Rust terminal for macOS with an integrated SFTP and S3 browser. The desktop app opens a local login shell in a PTY. Each tab or split owns its own process and scrollback. The file browser and its backend are initialized when you open **Files**.
 
 The app starts in Simplified Chinese. Open **OreoTerm → 设置… (⌘,) → 配置与外观 → 语言** and choose **English**. Switch back in **Settings → Appearance → Language**. The language applies to all windows and persists across restarts. Terminal output, server responses, file names and custom labels keep their original text.
 
@@ -18,21 +18,41 @@ Use `scripts/build-macos.sh` to create a locally signed debug bundle at `target/
 
 ## Terminal controls
 
-Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS settings window. Repeating the shortcut brings the same window forward. Click **Save** for input mappings. Other changes save automatically. Click the red close button at the top left of the macOS title bar or press ⌘W to close Settings. Esc first cancels a field edit, font search, or shortcut recording.
+Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS settings window. Repeating the shortcut brings the same window forward. Click **Save** for input mappings and confirm color edits. Other changes save automatically. Click the red close button at the top left of the macOS title bar or press ⌘W to close Settings. Esc first cancels a field edit, font search, or shortcut recording.
 
-- **Appearance** manages profiles, host and path matching, transparency, blur, color schemes, background images and ANSI background opacity.
+- **Appearance** controls interface appearance, language, tab profiles, built-in schemes, defaults, host and path matching, background images, transparency, blur and ANSI background opacity.
+- **Colors** lets you customize 48 colors across the interface, terminal and ANSI palette.
 - **Text & Cursor** includes font search, a monospace filter, non-ASCII font selection, font size, scrollback (1,000–200,000 lines), cursor style and blinking.
 - **Panes & Sessions** controls the main terminal's split layout and session restoration.
+- **Status Bar** controls the visible fields, resource metrics, charts and bar height.
 - **MCP** lets you [share open local and SSH panes with AI](#share-terminals-over-mcp).
 - **Shortcuts** lets you customize 44 actions and the global shortcut, or map a key combination to text or a key sequence.
 
-Select a preview in **Appearance** to apply iTerm2, Obsidian, Deep Sea, Warm Night, or Paper to the terminal and the surrounding interface. Each profile remembers its theme. On upgrade, OreoTerm keeps existing profiles and selects a new **iTerm2 Default** profile. Restored tabs keep their previous profiles.
+### Tab profiles and colors
 
-The default uses the iTerm2 palette, Hack Nerd Font Mono at 12 pt, and a blinking block cursor. If the font is missing, OreoTerm uses an available monospace font. The **Background transparency** slider ranges from 0% (opaque) to 100% (clear). The default is 5%. Text, the cursor, and explicit ANSI background colors retain their opacity by default. **Native blur strength** enables macOS background blur with adjustable strength. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
+In **Settings → Appearance**, select a **Tab profile** and a built-in scheme. Tabs using the same profile share edits. To change only the current tab, click **+** first. The copy excludes automatic matching rules.
+
+New installations use **Starlit Night** for local tabs and **Deep Sea** for SSH connections. **Warm Night** offers a larger 19 pt font. Upgrades replace legacy preset names with their scheme names and preserve saved profiles and custom names.
+
+- **New tabs**　Choose separate defaults for **New local tabs** and **New SSH connections**. Pressing ⌘T from an SSH session opens a local tab using the local rules. Splits keep the current tab’s profile. Restored tabs keep their saved profiles.
+- **Automatic matching**　Expand **Profile name and matching** to enter hosts such as `prod-*, *.internal` or directories such as `~/work, /srv/app`. OreoTerm checks hosts first, then paths including subdirectories, then uses the corresponding default. The first matching profile in each pass wins.
+- **Built-in schemes**　Dark schemes include Obsidian, Deep Sea, Warm Night, Starlit Night, Pine Moon, Wisteria Rain and Desert Dusk. Light schemes include Paper, Bamboo Dew, Apricot Linen, Cherry Mist and Alpine Snow.
+
+In **Settings → Colors**, click a swatch, enter `#RRGGBB` or drag the RGB sliders, then confirm the change. You can reset one color or choose **Reset Group** and confirm.
+
+| Group | What you can change |
+| --- | --- |
+| Interface (23 colors) | Window and panel backgrounds, sidebar and toolbar, active tab, text, buttons, focus, selection, hover, borders, status indicators, folders, symlinks and more |
+| Terminal (9 colors) | Background, text, link underline, and separate background and text colors for the cursor, copy-mode cursor and selection |
+| ANSI (16 colors) | Eight standard and eight bright colors, with an option to use bright colors for bold text |
+
+Each profile saves edits separately for each scheme. Switching back to a scheme restores your edits. Interface colors are saved independently for **Light**, **Dark** and **Match terminal**. New installations follow macOS by default, so edits apply to the current light or dark appearance.
+
+The default font is Hack Nerd Font Mono at 12 pt with a blinking block cursor. If the font is missing, OreoTerm uses an available monospace font. **Background transparency** ranges from 0% (opaque) to 100% (clear) and defaults to 5%. Text, the cursor and explicit ANSI background colors retain their opacity by default. You can also adjust the strength of macOS background blur. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
 
 ### Customize shortcuts
 
-1. Press **⌘,** and choose **Shortcuts** in the sidebar. Press ⌘F to search for an action or shortcut.
+1. Press **⌘,** and choose **Shortcuts** in the Settings toolbar. Press ⌘F to search for an action or shortcut.
 2. Click the key or **Unassigned** beside an action. Press ⌘ with a letter, digit, common punctuation key, arrow, Return, Space or F1–F20. Add ⌃, ⌥ or ⇧ as needed. macOS may intercept some combinations.
 3. Changes save to `terminal.json` and apply across windows. The eight original bindings migrate automatically. A conflict leaves the existing binding in place and identifies the action using it. While recording, press Esc to cancel or Delete to clear. To swap two shortcuts, clear one first.
 4. Use **Modified only** to review changes. The curved arrow restores one action. **Restore Defaults** resets actions and disables the global shortcut while keeping your input mappings. If a mapping uses a default shortcut, change that mapping first.
@@ -59,8 +79,8 @@ Mappings apply only to terminal input. Save up to 128 mappings with up to 1,024 
 | ⌘D / ⌘⇧D | Split active pane side by side / stack vertically (nested split tree with draggable dividers) |
 | ⌘↵ | Maximize or restore the active pane |
 | ⌘[ / ⌘] | Focus previous / next pane |
-| ⌘F | Find in scrollback (`.*` regex via ⌘E, `Aa` case via ⌘I, match count, Return backward, Shift+Return forward, Esc exits) |
-| ⌘⇧G | Global search across all tabs and panes (with regex & case toggles) |
+| ⌘F | Find in scrollback directly in the toolbar without resizing the terminal (`.*` regex via ⌘E, `Aa` case via ⌘I, match count, Return backward, Shift+Return forward, Esc exits) |
+| ⌘⇧G | Global search across all windows, tabs and panes (with regex & case toggles) |
 | ⌘⇧C | Toggle Vi-style Copy Mode (`hjkl`, `w/b/e`, `0/^/$`, `H/M/L`, `g/G`, `v/V/Ctrl+V`, `/`, `n/N`, `y`, `Esc`) |
 | ⌘R / ⌘⇧P / ⌘; | Command history / Directory history / Word completion |
 | ⌘⇧H / ⌘⇧V | Paste history / Edit clipboard before paste (⌘↵ confirms) |
@@ -74,9 +94,11 @@ Mappings apply only to terminal input. Save up to 128 mappings with up to 1,024 
 | ⌘J | Show or hide transfer progress on either page |
 | ⌘L | Edit the connection address or current folder on the File Transfer page |
 
-**Terminal and file tabs** support inline renaming. Double-click a title, then press Return or click the checkmark to save. Escape cancels. Clear the name to restore the automatic title. Drag a tab onto another to reorder. The × button closes the whole tab including its panes. ⌘W closes just the active pane. Right-click and choose **Move to New Window** to move the live session or file connection. Re-enable any MCP grants in the new window if needed.
+**Terminal and file tabs** support inline renaming. Click the window title for tab actions. With two or more tabs, the tabs replace the title in the toolbar. Shell tabs show the working directory. Matching folder names and connections to the same host include a distinguishing path suffix. Choose **Window → Show All Tabs**, move with ↑↓ and press Return to switch or Esc to cancel. With three or more tabs, the arrow next to the tabs also opens the list.
 
-**SSH sidebar** opens on the left by default. Toggle it with the server icon in the toolbar. Move it to the right in Settings → Panes & Sessions. Both pages share SFTP bookmarks and `~/.ssh/config` aliases. Double-click a host to open an SSH tab on the terminal page or an SFTP tab on the file transfer page. The SSH and SFTP buttons let you choose either directly. Choose Manage to edit bookmarks. System OpenSSH may prompt for separate authentication.
+ Double-click a title, then press Return or click the checkmark to save. Escape cancels. Clear the name to restore the automatic title. Drag a tab onto another to reorder. The × button closes the entire tab after confirmation if it contains multiple panes. ⌘W closes just the active pane. Right-click and choose **Move to New Window** to move the live session or file connection. Re-enable any MCP grants in the new window if needed.
+
+The **SSH sidebar** starts collapsed. Click the sidebar icon at the upper left to open it. Move it to the right in Settings → Panes & Sessions. Both pages share SFTP bookmarks and `~/.ssh/config` aliases. Double-click a host to open an SSH tab on the terminal page or an SFTP tab on the file transfer page. Select a host to use the SSH, SFTP or tmux buttons at the bottom. Choose Manage to edit bookmarks. System OpenSSH may prompt for separate authentication.
 
 **Remember SSH passwords**　Enter an optional password when creating or editing an SSH / SFTP bookmark to store it in macOS Keychain. Leave the field blank to keep it or choose **Forget on save** to remove it. Only the bookmarked destination account can use this password. Verify the host fingerprint on first use. Jump hosts, key passphrases, interactive challenges and manually typed `ssh` commands still require separate authentication.
 
@@ -92,7 +114,9 @@ For SSH / SFTP, omit `auth` or use `auto` for automatic authentication. For keys
 
 For a dedicated tunnel, configure a separate Host alias with `SessionType none` and launch SSH from the sidebar. Close its pane or tab to stop forwarding. Quitting the app with session restoration enabled can keep the session alive. Manually entered `ssh` commands follow their own command-line options and OpenSSH configuration.
 
-**Terminal status bar**   Open OreoTerm → Customize Status Bar or Settings → Status Bar. Choose the host, path, command status, font and encoding, CPU, memory, root disk, swap and network rates. Choose trends, meters or values and a standard or compact height. The root disk can show a percentage, free space or used and available capacity. Used space equals total capacity minus available space. Hover over a metric or +N for details. Sampling follows the focused pane every three seconds. Selecting only the disk skips other counters. Deselecting all metrics stops sampling. Linux and macOS hosts must permit an extra command channel over the current SSH connection. Unavailable readings show Unknown.
+**Terminal status bar**　Click Resource Details at the lower right or choose View → Resource Details. To keep readings visible, enable **Show metrics in status bar** in Settings → Status Bar. Choose the host, path, command status, font, encoding, CPU, memory, root disk, swap and network rates. Adjust bar height and chart style. The root disk can show a percentage, free space or used and available capacity.
+
+Only the focused terminal pane is sampled every three seconds. When you switch tabs or open Files, the Mac and each SSH session retain their own readings and graphs. Returning shows the cached values immediately, then sampling resumes on the regular schedule. Selecting only the disk skips other counters. Deselecting all metrics stops sampling. Linux and macOS hosts must permit an extra command channel over the current SSH connection. Failed samples show **Unknown**.
 
 **Session history** opens at the cursor with ⌘R for commands or ⌘⇧H for pastes. Type to filter, switch lists with Tab, select with ↑↓, insert with Return or dismiss with Esc. Review multiline pastes before sending with ⌘↵. Each pane keeps up to 300 commands and 50 pastes in memory. Without shell integration, remote history relies on common prompts and echoed commands. If a custom prompt causes missed entries, press ⌘⇧I at an empty remote zsh or bash prompt and follow the instructions.
 
@@ -108,15 +132,15 @@ See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plu
 
 - **Named Workspaces…** Save terminal window bounds, tabs, panes, profiles, working directories and app-launched SSH targets in `named-workspaces.json` beside `terminal.json`. Review the listed hosts before opening new windows. Current sessions stay open. Templates exclude passwords, output, MCP grants, manually typed commands and file tabs. Session restoration remains separate and can reattach a live local PTY.
 - **Broadcast Command…** Select panes in this window. Review one line and the target list before sending the command and Return once. Check each actual host and foreground program first. Never send passwords. A changed target requires a new selection. Check each pane after submission. Esc closes the panel.
-- **SSH and tmux…** Use an app-launched SSH pane or choose tmux beside a host in the SSH sidebar. Choose the same user, host and session name to reattach after a disconnect. The remote SSH command environment must have `tmux` on PATH. A missing session starts fresh. Existing plain SSH sessions stay independent.
+- **SSH and tmux…** Use an app-launched SSH pane or select a host in the SSH sidebar and choose tmux at the bottom. Choose the same user, host and session name to reattach after a disconnect. The remote SSH command environment must have `tmux` on PATH. A missing session starts fresh. Existing plain SSH sessions stay independent.
 - In **Settings → Shortcuts**, click **Off** next to **Show or hide OreoTerm**. Record ⌘ with ⌃ or ⌥ or both and a key, for example ⌃⌥⌘T. Shift is optional. Function keys are unavailable for global shortcuts. If registration fails, the previous binding stays active. It activates the last workspace or hides OreoTerm and attempts to restore the prior app.
 - Global search (⌘⇧G) scans in background batches. A new query cancels the previous one. Each pane returns up to 50 matches.
 
 ## Share terminals over MCP
 
-Click **MCP** in the terminal toolbar or open **OreoTerm → Settings… (⌘,) → MCP**. Select **Setup guide** to configure a client, share a pane and verify the connection. Start with read-only access to a pane free of sensitive data. Send the verification prompt in your local client. Verification requires a new successful `list_sessions` call over your chosen transport while at least one pane is shared.
+Open **OreoTerm → Settings… (⌘,) → MCP**. Once you share a pane or enable HTTP, you can also click **MCP** in the terminal status bar. Select **Setup guide** to configure a client, share a pane and verify the connection. Start with read-only access to a pane free of sensitive data. Send the verification prompt in your local client. Verification requires a new successful `list_sessions` call over your chosen transport while at least one pane is shared.
 
-The toolbar reports activity for the current window. **Off** means no pane is shared and HTTP is stopped. **Ready** means the service is awaiting its first successful tool call. **Active** indicates a successful tool call within 30 seconds, then changes to **Idle**. These request-based transports cannot confirm continuous client presence.
+The status bar reports activity for the current window. The MCP indicator is hidden when no pane is shared and HTTP is stopped. **Ready** means the service is awaiting its first successful tool call. **Active** indicates a successful tool call within 30 seconds, then changes to **Idle**. These request-based transports cannot confirm continuous client presence.
 
 Pick a transport supported by your local MCP client. Both work with existing local and SSH panes and retain their login, environment, working directory and foreground program.
 
@@ -155,17 +179,17 @@ cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignor
 
 ## File transfer tabs
 
-Switch between **Terminal** and **File Transfer** on the right of the top bar. New tabs focus the address field. Enter a hostname, SSH alias or URL and press Return. You can also open bookmarks or create one by protocol. Mounted folders and Cryptomator are at the lower left. Use **＋** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **Bookmarks** opens a categorized popup for saved **SFTP**, **FTP/FTPS** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Double-click a host or select it and press Return to connect in the current tab, or press Esc to dismiss the popup. In the bookmark editor, Tab and Shift-Tab move between fields, Return saves, and Esc cancels.
+Switch between **Terminal** and **Files** at the upper left. New tabs focus the address field. Enter a hostname, SSH alias or URL and press Return. You can also open bookmarks or create one by protocol. Mounted folders and Cryptomator are available below the address field. File actions appear in the toolbar after connecting. Select a downloadable item to reveal the download button. Use **＋** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **Bookmarks** opens a categorized popup for saved **SFTP**, **FTP/FTPS** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Double-click a host or select it and press Return to connect in the current tab, or press Esc to dismiss the popup. In the bookmark editor, Tab and Shift-Tab move between fields, Return saves, and Esc cancels.
 
-**Enter a path**　Once connected, click the current folder or the empty space in the path bar, or press ⌘L. Type a path such as `/var/log`, `../reports` or `logs`. Press Return to open it or Esc to cancel. Clicking a parent folder still takes you there. Paths beginning with `/`, `./` or `../` in the top address field also use the current connection. A hostname or SSH alias starts a connection. You can change **Edit Address Bar** in **Settings → Shortcuts**.
+**Enter a path**　Once connected, click the current folder or the empty space in the path bar, or press ⌘L. Type a path such as `/var/log`, `../reports` or `logs`. Press Return to open it or Esc to cancel. Clicking a parent folder still takes you there. To switch hosts, use **More Actions → Change Connection…** or open another tab. You can change **Edit Address Bar** in **Settings → Shortcuts**.
 
-Use **Transfers** or ⌘J to toggle the floating panel manually. Starting a transfer leaves it hidden if it was hidden. It shows active jobs, unresolved failures and up to 40 completed or cancelled results across tabs. Hide the panel, switch to the terminal or close a transfer tab to leave started transfers running while the app remains open. Use **Cancel** on a running file to cancel its transfer. The window also shows **Mounts**. Concurrent jobs cannot reserve the same local destination or its partial file.
+Use **Transfers** or ⌘J to toggle the floating panel manually. Starting a transfer updates the toolbar count. When the panel has focus, use ↑↓ to select a job, Space to pause or resume, Delete to request cancellation and Esc to hide the panel. It shows active jobs, unresolved failures and up to 40 completed or cancelled results across tabs. Hide the panel, switch to the terminal or close a transfer tab to leave started transfers running while the app remains open. Use **Cancel** on a running file to cancel its transfer. The window also shows **Mounts**. Concurrent jobs cannot reserve the same local destination or its partial file.
 
 | Action | Usage |
 | --- | --- |
 | Select and manage files | ⌘-click toggles a row, Shift selects a range and ⌘A selects visible rows. Right-click to download, move, delete or change POSIX permissions where supported. Check the targets in the deletion prompt. |
 | Download and resolve conflicts | Drag selections to Finder or right-click to save as, choose a destination or set the default folder. Skip, keep both, resume or overwrite a conflicting file. The choice can apply to the remaining conflicts in this batch. |
-| Search and preview | Filter by name, press Return to search subfolders and Esc to stop. Prefix a regular expression with `re:`, for example `re:^report.*[.]csv$`. Press Space on one file to download a temporary copy for macOS Quick Look. |
+| Search and preview | Press ⌘F to filter by name, Return to search subfolders and Esc to restore the directory and selection. Prefix a regular expression with `re:`, for example `re:^report.*[.]csv$`. Press Space on one file to download a temporary copy for macOS Quick Look. |
 | Copy across tabs | Press ⌘C in the source tab and ⌘V in the destination folder of another connection. Keep the source connected. Copies pass through a local temporary folder one file at a time. Symlinks are unsupported. |
 | Synchronize folders | Right-click a folder, choose **Synchronize Folder…**, select upload, download or two-way sync and choose a local folder. Review and select changes before applying them. The GUI excludes deletions. |
 | Tune transfers | Right-click **Transfer Settings…** to control parallel files across tabs (default 4, range 1–32), upload and download rates in KiB/s (0 for unlimited) and optional SHA-256 verification. Verification requires remote checksum support. |
@@ -175,11 +199,11 @@ Choose **+ Group** in Bookmarks and use **Edit** to assign a bookmark. Select a 
 
 **New S3 Connection** offers Custom, AWS S3 (US East), Alibaba OSS (Hangzhou S3 endpoint), CT Cloud OOS (Classic Type I, mainland China only), and Huawei OBS (Beijing 4, S3-compatible buckets only). Check both endpoint and signing region against the provider console. The first three providers start with SigV4. OBS uses automatic V4/V2 negotiation, without native OBS signing. Switching providers clears connection settings and keys. Presets do not access AWS shared files or environment credentials. Save the bookmark and select it to connect.
 
-In an SFTP directory, **Terminal** opens a new tab with the system OpenSSH client. It starts a separate SSH connection and may prompt for authentication. S3 has no remote shell.
+In an SFTP directory, **Session → Open in Terminal** opens a new tab with the system OpenSSH client. It starts a separate SSH connection and may prompt for authentication. S3 has no remote shell.
 
 ### Additional connections and encrypted volumes
 
-**FTP and FTPS**   Choose File Transfer → New FTP Connection. Save the host, username, port and directory, then double-click the bookmark under FTP. Quick Connect accepts `ftps://user@host/path` (explicit TLS, port 21, default), `ftps-implicit://user@host/path` (implicit TLS, port 990), and `ftp://user@host/path` (plain text, port 21). Both FTPS modes verify certificates and fail closed. Plain FTP exposes passwords and file contents. Enter passwords only at the connection prompt. Direct connections require the rclone helper below and work without a named remote.
+**FTP and FTPS**   Choose File Transfer → New Bookmark and select FTP. Save the host, username, port and directory, then double-click the bookmark under FTP. Quick Connect accepts `ftps://user@host/path` (explicit TLS, port 21, default), `ftps-implicit://user@host/path` (implicit TLS, port 990), and `ftp://user@host/path` (plain text, port 21). Both FTPS modes verify certificates and fail closed. Plain FTP exposes passwords and file contents. Enter passwords only at the connection prompt. Direct connections require the rclone helper below and work without a named remote.
 
 Use [rclone](https://rclone.org/overview/) for WebDAV, FTP, FTPS, SMB and other cloud providers. Configure a remote with `rclone config` or run `target/OreoTerm.app/Contents/Helpers/rclone config` from the repository root if the helper is bundled. For a remote named `work`, enter `rclone://work/reports` in Quick Connect. Only include the remote name and path. rclone handles authentication and must be able to read its configuration without prompting. Resume, permission and rename support varies by backend.
 

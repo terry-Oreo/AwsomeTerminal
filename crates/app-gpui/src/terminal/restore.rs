@@ -25,6 +25,34 @@ struct SavedTab {
     panes: Vec<SavedPane>,
 }
 
+impl SavedTab {
+    fn profile_index(&self, prefs: &Preferences, named: bool) -> usize {
+        // Two profiles can legitimately share a palette name. Keep the saved
+        // slot when its name still matches, even for a reusable layout.
+        if named
+            && let Some(name) = &self.profile_name
+            && prefs
+                .profiles
+                .get(self.profile)
+                .is_none_or(|p| &p.name != name)
+            && let Some(index) = prefs.profiles.iter().position(|p| &p.name == name)
+        {
+            return index;
+        }
+        if self.profile < prefs.profiles.len() {
+            self.profile
+        } else if self
+            .panes
+            .get(self.active)
+            .is_some_and(|p| p.remote.is_some())
+        {
+            prefs.remote_default_index()
+        } else {
+            prefs.local_default_index()
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct SavedPane {
     pub id: Uuid,
@@ -223,10 +251,11 @@ impl Workspace {
         &mut self,
         pane: &SavedPane,
         named: bool,
+        profile_index: usize,
         cx: &mut Context<Self>,
     ) -> std::io::Result<Pane> {
         if !named {
-            return self.open_pane(&Action::Tab, Some(pane), cx);
+            return self.open_pane(&Action::Tab, Some(pane), profile_index, cx);
         }
         let action = if let Some(remote) = &pane.remote {
             let bridge = self
@@ -246,33 +275,30 @@ impl Workspace {
         } else {
             Action::Restart(pane.cwd.clone().filter(|d| d.is_dir()))
         };
-        self.open_pane(&action, None, cx)
+        self.open_pane(&action, None, profile_index, cx)
     }
 
     pub(super) fn restore_tabs(&mut self, saved: Snapshot, cx: &mut Context<Self>) {
         let mut restarted = 0;
-        for mut tab in saved.tabs {
-            if saved.named
-                && let Some(name) = &tab.profile_name
-                && let Some(index) = self.prefs.profiles.iter().position(|p| &p.name == name)
-            {
-                tab.profile = index;
-            }
-            self.prefs.selected = if tab.profile < self.prefs.profiles.len() {
-                tab.profile
-            } else {
-                0
-            };
+        for tab in saved.tabs {
+            let mut profile = tab.profile_index(&self.prefs, saved.named);
             let mut panes = Vec::new();
             for pane in &tab.panes {
-                let restored = self.reopen_pane(pane, saved.named, cx).or_else(|_| {
-                    restarted += 1;
-                    let cwd = pane
-                        .cwd
-                        .clone()
-                        .filter(|d| pane.remote.is_none() && d.is_dir());
-                    self.open_pane(&Action::Restart(cwd), None, cx)
-                });
+                let restored = self
+                    .reopen_pane(pane, saved.named, profile, cx)
+                    .or_else(|_| {
+                        restarted += 1;
+                        let cwd = pane
+                            .cwd
+                            .clone()
+                            .filter(|d| pane.remote.is_none() && d.is_dir());
+                        // A disconnected single SSH session reopens as a fresh
+                        // local shell. A split keeps its containing tab's profile.
+                        if tab.panes.len() == 1 && pane.remote.is_some() {
+                            profile = self.prefs.local_default_index();
+                        }
+                        self.open_pane(&Action::Restart(cwd), None, profile, cx)
+                    });
                 if let Ok(p) = restored {
                     panes.push(p)
                 }
@@ -291,7 +317,7 @@ impl Workspace {
             };
             self.tabs.push(Tab {
                 name: tab.name,
-                profile: self.prefs.selected,
+                profile,
                 layout,
                 active: tab.active.min(panes.len() - 1),
                 panes,
@@ -323,6 +349,34 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_profile_preserves_duplicate_palette_names_and_resolves_missing_slots() {
+        let mut prefs = Preferences::default();
+        let second = prefs.add_profile();
+        let mut tab = SavedTab {
+            name: None,
+            layout: Layout::Pane(0),
+            profile: second,
+            profile_name: Some(prefs.name.clone()),
+            active: 0,
+            panes: vec![SavedPane {
+                id: Uuid::new_v4(),
+                remote: None,
+                cwd: None,
+            }],
+        };
+        assert_eq!(tab.profile_index(&prefs, true), second);
+        tab.profile = 99;
+        assert_eq!(tab.profile_index(&prefs, true), 0);
+        prefs.set_default_profile(false, 2);
+        assert_eq!(tab.profile_index(&prefs, false), 2);
+        tab.panes[0].remote = Some(Remote::from_profile(&core_model::SftpProfile::new("test")));
+        assert_eq!(
+            tab.profile_index(&prefs, false),
+            prefs.remote_default_index()
+        );
+    }
 
     #[test]
     fn legacy_layout_and_multiple_windows_with_custom_names_round_trip() {

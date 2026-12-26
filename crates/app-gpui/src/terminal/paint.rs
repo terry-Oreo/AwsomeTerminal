@@ -11,7 +11,11 @@ use gpui::{
 };
 
 pub fn palette_for(i: usize, look: &Look) -> u32 {
-    let scheme = look.colors();
+    palette_entry(i, &look.colors())
+}
+
+// Resolve sparse edits once per pane draw, not for every foreground and background.
+fn palette_entry(i: usize, scheme: &crate::theme::Scheme) -> u32 {
     match i {
         0..=15 => scheme.ansi[i],
         16..=231 => {
@@ -36,7 +40,7 @@ fn bright(color: Color) -> Color {
     }
 }
 
-fn resolve(color: Color, colors: &Colors, look: &Look) -> u32 {
+fn resolve(color: Color, colors: &Colors, scheme: &crate::theme::Scheme) -> u32 {
     let index = match color {
         Color::Spec(c) => return packed(c),
         Color::Named(n) => n as usize,
@@ -44,7 +48,7 @@ fn resolve(color: Color, colors: &Colors, look: &Look) -> u32 {
     };
     colors[index]
         .map(packed)
-        .unwrap_or_else(|| palette_for(index, look))
+        .unwrap_or_else(|| palette_entry(index, scheme))
 }
 
 fn packed(c: Rgb) -> u32 {
@@ -144,10 +148,11 @@ impl Pane {
         let vi_mode = screen.mode.contains(TermMode::VI);
         let scheme = look.colors();
         let cursor_accent = if vi_mode {
-            0xf59e0b
+            scheme.copy_cursor
         } else {
-            resolve(Color::Named(NamedColor::Cursor), screen.colors, look)
+            resolve(Color::Named(NamedColor::Cursor), screen.colors, &scheme)
         };
+        let background_alpha = look.background().a;
         let mut runs: Vec<Run> = Vec::new();
         let mut backgrounds = Vec::new();
         let mut cursor = None;
@@ -172,8 +177,8 @@ impl Pane {
             } else {
                 item.fg
             };
-            let mut fg = resolve(ink, screen.colors, look);
-            let mut bg = resolve(item.bg, screen.colors, look);
+            let mut fg = resolve(ink, screen.colors, &scheme);
+            let mut bg = resolve(item.bg, screen.colors, &scheme);
             let mut draw_bg = item.bg != Color::Named(NamedColor::Background);
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
@@ -220,7 +225,7 @@ impl Pane {
                         _ => {
                             bg = cursor_accent;
                             fg = if vi_mode {
-                                0x15191f
+                                scheme.copy_text
                             } else {
                                 scheme.cursor_text
                             };
@@ -235,7 +240,7 @@ impl Pane {
                     && item.point != screen.cursor.point
                     && !screen.selection.is_some_and(|s| s.contains(item.point))
                 {
-                    color.a = look.background().a;
+                    color.a = background_alpha;
                 }
                 backgrounds.push((rect, color));
             }
@@ -339,14 +344,18 @@ mod tests {
         assert_eq!(look.colors().selected_text, 0);
         assert_eq!(palette_for(4, &look), 0x2744c7);
         assert_eq!(
-            resolve(bright(Color::Indexed(4)), &Colors::default(), &look),
+            resolve(
+                bright(Color::Indexed(4)),
+                &Colors::default(),
+                &look.colors()
+            ),
             0xa7abf2
         );
         assert_eq!(
             resolve(
                 bright(Color::Named(NamedColor::Foreground)),
                 &Colors::default(),
-                &look
+                &look.colors()
             ),
             0xffffff
         );

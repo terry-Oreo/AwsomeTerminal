@@ -1,6 +1,181 @@
 use super::*;
 
+// Keep the original positions so selecting a filtered SSH alias still connects
+// to and bookmarks that exact host, including when names overlap.
+struct Matches {
+    sftp: Vec<usize>,
+    ftp: Vec<usize>,
+    s3: Vec<usize>,
+    aliases: Vec<usize>,
+}
+
+pub(super) fn profile_matches(p: &SftpProfile, needle: &str) -> bool {
+    let contains = |s: &str| s.to_lowercase().contains(needle);
+    needle.is_empty()
+        || contains(&p.nickname)
+        || contains(&p.host)
+        || (!p.is_s3() && p.username.as_deref().is_some_and(contains))
+        || p.s3
+            .as_ref()
+            .is_some_and(|opts| opts.bucket.as_deref().is_some_and(contains))
+}
+
+impl Matches {
+    fn new(bookmarks: &BookmarkGroups, hosts: &[SshConfigHost], needle: &str) -> Self {
+        let filter_profiles = |items: &[Arc<SftpProfile>]| {
+            items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| profile_matches(p, needle).then_some(i))
+                .collect()
+        };
+        let contains = |s: &str| s.to_lowercase().contains(needle);
+        Self {
+            sftp: filter_profiles(&bookmarks.sftp),
+            ftp: filter_profiles(&bookmarks.ftp),
+            s3: filter_profiles(&bookmarks.s3),
+            aliases: hosts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| {
+                    (needle.is_empty()
+                        || contains(&h.alias)
+                        || h.hostname.as_deref().is_some_and(contains)
+                        || h.user.as_deref().is_some_and(contains))
+                    .then_some(i)
+                })
+                .collect(),
+        }
+    }
+
+    fn groups(
+        &self,
+        category: BookmarkCategory,
+        all_groups: bool,
+    ) -> Vec<(BookmarkCategory, usize)> {
+        use BookmarkCategory::*;
+        [
+            (Sftp, self.sftp.len()),
+            (Ftp, self.ftp.len()),
+            (S3, self.s3.len()),
+            (SshConfig, self.aliases.len()),
+        ]
+        .into_iter()
+        .filter(|&(group, n)| {
+            group == category || (category == All && n > 0 && (group != SshConfig || all_groups))
+        })
+        .collect()
+    }
+
+    fn target(
+        &self,
+        bookmarks: &BookmarkGroups,
+        group: BookmarkCategory,
+        item: usize,
+    ) -> Option<BookmarkTarget> {
+        let profile = match group {
+            BookmarkCategory::Sftp => bookmarks.sftp.get(*self.sftp.get(item)?)?,
+            BookmarkCategory::Ftp => bookmarks.ftp.get(*self.ftp.get(item)?)?,
+            BookmarkCategory::S3 => bookmarks.s3.get(*self.s3.get(item)?)?,
+            BookmarkCategory::SshConfig => {
+                return Some(BookmarkTarget::Alias(*self.aliases.get(item)?));
+            }
+            BookmarkCategory::All => return None,
+        };
+        Some(BookmarkTarget::Saved(profile.id))
+    }
+}
+
+// A lone category has already been identified by its tab. Use the same
+// projection for the virtual list and keyboard selection.
+fn visible_bookmark_rows(groups: &[(BookmarkCategory, usize)]) -> std::ops::Range<usize> {
+    usize::from(groups.len() == 1)..groups.iter().map(|(_, count)| count + 1).sum()
+}
+
 impl MySftpApp {
+    pub(super) fn close_bookmarks(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_bookmarks(cx);
+        w.focus(&self.focus_handle(cx), cx);
+    }
+
+    fn clear_bookmark_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.bookmark_filter.update(cx, |i, cx| i.clear(cx));
+        self.selected_bookmark = None;
+        self.pending_delete = None;
+        self.bookmark_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        w.focus(&self.bookmark_filter.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn bookmark_key(
+        &mut self,
+        key: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let searching = self.bookmark_filter.focus_handle(cx).is_focused(w);
+        if !searching && !self.focus_handle.is_focused(w) {
+            return false;
+        }
+        let input = self.bookmark_filter.read(cx);
+        if searching && input.composing() {
+            return key == "escape";
+        }
+        if key == "escape" && !input.value().is_empty() {
+            self.clear_bookmark_search(w, cx);
+            return true;
+        }
+        if !matches!(key, "up" | "down" | "enter") {
+            return false;
+        }
+        if key == "enter" && self.selected_bookmark.is_some() {
+            w.focus(&self.focus_handle, cx);
+            self.connect_selected(cx);
+            return true;
+        }
+        let needle = input.value().trim().to_lowercase();
+        if key == "enter" && needle.is_empty() {
+            return false;
+        }
+        let matches = Matches::new(&self.bookmarks, &self.ssh_hosts, &needle);
+        let groups = matches.groups(
+            self.bookmark_category,
+            self.groups.filter == groups::Filter::All,
+        );
+        let targets = visible_bookmark_rows(&groups)
+            .enumerate()
+            .filter_map(|(row, index)| {
+                let (group, _, item) = bookmark_row(&groups, index)?;
+                let target = matches.target(&self.bookmarks, group, item?)?;
+                Some((row, target))
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            return true;
+        }
+        let last = targets.len() - 1;
+        let selected = targets
+            .iter()
+            .position(|&(_, t)| Some(t) == self.selected_bookmark);
+        let index = match (key, selected) {
+            ("up", Some(i)) => i.saturating_sub(1),
+            ("up", None) => last,
+            (_, Some(i)) => (i + 1).min(last),
+            _ => 0,
+        };
+        let (row, target) = targets[index];
+        self.selected_bookmark = Some(target);
+        self.bookmark_scroll
+            .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
+        if key == "enter" && targets.len() == 1 {
+            w.focus(&self.focus_handle, cx);
+            self.connect_selected(cx);
+        }
+        cx.notify();
+        true
+    }
+
     fn render_protocol_header(
         &self,
         id: &'static str,
@@ -29,16 +204,27 @@ impl MySftpApp {
                     .font_weight(gpui::FontWeight::NORMAL)
                     .child(count.to_string()),
             )
-            .child(div().mx(px(4.)).flex_1().h(px(1.)).bg(theme::border()))
+            .child(div().flex_1())
             .when_some(add_protocol, |el, proto| {
-                el.child(tiny_btn(
-                    id,
-                    tr("+ 新建"),
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_bookmark_modal(window, proto, None, None, cx);
-                    }),
-                ))
+                let label = tf!("新建 {title}", "New {title}");
+                el.child(
+                    div()
+                        .id(id)
+                        .role(gpui::Role::Button)
+                        .aria_label(label.clone())
+                        .tooltip(crate::terminal::hint(label))
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::bg_hover()))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.open_bookmark_modal(w, proto, None, None, cx)
+                        }))
+                        .child(Icon::Plus.view(15.)),
+                )
             })
     }
 
@@ -119,11 +305,19 @@ impl MySftpApp {
             .map(|(_, name)| name.clone());
         let target = BookmarkTarget::Saved(bm.id);
         let bm_id = bm.id;
+        let activate = cx.listener(move |s, _: &(), w, cx| s.select_bookmark(target, 2, w, cx));
         div()
             .id(SharedString::from(format!("bm-{bm_id}")))
+            .group("bookmark-row")
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, w, cx| {
+                activate(&(), w, cx)
+            })
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(format!("{base_title} · {tag} · {sub}"))
+            .aria_selected(self.selected_bookmark == Some(target))
             .w_full()
             .px(px(10.))
-            .h(px(52.))
+            .h(px(46.))
             .rounded(px(8.))
             .flex_none()
             .relative()
@@ -230,7 +424,10 @@ impl MySftpApp {
                             ),
                     ),
             )
-            .child(self.bookmark_actions(bm, cx))
+            .child(self.bookmark_actions(bm, cx).when(
+                self.selected_bookmark != Some(target) && self.pending_delete != Some(bm_id),
+                |d| d.opacity(0.).group_hover("bookmark-row", |s| s.opacity(1.)),
+            ))
     }
 
     fn render_ssh_host_row(
@@ -248,10 +445,17 @@ impl MySftpApp {
             (Some(u), None) => format!("{u}@{}", h.alias),
             (None, None) => "SSH Alias".into(),
         };
+        let activate = cx.listener(move |s, _: &(), w, cx| s.select_bookmark(target, 2, w, cx));
         div()
             .id(("ssh-host", i))
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, w, cx| {
+                activate(&(), w, cx)
+            })
+            .role(gpui::Role::ListBoxOption)
+            .aria_label(format!("{} · {sub}", h.alias))
+            .aria_selected(self.selected_bookmark == Some(target))
             .px(px(10.))
-            .h(px(52.))
+            .h(px(46.))
             .flex_none()
             .relative()
             .rounded(px(8.))
@@ -322,22 +526,23 @@ impl MySftpApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let ftp_count = self.bookmarks.ftp.len();
-        let sftp_count = self.bookmarks.sftp.len();
-        let s3_count = self.bookmarks.s3.len();
+        let needle = self.bookmark_filter.read(cx).value().trim().to_lowercase();
+        let matches = Matches::new(&self.bookmarks, &self.ssh_hosts, &needle);
+        let ftp_count = matches.ftp.len();
+        let sftp_count = matches.sftp.len();
+        let s3_count = matches.s3.len();
+        let alias_count = matches.aliases.len();
         let mounts = self.mounts.clone();
         let watches = self.editor_watches.clone();
         let default_ed = self.default_folder_editor();
-        let popup_height = (window.viewport_size().height - px(140.)).clamp(px(340.), px(580.));
+        let popup_height = (window.viewport_size().height - px(114.)).clamp(px(340.), px(620.));
 
         let current = self.bridge.active_profile();
         let current_id = current.as_ref().map(|p| p.id);
         let current_host = current.as_ref().map(|p| p.host.clone());
         let category = self.bookmark_category;
-        let ssh_count = if self.groups.filter == groups::Filter::All
-            || category == BookmarkCategory::SshConfig
-        {
-            self.ssh_hosts.len()
+        let ssh_count = if self.groups.filter == groups::Filter::All {
+            alias_count
         } else {
             0
         };
@@ -352,89 +557,64 @@ impl MySftpApp {
                 .unwrap_or(ProtocolKind::Sftp),
         };
 
-        let mut groups = vec![
-            (BookmarkCategory::Sftp, sftp_count),
-            (BookmarkCategory::Ftp, ftp_count),
-            (BookmarkCategory::S3, s3_count),
-            (BookmarkCategory::SshConfig, ssh_count),
-        ];
-        groups.retain(|&(group, n)| {
-            group == category || (category == BookmarkCategory::All && n > 0)
-        });
-        let row_count = groups.iter().map(|(_, n)| n + 1).sum();
-        let list = if row_count == 0 {
+        let groups = matches.groups(category, self.groups.filter == groups::Filter::All);
+        let rows = visible_bookmark_rows(&groups);
+        let row_count = rows.len();
+        let list = if !needle.is_empty() && groups.iter().all(|&(_, count)| count == 0) {
             div()
-                .p(px(18.))
                 .flex_1()
                 .flex()
                 .flex_col()
-                .justify_center()
                 .items_center()
-                .gap(px(14.))
-                .child(Icon::Bookmark.view(32.).text_color(theme::accent_cyan()))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(theme::text_secondary())
-                        .child(tr("还没有书签。新建连接，或导入 JSON、CSV、.duck 文件。")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(small_btn(
-                            "empty-add-sftp",
-                            tr("+ 新建 SFTP 书签"),
-                            cx.listener(|this, _, window, cx| {
-                                this.open_bookmark_modal(
-                                    window,
-                                    ProtocolKind::Sftp,
-                                    None,
-                                    None,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(small_btn(
-                            "empty-add-ftp",
-                            tr("+ 新建 FTP 书签"),
-                            cx.listener(|this, _, w, cx| {
-                                this.open_bookmark_modal(w, ProtocolKind::Ftps, None, None, cx)
-                            }),
-                        ))
-                        .child(small_btn(
-                            "empty-add-s3",
-                            tr("+ 新建 S3 书签"),
-                            cx.listener(|this, _, window, cx| {
-                                this.open_bookmark_modal(window, ProtocolKind::S3, None, None, cx);
-                            }),
-                        )),
-                )
+                .justify_center()
+                .gap(px(10.))
+                .text_color(theme::text_secondary())
+                .text_size(px(13.))
+                .child(Icon::Search.view(26.).text_color(theme::text_muted()))
+                .child(tf!("没有匹配的书签", "No matching bookmarks"))
+                .child(small_btn(
+                    "reset-bookmark-filter",
+                    tf!("清除搜索", "Clear Search"),
+                    cx.listener(|s, _, w, cx| s.clear_bookmark_search(w, cx)),
+                ))
                 .into_any_element()
-        } else if groups.len() == 1 && groups[0].1 == 0 {
+        } else if row_count == 0 {
             let message = match category {
-                BookmarkCategory::Ftp => tr("暂无 FTP 书签。点击「+ 新建」添加 FTP 或 FTPS 连接。"),
-                BookmarkCategory::Sftp => {
-                    tr("暂无 SFTP 书签。点击右上角「+ 新建」添加，或从 SSH Config 收藏。")
+                BookmarkCategory::SshConfig => {
+                    tr("未在 ~/.ssh/config 中发现可用主机别名。").to_owned()
                 }
-                BookmarkCategory::S3 => {
-                    tr("暂无 S3 书签。点击右上角「+ 新建」配置 AWS S3 或兼容对象存储。")
-                }
-                _ => tr("未在 ~/.ssh/config 中发现可用主机别名。"),
+                BookmarkCategory::Ftp => tf!("暂无 FTP 或 FTPS 书签", "No FTP or FTPS bookmarks"),
+                BookmarkCategory::Sftp => tf!("暂无 SFTP 书签", "No SFTP bookmarks"),
+                BookmarkCategory::S3 => tf!("暂无 S3 书签", "No S3 bookmarks"),
+                BookmarkCategory::All => tf!("还没有书签", "No bookmarks yet"),
             };
             div()
                 .flex_1()
-                .p(px(22.))
                 .flex()
                 .flex_col()
-                .items_center()
                 .justify_center()
-                .gap(px(12.))
-                .text_center()
-                .text_size(px(13.))
-                .text_color(theme::text_secondary())
+                .items_center()
+                .gap(px(10.))
                 .child(Icon::Bookmark.view(30.).text_color(theme::text_muted()))
-                .child(message)
+                .child(
+                    div()
+                        .text_color(theme::text_secondary())
+                        .text_size(px(13.))
+                        .child(message),
+                )
+                .when(category != BookmarkCategory::SshConfig, |d| {
+                    d.child(
+                        file_link(
+                            "empty-add-bookmark",
+                            Icon::Plus,
+                            tf!("新建书签", "New Bookmark"),
+                            cx.listener(move |s, _, w, cx| {
+                                s.open_bookmark_modal(w, add_default_proto, None, None, cx)
+                            }),
+                        )
+                        .text_color(theme::accent_cyan()),
+                    )
+                })
                 .into_any_element()
         } else {
             uniform_list(
@@ -443,7 +623,7 @@ impl MySftpApp {
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                     range
                         .filter_map(|row| {
-                            let (group, count, item) = bookmark_row(&groups, row)?;
+                            let (group, count, item) = bookmark_row(&groups, row + rows.start)?;
                             let element = match (group, item) {
                                 (BookmarkCategory::Sftp, None) => this
                                     .render_protocol_header(
@@ -486,6 +666,7 @@ impl MySftpApp {
                                     )
                                     .into_any_element(),
                                 (BookmarkCategory::SshConfig, Some(i)) => {
+                                    let i = *matches.aliases.get(i)?;
                                     let host = this.ssh_hosts.get(i)?;
                                     let active =
                                         current_host.as_deref() == Some(host.alias.as_str());
@@ -494,18 +675,18 @@ impl MySftpApp {
                                 }
                                 (BookmarkCategory::Ftp, Some(i)) => this
                                     .render_bookmark_row(
-                                        this.bookmarks.ftp.get(i)?.clone(),
+                                        this.bookmarks.ftp.get(*matches.ftp.get(i)?)?.clone(),
                                         current_id,
                                         cx,
                                     )
                                     .into_any_element(),
                                 (BookmarkCategory::Sftp | BookmarkCategory::S3, Some(i)) => {
                                     let saved = if group == BookmarkCategory::S3 {
-                                        &this.bookmarks.s3
+                                        this.bookmarks.s3.get(*matches.s3.get(i)?)?
                                     } else {
-                                        &this.bookmarks.sftp
+                                        this.bookmarks.sftp.get(*matches.sftp.get(i)?)?
                                     };
-                                    this.render_bookmark_row(saved.get(i)?.clone(), current_id, cx)
+                                    this.render_bookmark_row(saved.clone(), current_id, cx)
                                         .into_any_element()
                                 }
                                 (BookmarkCategory::All, _) => return None,
@@ -513,7 +694,7 @@ impl MySftpApp {
                             Some(
                                 div()
                                     .w_full()
-                                    .h(px(56.))
+                                    .h(px(48.))
                                     .px(px(10.))
                                     .flex()
                                     .flex_col()
@@ -524,6 +705,7 @@ impl MySftpApp {
                         .collect()
                 }),
             )
+            .track_scroll(&self.bookmark_scroll)
             .flex_1()
             .min_h_0()
             .into_any_element()
@@ -531,177 +713,148 @@ impl MySftpApp {
 
         let card = div()
             .id("bookmarks-popup")
-            .w(px(588.))
+            .role(gpui::Role::Dialog)
+            .aria_label(tr("书签与连接"))
+            .w(px(640.))
             .max_w(gpui::relative(0.94))
             .h(popup_height)
-            .rounded(px(14.))
-            .bg(theme::bg_sidebar())
+            .rounded(px(16.))
+            .bg(theme::bg_base())
             .border_1()
-            .border_color(theme::border_strong())
+            .border_color(theme::border())
             .shadow_lg()
             .overflow_hidden()
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                // Bookmarks header
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .px(px(18.))
-                    .h(px(64.))
+                    .gap(px(10.))
+                    .pl(px(19.))
+                    .pr(px(14.))
+                    .h(px(56.))
                     .flex_none()
-                    .bg(theme::bg_surface())
                     .child(
                         div()
+                            .flex_1()
                             .text_size(px(16.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::text_primary())
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(Icon::Bookmark.view(20.).text_color(theme::accent_cyan()))
-                            .child(
-                                div().flex().flex_col().child(tr("书签与连接")).child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(gpui::FontWeight::NORMAL)
-                                        .text_color(theme::text_secondary())
-                                        .child(tr("双击或回车连接")),
-                                ),
-                            ),
+                            .child(tr("书签")),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .id("bm-import-tip")
-                                    .tooltip(crate::terminal::hint(
-                                        tr("选择 JSON 或 CSV 书签文件").to_owned(),
-                                    ))
-                                    .child(tiny_btn(
-                                        "bm-import",
-                                        tr("导入"),
-                                        cx.listener(|s, _, _, cx| s.import_batch(cx)),
-                                    )),
-                            )
-                            .when(category != BookmarkCategory::SshConfig, |d| {
-                                d.child(
-                                    div()
-                                        .id("bm-export-tip")
-                                        .tooltip(crate::terminal::hint(
-                                            tr("按当前筛选导出 JSON 或 CSV").to_owned(),
-                                        ))
-                                        .child(tiny_btn(
-                                            "bm-export",
-                                            tr("导出"),
-                                            cx.listener(|s, _, w, cx| s.export_batch(w, cx)),
-                                        )),
-                                )
-                            })
-                            .child(tiny_btn(
-                                "btn-import-duck",
-                                ".duck",
-                                cx.listener(|this, _, _, cx| this.pick_and_import_duck(cx)),
-                            ))
-                            .child(tool_separator())
-                            .child(action_btn(
-                                "btn-add-bm",
-                                tr("新建"),
-                                theme::accent_cyan(),
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_bookmark_modal(
-                                        window,
-                                        add_default_proto,
-                                        None,
-                                        None,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .child(crate::icons::popup_close("close-bookmarks").on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|s, _, _, cx| s.toggle_bookmarks(cx)),
-                            )),
+                        search_box(
+                            "bookmark-search",
+                            &self.bookmark_filter,
+                            window,
+                            cx,
+                            cx.listener(|s, _, w, cx| s.clear_bookmark_search(w, cx)),
+                        )
+                        .w(px(226.)),
+                    )
+                    .child(file_link(
+                        "btn-add-bm",
+                        Icon::Plus,
+                        tr("新建"),
+                        cx.listener(move |s, _, w, cx| {
+                            s.open_bookmark_modal(w, add_default_proto, None, None, cx)
+                        }),
+                    ))
+                    .child(
+                        crate::icons::popup_close("close-bookmarks")
+                            .role(gpui::Role::Button)
+                            .aria_label(tr("关闭"))
+                            .on_click(cx.listener(|s, _, w, cx| s.close_bookmarks(w, cx))),
                     ),
             )
             .child(
-                // Protocol category tabs
                 div()
                     .id("bookmark-tabs")
-                    .overflow_x_scroll()
-                    .h(px(36.))
+                    .role(gpui::Role::TabList)
+                    .aria_label(tf!("书签分类", "Bookmark Categories"))
+                    .mx(px(16.))
+                    .mb(px(8.))
+                    .h(px(30.))
                     .flex_none()
-                    .px(px(12.))
+                    .p(px(2.))
+                    .gap(px(2.))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .bg(theme::bg_surface())
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(tab_btn(
-                        "bm-cat-all",
-                        tf!("全部 ({total_count})", "All ({total_count})"),
-                        category == BookmarkCategory::All,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::All;
-                            cx.notify();
+                    .rounded(px(8.))
+                    .bg(theme::tint(theme::text_primary(), 0.065))
+                    .children(
+                        [
+                            (
+                                "bm-cat-all",
+                                BookmarkCategory::All,
+                                tf!("全部", "All"),
+                                total_count,
+                            ),
+                            (
+                                "bm-cat-sftp",
+                                BookmarkCategory::Sftp,
+                                "SFTP".into(),
+                                sftp_count,
+                            ),
+                            ("bm-cat-ftp", BookmarkCategory::Ftp, "FTP".into(), ftp_count),
+                            ("bm-cat-s3", BookmarkCategory::S3, "S3".into(), s3_count),
+                            (
+                                "bm-cat-ssh",
+                                BookmarkCategory::SshConfig,
+                                "SSH Config".into(),
+                                alias_count,
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(id, group, title, count)| {
+                            let active = group == category;
+                            let detail = tf!("{title} · {count} 项", "{title} · {count} items");
+                            div()
+                                .id(id)
+                                .role(gpui::Role::Tab)
+                                .aria_label(detail.clone())
+                                .aria_selected(active)
+                                .tooltip(crate::terminal::hint(detail))
+                                .h_full()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .text_size(px(13.))
+                                .text_color(theme::text_secondary())
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .when(active, |d| {
+                                    d.bg(theme::bg_base())
+                                        .shadow_sm()
+                                        .text_color(theme::text_primary())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                })
+                                .when(!active, |d| {
+                                    d.hover(|s| {
+                                        s.text_color(theme::text_primary()).bg(theme::bg_hover())
+                                    })
+                                })
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.pending_delete = None;
+                                    s.selected_bookmark = None;
+                                    s.bookmark_scroll
+                                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                                    s.bookmark_category = group;
+                                    cx.notify();
+                                }))
+                                .child(title)
                         }),
-                    ))
-                    .child(tab_btn(
-                        "bm-cat-sftp",
-                        format!("SFTP ({})", sftp_count),
-                        category == BookmarkCategory::Sftp,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::Sftp;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "bm-cat-ftp",
-                        format!("FTP ({ftp_count})"),
-                        category == BookmarkCategory::Ftp,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::Ftp;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "bm-cat-s3",
-                        format!("S3 ({})", s3_count),
-                        category == BookmarkCategory::S3,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::S3;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(tab_btn(
-                        "bm-cat-ssh",
-                        format!("SSH Config ({})", self.ssh_hosts.len()),
-                        category == BookmarkCategory::SshConfig,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_delete = None;
-                            this.selected_bookmark = None;
-                            this.bookmark_category = BookmarkCategory::SshConfig;
-                            cx.notify();
-                        }),
-                    )),
+                    ),
             )
-            .when(category != BookmarkCategory::SshConfig, |d| {
-                d.child(self.group_bar(cx))
-            })
+            .when(
+                category != BookmarkCategory::SshConfig && self.show_group_filters(),
+                |d| d.child(self.group_bar(cx)),
+            )
             .when_some(self.exchange_notice.clone(), |d, (text, error)| {
                 let color = if error {
                     theme::accent_red()
@@ -731,12 +884,22 @@ impl MySftpApp {
                         )),
                 )
             })
-            .child(list)
+            .child(
+                div()
+                    .id("bookmark-list")
+                    .role(gpui::Role::ListBox)
+                    .aria_label(tr("书签"))
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(list),
+            )
             .when(!mounts.is_empty() || !watches.is_empty(), |d| {
                 d.child(
                     div()
                         .id("mounts")
-                        .max_h(gpui::relative(0.45))
+                        .max_h(gpui::relative(0.28))
                         .overflow_y_scroll()
                         .border_t_1()
                         .border_color(theme::border())
@@ -893,7 +1056,84 @@ impl MySftpApp {
                             }))
                         }),
                 )
-            });
+            })
+            .child(
+                div()
+                    .h(px(48.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .pl(px(10.))
+                    .pr(px(16.))
+                    .bg(theme::bg_surface())
+                    .child(
+                        file_link(
+                            "bm-import",
+                            Icon::Download,
+                            tr("导入"),
+                            cx.listener(|s, _, _, cx| s.import_batch(cx)),
+                        )
+                        .tooltip(crate::terminal::hint(tf!(
+                            "导入 JSON、CSV 或 .duck 书签",
+                            "Import JSON, CSV or .duck bookmarks"
+                        ))),
+                    )
+                    .when(category != BookmarkCategory::SshConfig, |d| {
+                        d.child(
+                            file_link(
+                                "bm-export",
+                                Icon::Upload,
+                                tr("导出"),
+                                cx.listener(|s, _, w, cx| s.export_batch(w, cx)),
+                            )
+                            .tooltip(crate::terminal::hint(tr("按当前筛选导出 JSON 或 CSV"))),
+                        )
+                        .when(!self.show_group_filters(), |d| {
+                            d.child(file_link(
+                                "add-group",
+                                Icon::Plus,
+                                tf!("新建分组", "New Group"),
+                                cx.listener(|s, _, w, cx| s.edit_group(None, w, cx)),
+                            ))
+                        })
+                    })
+                    .child(div().flex_1().min_w_0())
+                    .child(
+                        div()
+                            .id("connect-bookmark")
+                            .role(gpui::Role::Button)
+                            .aria_label(tr("连接"))
+                            .tooltip(crate::terminal::hint(tr("双击或回车连接")))
+                            .h(px(30.))
+                            .px(px(20.))
+                            .rounded(px(7.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(theme::accent_cyan())
+                            .text_color(theme::on_accent())
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .when(
+                                self.selected_bookmark.is_some() && self.pending_delete.is_none(),
+                                |d| {
+                                    d.cursor_pointer().hover(|s| s.opacity(0.88)).on_click(
+                                        cx.listener(|s, _, w, cx| {
+                                            w.focus(&s.focus_handle, cx);
+                                            s.connect_selected(cx);
+                                        }),
+                                    )
+                                },
+                            )
+                            .when(
+                                self.selected_bookmark.is_none() || self.pending_delete.is_some(),
+                                |d| d.opacity(0.4),
+                            )
+                            .child(tr("连接")),
+                    ),
+            );
 
         div()
             .id("bookmarks-backdrop")
@@ -906,8 +1146,65 @@ impl MySftpApp {
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| s.toggle_bookmarks(cx)),
+                cx.listener(|s, _, w, cx| s.close_bookmarks(w, cx)),
             )
             .child(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_protocol_and_search_results_skip_only_the_redundant_heading() {
+        use BookmarkCategory::*;
+        let rows = |groups: &[(BookmarkCategory, usize)]| {
+            visible_bookmark_rows(groups)
+                .map(|row| {
+                    let (kind, _, index) = bookmark_row(groups, row).unwrap();
+                    (kind, index)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(rows(&[]).is_empty());
+        assert!(rows(&[(S3, 0)]).is_empty());
+        assert_eq!(rows(&[(Sftp, 2)]), [(Sftp, Some(0)), (Sftp, Some(1))]);
+        assert_eq!(
+            rows(&[(S3, 1), (SshConfig, 1)]),
+            [
+                (S3, None),
+                (S3, Some(0)),
+                (SshConfig, None),
+                (SshConfig, Some(0))
+            ]
+        );
+    }
+
+    #[test]
+    fn filtered_rows_use_original_indices_and_exclude_unrelated_aliases() {
+        let mut s3 = SftpProfile::new_s3("s3.test");
+        s3.s3.as_mut().unwrap().bucket = Some("release-assets".into());
+        s3.username = Some("private-key".into());
+        assert!(profile_matches(&s3, "assets"));
+        assert!(!profile_matches(&s3, "private-key"));
+        let mut server = SftpProfile::new("web.test");
+        server.nickname = "Release 生产".into();
+        let expected = server.id;
+        let bookmarks = BookmarkGroups::from(vec![SftpProfile::new("test"), s3, server]);
+        let hosts = ["backup", "Release"].map(|name| SshConfigHost {
+            alias: name.into(),
+            hostname: None,
+            user: None,
+            port: None,
+        });
+        let hits = Matches::new(&bookmarks, &hosts, "release");
+        use BookmarkCategory::*;
+        assert_eq!(hits.groups(All, true), [(Sftp, 1), (S3, 1), (SshConfig, 1)]);
+        assert_eq!(hits.groups(All, false), [(Sftp, 1), (S3, 1)]);
+        assert_eq!(hits.groups(SshConfig, false), [(SshConfig, 1)]);
+        assert!(hits.target(&bookmarks, SshConfig, 0) == Some(BookmarkTarget::Alias(1)));
+        assert!(hits.target(&bookmarks, Sftp, 0) == Some(BookmarkTarget::Saved(expected)));
+        assert_eq!(Matches::new(&bookmarks, &hosts, "生产").sftp, [1]);
     }
 }
