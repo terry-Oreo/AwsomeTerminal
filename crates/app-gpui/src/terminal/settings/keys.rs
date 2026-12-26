@@ -198,8 +198,7 @@ impl Workspace {
             .gap(px(12.))
             .pb(px(14.))
             .child(
-                div()
-                    .id("filter-keys")
+                self.setting_target("filter-keys", div().id("filter-keys"))
                     .role(gpui::Role::SearchInput)
                     .aria_label(tf!("搜索操作或快捷键", "Search actions or shortcuts"))
                     .aria_value(editor.query.clone())

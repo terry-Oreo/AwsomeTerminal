@@ -21,6 +21,12 @@ pub(crate) enum FileCommand {
 }
 
 impl MySftpApp {
+    pub(crate) fn ssh_identity(&self) -> Option<crate::terminal::restore::Remote> {
+        let profile = self.bridge.active_profile()?;
+        (profile.protocol == ProtocolKind::Sftp)
+            .then(|| crate::terminal::restore::Remote::from_profile(&profile))
+    }
+
     pub(crate) fn connection_info(&self) -> Option<(String, String, String)> {
         let host = self.connected_label.clone()?;
         let protocol = match self.bridge.active_profile() {
@@ -87,7 +93,7 @@ impl MySftpApp {
             Refresh => self.refresh_current(cx),
             Up => self.go_up_dir(cx),
             NewFolder => {
-                let input = cx.new(|cx| TextInput::new("新文件夹名称", cx).native_input());
+                let input = cx.new(|cx| TextInput::new("新文件夹名称", cx));
                 w.focus(&input.focus_handle(cx), cx);
                 self.modal = Some(ModalState::NewFolder { input });
             }

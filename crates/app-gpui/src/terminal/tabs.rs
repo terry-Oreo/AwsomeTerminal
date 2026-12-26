@@ -1,4 +1,6 @@
 use super::*;
+mod picker;
+pub(super) use picker::Picker;
 
 pub(super) struct FileTab {
     pub file: Entity<MySftpApp>,
@@ -41,7 +43,7 @@ impl TabMenu {
     }
 
     fn width(&self) -> Pixels {
-        px(if self.is_picker() { 320. } else { 196. })
+        px(if self.is_picker() { 410. } else { 196. })
     }
 
     fn step(&mut self, next: bool, count: usize) {
@@ -195,6 +197,44 @@ fn adjacent_tab(next: bool, selected: usize, count: usize) -> Option<usize> {
     Some((selected + if next { 1 } else { count - 1 }) % count)
 }
 
+// Keep short titles when they are unambiguous. Never write the disambiguating
+// suffix back into a user-assigned title.
+fn identify_titles(
+    entries: Vec<(String, Option<String>, Option<Remote>)>,
+    shells: bool,
+) -> Vec<String> {
+    let mut hosts = std::collections::HashMap::new();
+    let mut titles = std::collections::HashMap::new();
+    for (label, _, remote) in &entries {
+        *titles.entry(label.as_str()).or_insert(0) += 1;
+        if let Some(remote) = remote {
+            *hosts.entry(remote.host.as_str()).or_insert(0) += 1;
+        }
+    }
+    let tabs = entries
+        .iter()
+        .map(|(name, path, remote)| {
+            let label = match remote {
+                Some(r)
+                    if hosts[r.host.as_str()] > 1
+                        || titles[name.as_str()] > 1
+                        || r.port.is_some_and(|p| p != 22) =>
+                {
+                    let identity = r.endpoint();
+                    if name == &r.host || *name == identity {
+                        identity
+                    } else {
+                        format!("{name} · {identity}")
+                    }
+                }
+                _ => name.clone(),
+            };
+            (label, path.clone())
+        })
+        .collect();
+    directory_titles(tabs, shells)
+}
+
 /// Use the shortest directory suffix that identifies each connection. Tie-break
 /// identical paths in tab order. User-assigned titles bypass this step entirely.
 fn directory_titles(tabs: Vec<(String, Option<String>)>, include_single: bool) -> Vec<String> {
@@ -273,39 +313,48 @@ impl Workspace {
             self.files
                 .iter()
                 .map(|tab| {
-                    if let Some(custom) = &tab.name {
-                        return (custom.clone(), None);
-                    }
                     let file = tab.file.read(cx);
-                    (
-                        file.tab_title(),
-                        file.connection_info().map(|(_, _, path)| path),
-                    )
+                    let (title, path) = match &tab.name {
+                        Some(custom) => (custom.clone(), None),
+                        None => (
+                            file.tab_title(),
+                            file.connection_info().map(|(_, _, path)| path),
+                        ),
+                    };
+                    (title, path, file.ssh_identity())
                 })
                 .collect()
         } else {
             self.tabs
                 .iter()
                 .map(|tab| {
-                    if let Some(custom) = &tab.name {
-                        return (custom.clone(), None);
-                    }
                     let pane = &tab.panes[tab.active];
                     if pane.exited {
-                        return (tr("已退出").into(), None);
+                        return (
+                            tab.name.clone().unwrap_or_else(|| tr("已退出").into()),
+                            None,
+                            None,
+                        );
                     }
-                    let host = pane.active_remote().map(|r| r.host.as_str());
-                    match pane.active_remote_cwd() {
-                        Some(dir) => (
-                            host.unwrap_or_default().to_owned(),
-                            Some(dir.to_string_lossy().into_owned()),
-                        ),
-                        None => (host.unwrap_or(&pane.title).to_owned(), None),
+                    let remote = pane.active_remote().cloned();
+                    if let Some(custom) = &tab.name {
+                        return (custom.clone(), None, remote);
                     }
+                    let path = pane
+                        .active_remote_cwd()
+                        .map(|dir| dir.to_string_lossy().into_owned());
+                    let title = remote.as_ref().map(|r| r.host.clone()).unwrap_or_else(|| {
+                        if path.is_some() {
+                            String::new()
+                        } else {
+                            pane.title.clone()
+                        }
+                    });
+                    (title, path, remote)
                 })
                 .collect()
         };
-        directory_titles(tabs, !self.show_files)
+        identify_titles(tabs, !self.show_files)
     }
 
     pub(super) fn open_tab_menu(
@@ -319,21 +368,6 @@ impl Workspace {
             self.tab_menu = Some(TabMenu::new(Some(id), x, w.viewport_size().width, 0));
             cx.notify();
         }
-    }
-
-    pub(super) fn open_tab_picker(&mut self, x: Pixels, w: &Window, cx: &mut Context<Self>) {
-        let (selected, count) = self.visible_tab_selection();
-        if count < 2 {
-            return;
-        }
-        self.tab_menu = Some(TabMenu::new(
-            None,
-            x - px(160.),
-            w.viewport_size().width,
-            selected,
-        ));
-        self.tab_picker_scroll.scroll_to_item(selected);
-        cx.notify();
     }
 
     fn choose_tab_menu(&mut self, row: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -352,8 +386,22 @@ impl Workspace {
                 2 => self.close_tab(i, w, cx),
                 _ => {}
             }
-        } else if row < count {
-            self.action(Action::Select(row), w, cx);
+        } else {
+            let entry = self
+                .picker
+                .as_ref()
+                .and_then(|p| p.visible.get(row).map(|&id| &p.choices[id]))
+                .map(|c| (c.owner, c.id));
+            self.dismiss_picker(w, cx);
+            if let Some((owner, id)) = entry {
+                if owner == self.main_window {
+                    self.go_to_choice(id, w, cx);
+                } else if let Some(handle) = owner.downcast::<Self>() {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |s, w, cx| s.go_to_choice(id, w, cx));
+                    });
+                }
+            }
         }
     }
 
@@ -368,7 +416,10 @@ impl Workspace {
                 .clone()
                 .unwrap_or_else(|| tab.file.read(cx).tab_title())
         } else {
-            self.navigation_titles(cx).swap_remove(i)
+            self.tabs[i]
+                .name
+                .clone()
+                .unwrap_or_else(|| self.navigation_titles(cx).swap_remove(i))
         };
         self.rename = Some(Rename {
             caret: value.len(),
@@ -406,7 +457,12 @@ impl Workspace {
     ) -> bool {
         if let Some(mut menu) = self.tab_menu {
             let count = if menu.is_picker() {
-                self.visible_tab_selection().1
+                if let Some(p) = &self.picker
+                    && p.input.read(cx).composing()
+                {
+                    return false;
+                }
+                self.picker.as_ref().map_or(0, |p| p.visible.len())
             } else {
                 3
             };
@@ -418,7 +474,10 @@ impl Workspace {
                     }
                     self.tab_menu = Some(menu);
                 }
-                "enter" | "space" => self.choose_tab_menu(menu.highlighted, w, cx),
+                "escape" => self.dismiss_picker(w, cx),
+                "enter" if count > 0 => self.choose_tab_menu(menu.highlighted, w, cx),
+                _ if menu.is_picker() => return false,
+                "space" => self.choose_tab_menu(menu.highlighted, w, cx),
                 _ => self.tab_menu = None,
             }
             cx.notify();
@@ -486,17 +545,33 @@ impl Workspace {
         self.tab_menu = None;
         if !self.show_files
             && let Some(tab) = self.tabs.get(i)
-            && tab.panes.len() > 1
+            && (tab.panes.len() > 1
+                || tab
+                    .panes
+                    .iter()
+                    .any(|p| p.close_reason(&self.prefs).is_some()))
         {
-            let sessions: Vec<_> = tab.panes.iter().map(|p| p.session.id).collect();
+            let sessions: Vec<_> = tab
+                .panes
+                .iter()
+                .map(|p| (p.session.id, p.close_reason(&self.prefs)))
+                .collect();
             let count = tab.panes.iter().filter(|p| !p.exited).count();
             let name = self.navigation_titles(cx).swap_remove(i);
             let title = tf!("关闭标签“{name}”？", "Close “{name}”?");
             let panes = sessions.len();
-            let message = tf!(
-                "将关闭 {panes} 个分屏并结束其中 {count} 个运行中的会话。",
-                "This will close {panes} panes and end {count} running sessions."
+            let mut message = tf!(
+                "将关闭 {panes} 个分屏，影响 {count} 个活动会话。",
+                "Closing {panes} panes will affect {count} active sessions."
             );
+            let reasons = sessions
+                .iter()
+                .filter_map(|(_, reason)| reason.clone())
+                .collect::<Vec<_>>();
+            if !reasons.is_empty() {
+                message.push('\n');
+                message.push_str(&closing::summary(&reasons));
+            }
             let reply = w.prompt(
                 gpui::PromptLevel::Warning,
                 &title,
@@ -513,10 +588,12 @@ impl Workspace {
                     let _ = main.update(cx, |s, w, cx| {
                         if !s.show_files
                             && let Some(index) = s.tabs.iter().position(|t| {
-                                t.panes
-                                    .iter()
-                                    .map(|p| p.session.id)
-                                    .eq(sessions.iter().copied())
+                                t.panes.len() == sessions.len()
+                                    && t.panes.iter().zip(&sessions).all(|(p, (id, reason))| {
+                                        p.session.id == *id
+                                            && p.close_reason(&s.prefs)
+                                                .is_none_or(|r| Some(&r) == reason.as_ref())
+                                    })
                             })
                         {
                             s.close_confirmed(index, w, cx);
@@ -587,7 +664,8 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             if let Err(e) = task.await {
                 let _ = this.update(cx, |s, cx| {
-                    s.error = Some(tf!("无法打开独立窗口 · {e}", "Could not open window · {e}"));
+                    s.terminal_error =
+                        Some(tf!("无法打开独立窗口 · {e}", "Could not open window · {e}"));
                     cx.notify();
                 });
             }
@@ -612,7 +690,11 @@ impl Workspace {
         let line = crate::text_input::InputLine {
             text,
             caret,
-            selected: edit.selected && !composing,
+            selected: if edit.selected && !composing {
+                0..edit.value.len()
+            } else {
+                0..0
+            },
             focused: true,
             placeholder: false,
             font_size: px(13.),
@@ -919,50 +1001,51 @@ impl Workspace {
             .border_1()
             .border_color(theme::border())
             .bg(theme::bg_elevated())
-            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                s.tab_menu = None;
-                cx.notify();
+            .on_mouse_down_out(cx.listener(|s, _, w, cx| {
+                s.dismiss_picker(w, cx);
             }));
-        let (selected, count) = self.visible_tab_selection();
+        let mut container = div()
+            .id("tab-picker-results")
+            .flex()
+            .flex_col()
+            .max_h(px(358.));
         let picker = state.is_picker();
         let items = [
             (Icon::Edit, tr("重命名标签")),
             (Icon::PopOut, tr("移到独立窗口")),
             (Icon::Close, tr("关闭标签")),
         ];
-        let titles = picker.then(|| self.navigation_titles(cx));
-        if picker {
-            menu = menu
-                .max_h(px(362.))
+        let entries = self.picker.as_ref().filter(|_| picker);
+        if let Some(p) = entries {
+            menu = menu.child(div().mb(px(6.)).child(p.input.clone()));
+            container = container
                 .overflow_y_scroll()
                 .track_scroll(&self.tab_picker_scroll);
+            if p.visible.is_empty() {
+                menu = menu.child(div().p(px(10.)).child(tr("没有匹配项")));
+            }
         }
-        for row in 0..if picker { count } else { items.len() } {
-            let (icon, label) = if let Some(titles) = &titles {
-                (
-                    (row == selected).then_some(Icon::Check),
-                    titles[row].clone(),
-                )
+        for row in 0..entries.map_or(items.len(), |p| p.visible.len()) {
+            let entry = entries.map(|p| &p.choices[p.visible[row]]);
+            let (icon, label) = if let Some(c) = entry {
+                (c.current.then_some(Icon::Check), c.label.clone())
             } else {
                 (Some(items[row].0), items[row].1.to_owned())
             };
-            let binding = if picker {
-                self.prefs
-                    .shortcuts
-                    .hint(&format!("select_tab_{}", row + 1), "")
-            } else {
-                String::new()
-            };
-            menu = menu.child(
+            container = container.child(
                 div()
                     .id(("tab-menu-item", row))
                     .role(gpui::Role::MenuItem)
                     .aria_label(label.clone())
+                    .when_some(entry, |d, c| {
+                        d.aria_description(c.detail.clone())
+                            .aria_selected(state.highlighted == row)
+                    })
                     .flex()
                     .items_center()
                     .flex_none()
                     .gap(px(8.))
-                    .h(px(30.))
+                    .h(px(if picker { 48. } else { 30. }))
                     .px(px(9.))
                     .text_size(px(13.))
                     .rounded(px(7.))
@@ -982,31 +1065,62 @@ impl Workspace {
                                 .when(picker, |i| i.text_color(theme::accent_cyan())),
                         )
                     }))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(picker && !self.show_files, |d| {
-                        d.children(self.grant_label(row))
-                    })
-                    .when(!binding.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme::text_muted())
-                                .child(binding),
-                        )
-                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().child(label))
+                            .when_some(entry, |d, c| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(theme::text_secondary())
+                                        .child(c.detail.clone()),
+                                )
+                            }),
+                    )
                     .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
                         s.choose_tab_menu(row, w, cx);
                     })),
             );
         }
-        menu
+        menu.child(container)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_host_distinguishes_users_and_ports_without_a_working_directory() {
+        let remote = |user: &str, port: u16| {
+            let mut p = core_model::SftpProfile::new("atlas");
+            p.username = Some(user.into());
+            p.port = Some(port);
+            Some(Remote::from_profile(&p))
+        };
+        let tabs = vec![
+            ("build".to_owned(), None, remote("qa", 22)),
+            ("build".to_owned(), None, remote("ops", 2222)),
+        ];
+        assert_eq!(
+            identify_titles(tabs, true),
+            ["build · qa@atlas:22", "build · ops@atlas:2222"]
+        );
+        assert_eq!(
+            identify_titles(vec![("atlas".into(), None, remote("qa", 22))], true),
+            ["atlas"]
+        );
+        assert_eq!(
+            identify_titles(vec![("atlas".into(), None, remote("qa", 2222))], true),
+            ["qa@atlas:2222"]
+        );
+    }
 
     #[test]
     fn tab_picker_stays_in_window_and_wraps_at_both_ends() {

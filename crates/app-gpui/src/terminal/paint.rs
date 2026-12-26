@@ -147,6 +147,7 @@ impl Pane {
         }
         let vi_mode = screen.mode.contains(TermMode::VI);
         let scheme = look.colors();
+        let foregrounds = look.foregrounds(scheme);
         let cursor_accent = if vi_mode {
             scheme.copy_cursor
         } else {
@@ -177,7 +178,18 @@ impl Pane {
             } else {
                 item.fg
             };
-            let mut fg = resolve(ink, screen.colors, &scheme);
+            let normal_background = item.bg == Color::Named(NamedColor::Background)
+                && !flags.intersects(Flags::INVERSE | Flags::DIM)
+                && screen.colors[NamedColor::Background as usize].is_none();
+            let mut fg = resolve(
+                ink,
+                screen.colors,
+                if normal_background {
+                    &foregrounds
+                } else {
+                    &scheme
+                },
+            );
             let mut bg = resolve(item.bg, screen.colors, &scheme);
             let mut draw_bg = item.bg != Color::Named(NamedColor::Background);
             if flags.contains(Flags::INVERSE) {

@@ -1,5 +1,5 @@
 use super::{Action, Pane, Workspace, links, session::special_key, shortcuts::MappingKind};
-use crate::i18n::tr;
+use crate::text_input::{TextInput, editing_shortcut};
 use alacritty_terminal::{
     grid::Scroll,
     index::{Column, Line, Point, Side},
@@ -7,16 +7,16 @@ use alacritty_terminal::{
     term::TermMode,
     vi_mode::ViMotion,
 };
+use gpui::AppContext;
 use gpui::{
     Bounds, ClipboardItem, Context, EntityInputHandler, Focusable, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, ScrollEvent, UTF16Selection, Window, px,
 };
 use std::ops::Range;
 
-#[derive(Clone, Default)]
 pub(super) struct SearchState {
+    pub input: gpui::Entity<TextInput>,
     pub query: String,
-    pub caret_bounds: Option<Bounds<Pixels>>,
     pub regex: bool,
     pub case_sensitive: bool,
     pub invalid_regex: bool,
@@ -190,18 +190,48 @@ impl Workspace {
         }
     }
 
-    fn append_query(&mut self, text: &str) {
-        if let Some(s) = &mut self.search {
-            s.query.extend(
-                text.chars()
-                    .filter(|c| !c.is_control())
-                    .take(512usize.saturating_sub(s.query.chars().count())),
-            );
-            self.find(false, false);
-        }
+    pub(super) fn open_find(
+        &mut self,
+        from_copy_mode: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.weak_entity();
+        let input = cx.new(|cx| {
+            TextInput::new("终端内查找", cx)
+                .embedded()
+                .search(512)
+                .on_change(move |query, _, cx| {
+                    let field = cx.entity_id();
+                    let _ = owner.update(cx, |s, cx| {
+                        if let Some(search) = &mut s.search
+                            && search.input.entity_id() == field
+                        {
+                            search.query = query.to_owned();
+                            s.find(false, false);
+                            cx.notify();
+                        }
+                    });
+                })
+        });
+        w.focus(&input.focus_handle(cx), cx);
+        self.search = Some(SearchState {
+            input,
+            query: String::new(),
+            regex: false,
+            case_sensitive: false,
+            invalid_regex: false,
+            match_count: 0,
+            from_copy_mode,
+        });
     }
 
-    fn handle_copy_mode_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+    fn handle_copy_mode_key(
+        &mut self,
+        ks: &gpui::Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let key = ks.key.as_str();
         let m = ks.modifiers;
         let Some(pane) = self.current() else {
@@ -216,7 +246,7 @@ impl Workspace {
             return false;
         }
         let mut copied: Option<String> = None;
-        let mut open_search: Option<bool> = None;
+        let mut open_search = false;
         let mut exit_mode = false;
         let mut motion: Option<ViMotion> = None;
         let mut visual_toggle: Option<SelectionType> = None;
@@ -270,8 +300,7 @@ impl Workspace {
                 (_, "}", _) => motion = Some(ViMotion::ParagraphDown),
                 ("v", _, false) => visual_toggle = Some(SelectionType::Simple),
                 ("v", _, true) => visual_toggle = Some(SelectionType::Lines),
-                (_, "/", _) => open_search = Some(true),
-                (_, "?", _) => open_search = Some(false),
+                (_, "/" | "?", _) => open_search = true,
                 ("n", _, false) => {
                     self.find(true, true);
                     cx.notify();
@@ -321,12 +350,8 @@ impl Workspace {
             }
         }
 
-        if let Some(fwd) = open_search {
-            self.search = Some(SearchState {
-                from_copy_mode: true,
-                ..Default::default()
-            });
-            let _ = fwd;
+        if open_search {
+            self.open_find(true, w, cx);
         }
         if exit_mode {
             let mut term = term_arc.lock();
@@ -338,7 +363,7 @@ impl Workspace {
         }
         if let Some(text) = copied {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.error = Some(tr("已复制选区到剪贴板").into());
+            self.flash_copy(cx);
         }
         cx.notify();
         true
@@ -430,6 +455,14 @@ impl Workspace {
             }
             return;
         }
+        if self.show_files
+            && editing_shortcut(ks)
+            && w.context_stack()
+                .iter()
+                .any(|c| c.contains("OreoTextInput"))
+        {
+            return;
+        }
         let shortcut = self.prefs.shortcuts.action(ks, self.show_files);
         // Match before the editor's special handling of ⌘← / ⌘→, but never
         // inject input into the PTY underneath a search, editor or IME.
@@ -468,48 +501,41 @@ impl Workspace {
             return;
         }
         let plain_cmd = m.platform && !m.alt && !m.control && !m.shift && !m.function;
-        if self.search.is_some() && self.marked.is_empty() && shortcut.is_none() {
+        // Find owns its input method, clipboard and editing shortcuts. Unbound
+        // keys, including menu-generated Command events, must never reach a PTY.
+        if let Some(search) = &mut self.search {
+            if search.input.read(cx).composing() || editing_shortcut(ks) {
+                return;
+            }
             match key {
                 "escape" => {
                     self.search = None;
-                    self.error = None;
+                    self.marked.clear();
+                    w.focus(&self.focus, cx);
                 }
-                "enter" => self.find(m.shift, true),
-                "backspace" => {
-                    self.search.as_mut().unwrap().query.pop();
-                    self.find(false, false);
-                }
-                "e" if m.platform => {
-                    if let Some(s) = self.search.as_mut() {
-                        s.regex = !s.regex;
+                "enter" if !m.platform => self.find(m.shift, true),
+                "e" | "i" if plain_cmd && shortcut.is_none() => {
+                    if key == "e" {
+                        search.regex = !search.regex;
+                    } else {
+                        search.case_sensitive = !search.case_sensitive;
                     }
                     self.find(false, false);
                 }
-                "i" if m.platform => {
-                    if let Some(s) = self.search.as_mut() {
-                        s.case_sensitive = !s.case_sensitive;
-                    }
-                    self.find(false, false);
-                }
-                "v" if m.platform => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.append_query(&text);
-                    }
-                }
-                _ if !m.platform => return,
-                _ => {
-                    self.search = None;
-                    self.error = None;
-                }
+                _ => match shortcut {
+                    Some(Action::Find) => search
+                        .input
+                        .update(cx, |field, cx| field.focus_and_select(None, w, cx)),
+                    Some(action) => self.action(action, w, cx),
+                    None => return,
+                },
             }
-            if matches!(key, "escape" | "enter" | "backspace" | "v" | "e" | "i") {
-                cx.notify();
-                cx.stop_propagation();
-                w.prevent_default();
-                return;
-            }
+            cx.notify();
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
         }
-        if !self.show_files && self.marked.is_empty() && self.handle_copy_mode_key(ks, cx) {
+        if !self.show_files && self.marked.is_empty() && self.handle_copy_mode_key(ks, w, cx) {
             cx.stop_propagation();
             w.prevent_default();
             return;
@@ -560,6 +586,7 @@ impl Workspace {
                                 let selected = pane.session.term.lock().selection_to_string();
                                 if let Some(text) = selected {
                                     cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    self.flash_copy(cx);
                                 }
                             }
                             "a" => {
@@ -642,11 +669,7 @@ impl Workspace {
             let p = &tab.panes[i];
             let (pt, _) = p.position(e.position);
             let is_remote = p.active_remote().is_some();
-            let cwd = if is_remote {
-                p.shell.remote_cwd.clone()
-            } else {
-                p.shell.cwd.clone()
-            };
+            let cwd = p.active_remote_cwd().cloned();
             let target = {
                 let term = p.session.term.lock();
                 links::detect_link_at(&term, pt, cwd.as_deref(), is_remote).map(|l| l.target)
@@ -702,11 +725,7 @@ impl Workspace {
             let p = &self.tabs[self.active].panes[i];
             let (pt, _) = p.position(e.position);
             let is_remote = p.active_remote().is_some();
-            let cwd = if is_remote {
-                p.shell.remote_cwd.clone()
-            } else {
-                p.shell.cwd.clone()
-            };
+            let cwd = p.active_remote_cwd().cloned();
             let next = {
                 let term = p.session.term.lock();
                 links::detect_link_at(&term, pt, cwd.as_deref(), is_remote)
@@ -843,16 +862,15 @@ impl EntityInputHandler for Workspace {
         }
         self.reset_blink(cx);
         self.marked.clear();
-        if self.operations.is_some() {
+        if self.operations.is_some() || self.tab_menu.is_some() {
             return;
         }
         if self.rename.is_some() {
             self.rename_input(text);
         } else if self.tool.is_some() {
             self.tool_input(text, cx);
-        } else if self.search.is_some() {
-            self.append_query(text);
-        } else if !self.show_files
+        } else if self.search.is_none()
+            && !self.show_files
             && let Some(p) = self.current()
         {
             if !p.session.term.lock().mode().contains(TermMode::VI) {
@@ -890,7 +908,6 @@ impl EntityInputHandler for Workspace {
         self.rename
             .as_ref()
             .map(|edit| edit.bounds)
-            .or_else(|| self.search.as_ref()?.caret_bounds)
             .or_else(|| self.current().map(|p| p.cursor))
     }
     fn character_index_for_point(

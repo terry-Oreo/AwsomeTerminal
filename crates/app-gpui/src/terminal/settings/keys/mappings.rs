@@ -76,14 +76,12 @@ impl Workspace {
         state.keys.cancel();
         self.error = None;
         let input = cx.new(|cx| {
-            TextInput::new(tf!("输入要发送的内容", "Enter what to send"), cx)
-                .native_input()
-                .with_value(
-                    original
-                        .as_ref()
-                        .map(|m| m.value.clone())
-                        .unwrap_or_default(),
-                )
+            TextInput::new(tf!("输入要发送的内容", "Enter what to send"), cx).with_value(
+                original
+                    .as_ref()
+                    .map(|m| m.value.clone())
+                    .unwrap_or_default(),
+            )
         });
         let new = original.is_none();
         state.scroll.set_offset(Default::default());

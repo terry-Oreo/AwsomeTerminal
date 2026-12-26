@@ -83,6 +83,15 @@ pub trait InteractionHandler: Send + Sync {
     ) -> CoreResult<Vec<String>>;
 
     async fn resolve_conflict(&self, ctx: ConflictContext) -> CoreResult<ConflictResolution>;
+
+    /// An interactive Resume decision never authorizes an unverified overwrite.
+    async fn confirm_restart(
+        &self,
+        _local: &std::path::Path,
+        _remote: &RemotePath,
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
 }
 
 /// Configurable non-interactive handler useful for CLI flags, automation, and tests.

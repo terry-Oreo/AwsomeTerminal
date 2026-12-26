@@ -225,7 +225,7 @@ mod tests {
 
 // Reconnect only. A failed upload is deliberately never replayed here.
 pub(super) enum Retry {
-    Profile(Box<SftpProfile>, String),
+    Profile(Box<SftpProfile>, String, OpenLocation),
     Typed(Option<String>),
     External(String, Option<PathBuf>, RemotePath),
     Directory(RemotePath),
@@ -243,7 +243,9 @@ impl MySftpApp {
         }
         window.focus(&self.focus_handle, cx);
         match self.retry.take() {
-            Some(Retry::Profile(profile, _)) => self.connect_profile(*profile, cx),
+            Some(Retry::Profile(profile, _, location)) => {
+                self.connect_from_terminal(*profile, location, cx)
+            }
             Some(Retry::External(name, mount, root)) => self.open_external(name, mount, root, cx),
             Some(Retry::Directory(dir)) => self.navigate_to(dir, cx),
             Some(Retry::Typed(_)) => {
@@ -264,7 +266,7 @@ impl MySftpApp {
                 });
                 return;
             }
-            Some(Retry::Profile(profile, address)) => {
+            Some(Retry::Profile(profile, address, _)) => {
                 if let Some(saved) = self
                     .bridge
                     .list_bookmarks()
@@ -305,7 +307,8 @@ impl MySftpApp {
             theme::text_secondary()
         };
         let target = match self.retry.as_ref() {
-            Some(Retry::Profile(_, address)) => Some(address.clone()),
+            Some(Retry::Profile(_, _, OpenLocation::Reveal(path))) => Some(path.clone()),
+            Some(Retry::Profile(_, address, _)) => Some(address.clone()),
             Some(Retry::Typed(address)) => address.clone(),
             Some(Retry::Directory(dir)) => Some(dir.to_string()),
             Some(Retry::External(_, Some(mount), _)) => Some(mount.display().to_string()),

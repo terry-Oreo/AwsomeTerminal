@@ -12,7 +12,11 @@ macro_rules! slots {
         pub enum Slot { $($key,)* }
         impl Slot {
             pub fn label(self) -> &'static str {
-                match self { $(Self::$key => if crate::i18n::english() { $en } else { $zh },)* }
+                let (zh, en) = self.labels();
+                if crate::i18n::english() { en } else { zh }
+            }
+            pub fn labels(self) -> (&'static str, &'static str) {
+                match self { $(Self::$key => ($zh, $en),)* }
             }
         }
     }
@@ -137,6 +141,8 @@ pub struct Edits {
     pub dark: BTreeMap<Slot, u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bright_bold: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_contrast: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

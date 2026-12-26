@@ -251,6 +251,9 @@ async fn sample(target: Target, probe: Probe) -> Option<Reading> {
 #[derive(Default)]
 struct Series {
     last: Option<Sample>,
+    sampled: Option<Instant>,
+    interval: Option<Duration>,
+    requested: Option<Instant>,
     disk: Option<Disk>,
     values: VecDeque<[f64; 5]>,
     pending: Option<u64>,
@@ -264,8 +267,14 @@ impl Series {
         let (reading, disk) = match reading {
             Some(Reading::Full(sample)) => (Some(sample), sample.disk),
             Some(Reading::Disk(disk)) => (None, Some(disk)),
-            None => (None, None),
+            // Preserve the last good values, graph and rate baseline on a timeout.
+            None => return,
         };
+        self.sampled = Some(reading.map_or_else(Instant::now, |s| s.at));
+        self.interval = self
+            .last
+            .zip(reading)
+            .map(|(a, b)| b.at.saturating_duration_since(a.at));
         self.disk = disk;
         if let (Some(last), Some(now)) = (self.last, reading) {
             if self.values.len() == POINTS {
@@ -277,6 +286,30 @@ impl Series {
         }
         self.last = reading;
     }
+
+    fn freshness(&self, now: Instant, detail: bool) -> Option<String> {
+        let age = self.sampled.map(|at| now.saturating_duration_since(at));
+        let mut text = if self.failed {
+            tf!("采样失败", "Update failed")
+        } else {
+            String::new()
+        };
+        if let Some(age) = age.filter(|a| detail || self.failed || *a >= PERIOD * 2) {
+            let n = age.as_secs();
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            text.push_str(&tf!("{n} 秒前", "{n}s ago"));
+        }
+        if detail && let Some(elapsed) = self.interval.filter(|d| *d >= PERIOD * 2) {
+            let n = elapsed.as_secs();
+            text.push_str(&tf!(
+                " · 网络速率为 {n} 秒均值",
+                " · Rates averaged over {n}s"
+            ));
+        }
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 #[derive(Default)]
@@ -284,6 +317,7 @@ pub(super) struct Monitor {
     details: bool,
     machines: HashMap<(Target, Probe), Series>,
     next_request: u64,
+    visible: Option<(Target, Probe)>,
     runtime: OnceLock<std::io::Result<tokio::runtime::Runtime>>,
 }
 
@@ -317,6 +351,7 @@ impl Monitor {
         let id = self.next_request;
         self.next_request += 1;
         series.pending = Some(id);
+        series.requested = Some(Instant::now());
         Some(Request { target, probe, id })
     }
 
@@ -413,6 +448,29 @@ impl Workspace {
         .detach();
     }
 
+    // Check transitions during rendering, including pane focus and the files
+    // workspace. A fresh cached series needs no additional SSH command.
+    pub(super) fn sync_visible_machine(&mut self, cx: &mut Context<Self>) {
+        let visible = self
+            .current()
+            .filter(|p| !self.show_files && !p.exited)
+            .map(Pane::target)
+            .zip(self.prefs.status.probe());
+        if visible != self.monitor.visible {
+            self.monitor.visible = visible;
+            self.monitor.details = false;
+            if let Some(key) = visible
+                && self
+                    .monitor
+                    .machines
+                    .get(&key)
+                    .is_none_or(|s| s.sampled.is_none_or(|t| t.elapsed() >= PERIOD * 2))
+            {
+                self.poll_machines(cx);
+            }
+        }
+    }
+
     pub(super) fn poll_machines(&mut self, cx: &mut Context<Self>) {
         self.refresh_transfer_count(cx);
         let visible = self
@@ -431,6 +489,12 @@ impl Workspace {
             if pane.inferred_remote.is_some() {
                 live.insert(Target::Local);
             }
+        }
+        if let Some(key) = visible.zip(self.prefs.status.probe())
+            && let Some(series) = self.monitor.machines.get(&key)
+            && series.requested.is_some_and(|t| t.elapsed() < PERIOD)
+        {
+            return;
         }
         let Some(request) = self
             .monitor
@@ -654,6 +718,20 @@ impl Workspace {
                                 .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_details(cx))),
                         ),
                 )
+                .when_some(
+                    self.series(pane)
+                        .and_then(|s| s.freshness(Instant::now(), true)),
+                    |d, label| {
+                        d.child(
+                            div()
+                                .px(px(6.))
+                                .pb(px(4.))
+                                .text_size(px(12.))
+                                .text_color(theme::text_secondary())
+                                .child(label),
+                        )
+                    },
+                )
                 .children(self.metrics(pane).map(|metric| {
                     let label = if metric.item == status::Item::Disk {
                         tf!("系统盘", "System Disk")
@@ -704,8 +782,13 @@ impl Workspace {
     pub(super) fn charts(&self, pane: &Pane, width: Pixels, cx: &mut Context<Self>) -> gpui::Div {
         use status::{Item, Style};
         let options = &self.prefs.status;
+        let series = self.series(pane);
+        let age = series.and_then(|s| s.freshness(Instant::now(), false));
         if !options.expanded {
-            let label = tf!("资源详情", "Resource Details");
+            let mut label = tf!("资源详情", "Resource Details");
+            if let Some(age) = &age {
+                label.push_str(&format!(" · {age}"));
+            }
             return div().flex_none().child(
                 div()
                     .id("status-resources")
@@ -726,10 +809,10 @@ impl Workspace {
                     .when(self.monitor.details, |d| {
                         d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
                     })
+                    .when(age.is_some(), |d| d.text_color(theme::accent_amber()))
                     .child(Icon::Activity.view(16.)),
             );
         }
-        let series = self.series(pane);
         let mut bar = div()
             .flex_none()
             .flex()
@@ -741,6 +824,23 @@ impl Workspace {
             }))
             .text_size(px(12.))
             .text_color(theme::text_secondary());
+        let mut width = width;
+        if let Some(label) = age {
+            width -= px(122.);
+            bar = bar.child(
+                div()
+                    .id("sample-age")
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .tooltip(tabs::hint(label.clone()))
+                    .text_color(theme::accent_amber())
+                    .max_w(px(112.))
+                    .truncate()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_details(cx)))
+                    .child(label),
+            );
+        }
         let plan = layout(
             options,
             width,
@@ -974,7 +1074,29 @@ mod tests {
         }
         assert_eq!(s.values.len(), POINTS);
         s.update(None);
-        assert!(s.values.is_empty() && s.failed);
+        assert_eq!(s.values.len(), POINTS);
+        assert!(s.failed && s.last.is_some());
+    }
+
+    #[test]
+    fn stale_metrics_keep_history_and_report_sample_age_including_disk_only() {
+        let mut series = Series::default();
+        let mut sample = Sample::parse("oreo 20 100 50 100 0 0 200 400 100 20").unwrap();
+        series.update(Some(Reading::Full(sample)));
+        assert!(series.freshness(sample.at + PERIOD, false).is_none());
+        sample.at += Duration::from_secs(60);
+        assert!(series.freshness(sample.at, false).unwrap().contains("60"));
+        series.update(Some(Reading::Full(sample)));
+        assert!(series.freshness(sample.at, true).unwrap().contains("60"));
+        series.update(None);
+        assert_eq!(series.values.len(), 1);
+        assert!(series.freshness(sample.at, false).is_some());
+        let mut disk = Series::default();
+        disk.update(Some(Reading::Disk(sample.disk.unwrap())));
+        let now = disk.sampled.unwrap() + Duration::from_secs(60);
+        disk.update(None);
+        assert_eq!(disk.disk, sample.disk);
+        assert!(disk.freshness(now, false).unwrap().contains("60"));
     }
     #[test]
     fn disk_capacity_is_optional_and_never_a_fake_zero() {

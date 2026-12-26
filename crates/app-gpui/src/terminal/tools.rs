@@ -53,6 +53,15 @@ impl SearchTarget {
     }
 }
 
+#[derive(Default)]
+pub(super) struct SearchPage {
+    older: std::collections::HashMap<uuid::Uuid, SearchTarget>,
+    invalid: bool,
+    resized: bool,
+}
+
+const PAGE_SIZE: usize = 50;
+
 struct SearchPane {
     session: uuid::Uuid,
     title: String,
@@ -61,16 +70,36 @@ struct SearchPane {
 }
 
 impl SearchPane {
-    fn scan(&self, re: &mut RegexSearch, request: &Weak<()>, hits: &mut Vec<Hit>) {
-        let limit = hits.len() + 50;
+    fn scan(
+        &self,
+        re: &mut RegexSearch,
+        request: &Weak<()>,
+        hits: &mut Vec<Hit>,
+        page: &mut SearchPage,
+    ) {
+        let limit = hits.len() + PAGE_SIZE;
+        let mut cursor = page.older.remove(&self.session);
         let mut next: Option<i64> = None;
         // Bound each critical section so rendering and output parsing can run
         // between blocks even on a miss across 200,000 history rows.
-        while request.strong_count() > 0 && hits.len() < limit {
+        while request.strong_count() > 0 {
             let term = self.term.lock();
             let scroll = self.scrolled.load(Ordering::Relaxed);
             let bottom = term.bottommost_line().0;
-            let last = next.map_or(i64::from(bottom), |row| row - scroll);
+            // A continuation points at the first unseen match, even if it
+            // shares a row with the last hit on the previous page.
+            let (last, column) = if let Some(target) = cursor.take() {
+                let Some((_, end)) = target.positions(&term, scroll) else {
+                    page.resized = true;
+                    return;
+                };
+                (i64::from(end.line.0), end.column)
+            } else {
+                (
+                    next.map_or(i64::from(bottom), |row| row - scroll),
+                    term.last_column(),
+                )
+            };
             if last < i64::from(term.topmost_line().0) {
                 break;
             }
@@ -86,10 +115,21 @@ impl SearchPane {
             {
                 first -= 1i32;
             }
-            let start = Point::new(last, term.last_column());
+            let start = Point::new(last, column);
             let end = Point::new(first, Column(0));
-            for m in RegexIter::new(start, end, Direction::Left, &term, re).take(limit - hits.len())
-            {
+            for m in RegexIter::new(start, end, Direction::Left, &term, re) {
+                let target = SearchTarget {
+                    group: self.title.clone(),
+                    session: self.session,
+                    start: *m.start(),
+                    end: *m.end(),
+                    scroll,
+                    columns: term.columns(),
+                };
+                if hits.len() == limit {
+                    page.older.insert(self.session, target);
+                    return;
+                }
                 let text = term.bounds_to_string(
                     Point::new(m.start().line, Column(0)),
                     Point::new(m.end().line, term.last_column()),
@@ -97,14 +137,7 @@ impl SearchPane {
                 hits.push(Hit {
                     label: text.trim().to_owned(),
                     value: None,
-                    target: Some(SearchTarget {
-                        group: self.title.clone(),
-                        session: self.session,
-                        start: *m.start(),
-                        end: *m.end(),
-                        scroll,
-                        columns: term.columns(),
-                    }),
+                    target: Some(target),
                 });
             }
             next = Some(i64::from(first.0) - 1 + scroll);
@@ -114,6 +147,11 @@ impl SearchPane {
 
 impl Workspace {
     fn start_global_search(&mut self, cx: &mut Context<Self>) {
+        if self.global_search.is_some() {
+            return;
+        }
+        let mut page = std::mem::take(&mut self.global_page);
+        let more = !page.older.is_empty();
         let pattern =
             super::input::build_search_pattern(&self.tool_query, self.tool_regex, self.tool_case);
         // Collect only thread-safe terminal handles here. Never borrow another
@@ -122,6 +160,9 @@ impl Workspace {
         let mut collect = |workspace: &Self, window: String| {
             for (t, tab) in workspace.tabs.iter().enumerate() {
                 for (i, p) in tab.panes.iter().enumerate() {
+                    if more && !page.older.contains_key(&p.session.id) {
+                        continue;
+                    }
                     let name = tab.name.as_deref().unwrap_or(&p.title);
                     panes.push(SearchPane {
                         title: format!("{}  ·  {}.{}  {}", window, t + 1, i + 1, name),
@@ -152,22 +193,33 @@ impl Workspace {
         let task = cx.background_executor().spawn(async move {
             delay.await;
             let mut hits = Vec::new();
-            if request.strong_count() > 0
-                && let Ok(mut re) = RegexSearch::new(&pattern)
-            {
-                for pane in panes {
-                    pane.scan(&mut re, &request, &mut hits);
+            if request.strong_count() > 0 {
+                page.older
+                    .retain(|id, _| panes.iter().any(|p| p.session == *id));
+                match RegexSearch::new(&pattern) {
+                    Ok(mut re) => {
+                        for pane in panes {
+                            pane.scan(&mut re, &request, &mut hits, &mut page);
+                        }
+                    }
+                    Err(_) => page.invalid = true,
                 }
             }
-            (request, hits)
+            (request, hits, page)
         });
         cx.spawn(async move |this, cx| {
-            let (request, hits) = task.await;
+            let (request, hits, page) = task.await;
             let _ = this.update(cx, |s, cx| {
                 if request.strong_count() > 0 && s.tool == Some(Tool::Global) {
                     s.global_search = None;
-                    s.hits = hits;
-                    s.tool_index = 0;
+                    s.global_page = page;
+                    if !more {
+                        s.hits.clear();
+                    }
+                    if !hits.is_empty() {
+                        s.tool_index = s.hits.len();
+                        s.hits.extend(hits);
+                    }
                     cx.notify();
                 }
             });
@@ -211,6 +263,7 @@ impl Workspace {
     }
     pub(super) fn refresh_tool(&mut self, cx: &mut Context<Self>) {
         self.global_search = None;
+        self.global_page = Default::default();
         self.tool_index = 0;
         let query = self.tool_query.to_lowercase();
         self.hits = match self.tool {
@@ -479,6 +532,11 @@ impl Workspace {
             return true;
         }
         match k.key.as_str() {
+            "enter" if k.modifiers.shift && self.tool == Some(Tool::Global) => {
+                if !self.global_page.older.is_empty() {
+                    self.start_global_search(cx);
+                }
+            }
             "enter" => self.choose_hit(self.tool_index, w, cx),
             "up" => self.tool_index = self.tool_index.saturating_sub(1),
             "down" | "tab" => {
@@ -788,7 +846,60 @@ impl Workspace {
                             }),
                     )
                 })
+                .when(
+                    tool == Tool::Global && !self.global_page.older.is_empty(),
+                    |d| {
+                        let count = self.global_page.older.len();
+                        let label = tf!(
+                            "{count} 个分屏还有更早的结果 · 继续加载 ⇧↩",
+                            "Older results in {count} panes · Load more ⇧↩"
+                        );
+                        d.child(
+                            div()
+                                .id("more-global-matches")
+                                .role(gpui::Role::Button)
+                                .aria_label(label.clone())
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .text_color(theme::accent_cyan())
+                                .px(px(10.))
+                                .py(px(4.))
+                                .child(label)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.start_global_search(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                )
+                .when(tool == Tool::Global && self.global_page.resized, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::accent_amber())
+                            .child(tf!(
+                                "终端尺寸或历史已改变，请重新搜索",
+                                "Terminal size or history changed. Search again."
+                            )),
+                    )
+                })
+                .when(
+                    tool == Tool::Global && !self.hits.is_empty() && self.global_search.is_some(),
+                    |d| d.child(div().text_size(px(12.)).child(tr("正在搜索…"))),
+                )
                 .when(tool != Tool::PasteEdit && self.hits.is_empty(), |d| {
+                    if tool == Tool::Global && self.global_page.invalid {
+                        return d.child(
+                            div()
+                                .py(px(14.))
+                                .text_center()
+                                .text_color(theme::accent_red())
+                                .child(tf!(
+                                    "正则表达式无效，请检查语法",
+                                    "Invalid regular expression. Check the syntax."
+                                )),
+                        );
+                    }
                     d.child(
                         div()
                             .py(px(14.))
@@ -908,6 +1019,7 @@ mod tests {
             &mut RegexSearch::new("needle").unwrap(),
             &request,
             &mut hits,
+            &mut SearchPage::default(),
         );
         assert_eq!(hits.len(), 1);
         let target = hits[0].target.as_ref().unwrap();
@@ -918,10 +1030,21 @@ mod tests {
             .positions(&pane.term.lock(), target.scroll + 2)
             .unwrap();
         assert_eq!(start.line.0, target.start.line.0 - 2);
-        pane.scan(&mut RegexSearch::new("other").unwrap(), &request, &mut hits);
+        let mut page = SearchPage::default();
+        let mut re = RegexSearch::new("other").unwrap();
+        pane.scan(&mut re, &request, &mut hits, &mut page);
         assert_eq!(hits.len(), 51);
+        assert_eq!(page.older.len(), 1);
+        let cursor = page.older[&session.id].start;
+        pane.scan(&mut re, &request, &mut hits, &mut page);
+        assert_eq!(hits[51].target.as_ref().unwrap().start, cursor);
+        assert_eq!(hits.len(), 101);
+        while !page.older.is_empty() {
+            pane.scan(&mut re, &request, &mut hits, &mut page);
+        }
+        assert_eq!(hits.len(), 384);
         drop(active);
-        pane.scan(&mut RegexSearch::new("other").unwrap(), &request, &mut hits);
-        assert_eq!(hits.len(), 51);
+        pane.scan(&mut re, &request, &mut hits, &mut page);
+        assert_eq!(hits.len(), 384);
     }
 }

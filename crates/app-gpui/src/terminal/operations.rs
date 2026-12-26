@@ -121,8 +121,9 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| TextInput::new(hint, cx).with_value(initial).native_input());
+        let input = cx.new(|cx| TextInput::new(hint, cx).with_value(initial));
         self.tab_menu = None;
+        self.picker = None;
         self.rename = None;
         self.marked.clear();
         w.focus(&input.focus_handle(cx), cx);

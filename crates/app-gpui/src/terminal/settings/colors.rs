@@ -32,7 +32,7 @@ impl Group {
     }
 
     fn modified(self, edits: &Edits, scope: Scope) -> bool {
-        (self == Self::Ansi && edits.bright_bold.is_some())
+        (self == Self::Ansi && (edits.bright_bold.is_some() || edits.minimum_contrast.is_some()))
             || self
                 .slots()
                 .iter()
@@ -45,6 +45,7 @@ impl Group {
         }
         if self == Self::Ansi {
             edits.bright_bold = None;
+            edits.minimum_contrast = None;
         }
     }
 }
@@ -66,6 +67,9 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    pub(super) fn show_ansi(&mut self) {
+        self.group = Group::Ansi;
+    }
     pub(super) fn editing(&self) -> bool {
         self.draft.is_some()
     }
@@ -100,7 +104,7 @@ fn channel(color: u32, index: usize, value: u8) -> u32 {
     u32::from_be_bytes(bytes)
 }
 
-fn button(
+pub(super) fn button(
     id: &'static str,
     title: impl Into<gpui::SharedString>,
     primary: bool,
@@ -224,10 +228,18 @@ impl Workspace {
             .items_center()
             .justify_between()
             .gap(px(6.))
-            .child(caption(tf!(
-                "同一配置的标签共享修改。点按「＋」可复制配置。",
-                "Tabs using this profile share edits. Choose + to duplicate it."
-            )))
+            .child(caption({
+                let name = profile_label(theme::scheme(self.prefs.scheme).name);
+                let count = self
+                    .prefs
+                    .custom_colors
+                    .get(&self.prefs.scheme)
+                    .map_or(0, |e| e.preset.len() + e.light.len() + e.dark.len());
+                tf!(
+                    "方案 · {name} · 已自定义 {count} 项颜色",
+                    "Preset · {name} · {count} custom colors"
+                )
+            }))
             .child(
                 button(
                     "edit-colors",
@@ -254,7 +266,7 @@ impl Workspace {
     }
 
     fn color_preview(&self) -> gpui::Div {
-        let colors = self.prefs.colors();
+        let colors = self.prefs.foregrounds(self.prefs.colors());
         div()
             .flex()
             .items_center()
@@ -393,6 +405,20 @@ impl Workspace {
         } else {
             body = body.child(self.color_preview());
         }
+        if group == Group::Ansi {
+            let label = tf!("增强前景对比度", "Enhance text contrast");
+            let enabled = self.prefs.minimum_contrast();
+            body = body.child(section()
+                .child(row(label.clone()).child(
+                    self.setting_target("minimum-contrast", switch_control("minimum-contrast", label, enabled))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.update_colors(|edits| edits.minimum_contrast = (!enabled).then_some(true), cx);
+                        }))))
+                .child(caption(tf!(
+                    "按不透明背景检查原色。! 表示低于 4.5∶1。增强仅调整默认底色上的正文与 ANSI 前景，不改原色。",
+                    "Original ratios on the opaque base. ! marks values below 4.5∶1. Enhancement affects only text and ANSI foregrounds on the default background."
+                ))));
+        }
         let parts: &[(String, &[Slot])] = match group {
             Group::Interface => &[
                 (tf!("窗口与面板", "Windows and panels"), &INTERFACE[..6]),
@@ -413,7 +439,12 @@ impl Workspace {
                     let changed = edits.is_some_and(|e| e.colors(scope).contains_key(&key));
                     let value = key.value(scheme);
                     let code = format!("#{value:06X}");
-                    let tip = format!("{}  {code}", key.label());
+                    let ratio = theme::contrast(rgb(value), rgb(scheme.base));
+                    let tip = if group == Group::Ansi {
+                        format!("{}  {code} · {ratio:.2} ∶ 1", key.label())
+                    } else {
+                        format!("{}  {code}", key.label())
+                    };
                     row = row.child(
                         button_base(div().id(("color-well", key as usize)), tip.clone())
                             .flex_1()
@@ -440,10 +471,25 @@ impl Workspace {
                             })
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
                                     .text_size(px(11.))
+                                    .line_height(px(13.))
                                     .font_family(theme::mono_font())
                                     .text_color(theme::text_secondary())
-                                    .child(code),
+                                    .child(code)
+                                    .when(group == Group::Ansi, |d| {
+                                        let low = ratio < 4.5;
+                                        d.child(
+                                            div()
+                                                .when(low, |d| d.text_color(theme::accent_amber()))
+                                                .child(format!(
+                                                    "{}{ratio:.2} ∶ 1",
+                                                    if low { "! " } else { "" }
+                                                )),
+                                        )
+                                    }),
                             )
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.edit_color(key, scope, value, w, cx)
@@ -459,18 +505,24 @@ impl Workspace {
         }
         if group == Group::Ansi {
             let title = tf!("粗体使用高亮色", "Use bright colors for bold text");
-            body = body.child(section().child(row(title.clone()).child(
-                switch_control("bright-bold", title, scheme.bright_bold).on_click(cx.listener(
-                    |s, _, _, cx| {
-                        let value = !s.prefs.colors().bright_bold;
-                        let default = theme::scheme(s.prefs.scheme).bright_bold;
-                        s.update_colors(
-                            |e| e.bright_bold = (value != default).then_some(value),
-                            cx,
-                        );
-                    },
-                )),
-            )));
+            body = body.child(
+                section().child(
+                    row(title.clone()).child(
+                        self.setting_target(
+                            "bright-bold",
+                            switch_control("bright-bold", title, scheme.bright_bold),
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            let value = !s.prefs.colors().bright_bold;
+                            let default = theme::scheme(s.prefs.scheme).bright_bold;
+                            s.update_colors(
+                                |e| e.bright_bold = (value != default).then_some(value),
+                                cx,
+                            );
+                        })),
+                    ),
+                ),
+            );
         }
         body
     }
@@ -484,6 +536,23 @@ enum Finish {
 }
 
 impl Workspace {
+    pub(super) fn jump_to_color(&mut self, key: Slot, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.settings else {
+            return;
+        };
+        let group = if ANSI.contains(&key) {
+            Group::Ansi
+        } else if TERMINAL.contains(&key) {
+            Group::Terminal
+        } else {
+            Group::Interface
+        };
+        state.colors.group = group;
+        let scope = group.scope(self.prefs.ui_appearance);
+        let value = key.value(self.prefs.colors());
+        self.edit_color(key, scope, value, w, cx);
+    }
+
     fn edit_color(
         &mut self,
         key: Slot,
@@ -872,6 +941,25 @@ impl Workspace {
         }
         let controls = section()
             .child(entry)
+            .when(
+                parsed.is_some()
+                    && contrast < 4.5
+                    && (ANSI.contains(&draft.key) || draft.key == Slot::Foreground),
+                |d| {
+                    let suggested = theme::legible_foreground(value, paper);
+                    d.child(
+                        button(
+                            "suggest-color",
+                            tf!(
+                                "预览建议颜色  #{suggested:06X}",
+                                "Preview suggestion  #{suggested:06X}"
+                            ),
+                            false,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| s.replace_color(suggested, cx))),
+                    )
+                },
+            )
             .children((0..3).map(|i| self.channel_slider(i, value, cx)))
             .child(samples);
         let footer = div()
@@ -953,6 +1041,7 @@ mod tests {
         edits.preset.insert(Slot::Window, 3);
         edits.dark.insert(Slot::Window, 4);
         edits.bright_bold = Some(true);
+        edits.minimum_contrast = Some(true);
         Group::Ansi.reset(&mut edits, Scope::Preset);
         assert!(!Group::Ansi.modified(&edits, Scope::Preset));
         assert_eq!(edits.preset[&Slot::Background], 2);

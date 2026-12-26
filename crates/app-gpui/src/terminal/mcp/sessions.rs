@@ -203,7 +203,7 @@ mod tests {
             shell: Default::default(),
             remote: None,
             inferred_remote: None,
-            saved_local_profile: None,
+            profile_route: Default::default(),
             title: format!("shell {id}"),
             exited: false,
             bounds: Default::default(),

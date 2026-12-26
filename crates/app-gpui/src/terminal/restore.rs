@@ -55,6 +55,8 @@ impl SavedTab {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct SavedPane {
+    #[serde(default)]
+    pub profile_route: Option<appearance::ProfileRoute>,
     pub id: Uuid,
     pub cwd: Option<PathBuf>,
     pub remote: Option<Remote>,
@@ -223,6 +225,7 @@ impl Workspace {
                         .panes
                         .iter()
                         .map(|p| SavedPane {
+                            profile_route: Some(p.profile_route),
                             id: p.session.id,
                             cwd: if p.remote.is_some() {
                                 p.active_remote_cwd().cloned()
@@ -243,7 +246,7 @@ impl Workspace {
         }
         let data = self.capture_layout(w);
         if let Err(e) = save_window(self.main_window.window_id(), data) {
-            self.error = Some(tf!("布局保存失败 · {e}", "Could not save layout · {e}"))
+            self.terminal_error = Some(tf!("布局保存失败 · {e}", "Could not save layout · {e}"))
         }
     }
     // A named layout is reusable. Never attach to an existing PTY or copy its grants.
@@ -275,7 +278,18 @@ impl Workspace {
         } else {
             Action::Restart(pane.cwd.clone().filter(|d| d.is_dir()))
         };
-        self.open_pane(&action, None, profile_index, cx)
+        let mut opened = self.open_pane(&action, None, profile_index, cx)?;
+        // Named layouts resolve by profile name. Old numeric routes may refer
+        // to a different profile after the user edits the profile list.
+        if opened.profile_route.current() != profile_index
+            || pane.profile_route.is_some_and(|route| route.pinned)
+        {
+            opened.profile_route.select(
+                profile_index,
+                pane.profile_route.is_some_and(|route| route.pinned),
+            );
+        }
+        Ok(opened)
     }
 
     pub(super) fn restore_tabs(&mut self, saved: Snapshot, cx: &mut Context<Self>) {
@@ -361,6 +375,7 @@ mod tests {
             profile_name: Some(prefs.name.clone()),
             active: 0,
             panes: vec![SavedPane {
+                profile_route: None,
                 id: Uuid::new_v4(),
                 remote: None,
                 cwd: None,

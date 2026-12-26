@@ -157,13 +157,13 @@ pub fn detect_link_in_text(
             continue;
         }
         if is_remote {
-            let resolved = if raw_path.starts_with('/') {
+            let resolved = if raw_path.starts_with('/') || raw_path.starts_with("~/") {
                 raw_path.to_owned()
             } else if let Some(base) = cwd {
                 format!(
                     "{}/{}",
                     base.to_string_lossy().trim_end_matches('/'),
-                    raw_path.trim_start_matches("./")
+                    raw_path.strip_prefix("./").unwrap_or(raw_path)
                 )
             } else {
                 continue;
@@ -203,6 +203,23 @@ pub fn detect_link_at<T: EventListener>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_links_preserve_parents_and_resolve_home_on_the_server() {
+        for (text, expected) in [
+            ("~/app.v2", "~/app.v2"),
+            ("../README", "/srv/current/../README"),
+            ("./src/main.rs:12", "/srv/current/src/main.rs"),
+        ] {
+            assert_eq!(
+                detect_link_in_text(text, 3, Some(Path::new("/srv/current")), true)
+                    .unwrap()
+                    .2,
+                LinkTarget::RemotePath(expected.into())
+            );
+        }
+        assert!(detect_link_in_text("./src", 3, None, true).is_none());
+    }
 
     #[test]
     fn detects_urls_and_trims_trailing_punctuation() {

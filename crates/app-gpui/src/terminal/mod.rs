@@ -1,7 +1,9 @@
+mod accessibility;
 mod appearance;
 pub(crate) mod askpass;
 mod blink;
 mod chrome;
+mod closing;
 pub(crate) mod host;
 mod layout;
 mod links;
@@ -74,6 +76,7 @@ pub struct Preferences {
     status: status::Status,
     ssh_sidebar_right: bool,
     pub restore: bool,
+    confirm_unknown: bool,
     pub debug_mode: bool,
 }
 
@@ -87,7 +90,7 @@ struct Pane {
     shell: shell::ShellState,
     remote: Option<Remote>,
     inferred_remote: Option<Remote>,
-    saved_local_profile: Option<usize>,
+    profile_route: appearance::ProfileRoute,
     title: String,
     exited: bool,
     bounds: Bounds<Pixels>,
@@ -138,12 +141,13 @@ pub struct Workspace {
     bridge: Arc<std::sync::OnceLock<Arc<BackendBridge>>>,
     files: Vec<FileTab>,
     tab_menu: Option<tabs::TabMenu>,
+    picker: Option<tabs::Picker>,
     tab_picker_scroll: gpui::ScrollHandle,
     tab_scroll: gpui::ScrollHandle,
     rename: Option<tabs::Rename>,
     file_index: usize,
     activity: Option<Entity<Activity>>,
-    transfer_count: usize,
+    transfer_count: (usize, usize),
     activity_return_focus: Option<FocusHandle>,
     debug: Option<Entity<crate::debug::DebugMonitor>>,
     settings: Option<Settings>,
@@ -162,12 +166,15 @@ pub struct Workspace {
     marked: String,
     search: Option<input::SearchState>,
     error: Option<String>,
+    terminal_error: Option<String>,
+    copied: Option<gpui::Task<()>>,
     sliding: bool,
     divider: Option<Divider>,
     maximized: bool,
     blink: blink::Blink,
     hits: Vec<tools::Hit>,
     global_search: Option<Arc<()>>,
+    global_page: tools::SearchPage,
     tool: Option<tools::Tool>,
     tool_query: String,
     tool_index: usize,
@@ -192,7 +199,9 @@ enum Action {
     Restart(Option<PathBuf>),
     Profile(usize),
     NewProfile,
-    DeleteProfile(usize),
+    DeleteProfile,
+    UndoDeleteProfile,
+    PinProfile,
     Scrollback(i8),
     Scheme(usize),
     Font(bool),
@@ -228,6 +237,8 @@ enum Action {
     Select(usize),
     Split(bool),
     Close,
+    ConfirmedClose,
+    ProtectUnknown,
     Files,
     EditLocation,
     Progress,
@@ -263,6 +274,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         hotkey::track(window);
+        Self::install_close_guard(window, cx);
         let fonts = window.text_system().all_font_names();
         theme::init_mono_font(&fonts);
         prefs.resolve_fonts(&fonts);
@@ -272,12 +284,13 @@ impl Workspace {
             focus: cx.focus_handle(),
             files: Vec::new(),
             tab_menu: None,
+            picker: None,
             tab_picker_scroll: gpui::ScrollHandle::new(),
             tab_scroll: gpui::ScrollHandle::new(),
             rename: None,
             file_index: 0,
             activity: None,
-            transfer_count: 0,
+            transfer_count: (0, 0),
             activity_return_focus: None,
             debug: None,
             settings: None,
@@ -295,12 +308,15 @@ impl Workspace {
             marked: String::new(),
             search: None,
             error: None,
+            terminal_error: None,
+            copied: None,
             sliding: false,
             divider: None,
             maximized: false,
             blink: blink::Blink::default(),
             hits: vec![],
             global_search: None,
+            global_page: Default::default(),
             tool: None,
             tool_query: String::new(),
             tool_index: 0,
@@ -455,8 +471,6 @@ impl Workspace {
                     let was_remote = s.tabs[tab_idx].panes[pane_idx].active_remote().is_some();
                     s.tabs[tab_idx].panes[pane_idx].finish_submission();
                     let mut notify_done = None;
-                    let mut auto_profile: Option<usize> = None;
-                    let profile_idx = s.tabs[tab_idx].profile.min(s.prefs.profiles.len() - 1);
                     for (event, marker) in std::iter::once(event)
                         .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(255))
                     {
@@ -488,15 +502,11 @@ impl Workspace {
                                             let host_name = remote.host.clone();
                                             p.shell.set_remote_records(true);
                                             p.inferred_remote = Some(remote);
-                                            if p.saved_local_profile.is_none() {
-                                                p.saved_local_profile = Some(profile_idx);
-                                            }
-                                            auto_profile = Some(
-                                                s.prefs
-                                                    .matching_profile(Some(&host_name), None)
-                                                    .unwrap_or_else(|| {
-                                                        s.prefs.remote_default_index()
-                                                    }),
+                                            p.profile_route.enter_ssh(&s.prefs);
+                                            p.profile_route.update(
+                                                &s.prefs,
+                                                Some(&host_name),
+                                                None,
                                             );
                                         }
                                     }
@@ -516,25 +526,29 @@ impl Workspace {
                                                     &parsed,
                                                     s.bridge.get().map(Arc::as_ref),
                                                 ));
-                                                if p.saved_local_profile.is_none() {
-                                                    p.saved_local_profile = Some(profile_idx);
-                                                }
-                                                auto_profile = Some(s.prefs.remote_default_index());
+                                                p.profile_route.enter_ssh(&s.prefs);
                                             }
-                                            if let Some(m) =
-                                                s.prefs.matching_profile(Some(&host), None)
-                                            {
-                                                auto_profile = Some(m);
-                                            }
+                                            // A shell marker can shorten a fully qualified host.
+                                            // Retain a configured host match until its prompt arrives.
+                                            let server = p.active_remote().map(|r| r.host.clone());
+                                            let host = server.as_deref().unwrap_or(&host);
+                                            p.profile_route.update(
+                                                &s.prefs,
+                                                Some(host),
+                                                p.shell.remote_cwd.as_deref(),
+                                            );
                                         } else if p.remote.is_none() {
                                             p.shell.set_remote_records(false);
                                             p.inferred_remote = None;
                                             p.shell.remote_cwd = None;
                                             // A failed SSH command and the next local prompt
                                             // can arrive together. The latest host wins.
-                                            if let Some(local) = p.saved_local_profile.take() {
-                                                auto_profile = Some(local);
-                                            }
+                                            p.profile_route.leave_ssh();
+                                            p.profile_route.update(
+                                                &s.prefs,
+                                                None,
+                                                p.shell.cwd.as_deref(),
+                                            );
                                         }
                                     }
                                     Some(shell::ShellEvent::Prompt { status, cwd }) => {
@@ -545,12 +559,11 @@ impl Workspace {
                                             notify_done = Some(fin);
                                         }
                                         let active_host = p.active_remote().map(|r| r.host.clone());
-                                        let matched = s
-                                            .prefs
-                                            .matching_profile(active_host.as_deref(), Some(&cwd));
-                                        if matched.is_some() {
-                                            auto_profile = matched;
-                                        }
+                                        p.profile_route.update(
+                                            &s.prefs,
+                                            active_host.as_deref(),
+                                            Some(&cwd),
+                                        );
                                     }
                                     None if !t.starts_with("OreoTerm/")
                                         && !t.starts_with("MySftp/") =>
@@ -579,7 +592,8 @@ impl Workspace {
                                 p.session.send(reply(p.session.size))
                             }
                             Event::ColorRequest(i, reply) => {
-                                let look = &s.prefs.profiles[profile_idx];
+                                let index = s.tabs[tab_idx].panes[pane_idx].profile_route.current();
+                                let look = &s.prefs.profiles[index];
                                 let [_, r, g, b] = paint::palette_for(i, look).to_be_bytes();
                                 s.tabs[tab_idx].panes[pane_idx].session.send(reply(Rgb {
                                     r,
@@ -612,10 +626,8 @@ impl Workspace {
                         s.hits.clear();
                         s.tool_query.clear();
                     }
-                    if let Some(next_prof) = auto_profile
-                        && next_prof < s.prefs.profiles.len()
-                        && s.tabs[tab_idx].profile != next_prof
-                    {
+                    let next_prof = s.tabs[tab_idx].panes[pane_idx].profile_route.current();
+                    if pane_idx == s.tabs[tab_idx].active && s.tabs[tab_idx].profile != next_prof {
                         s.tabs[tab_idx].apply_profile(next_prof, &s.prefs);
                         if tab_idx == s.active {
                             s.commit_settings_field(cx);
@@ -641,6 +653,42 @@ impl Workspace {
             }
         })
         .detach();
+        let mut profile_route = if restore.is_some() || matches!(action, Action::Split(_)) {
+            appearance::ProfileRoute::new(profile)
+        } else {
+            let base = if remote.is_some() {
+                self.prefs.remote_default_index()
+            } else {
+                self.prefs.local_default_index()
+            };
+            let mut route = appearance::ProfileRoute::new(base);
+            route.update(
+                &self.prefs,
+                remote.as_ref().map(|r| r.host.as_str()),
+                cwd.as_deref(),
+            );
+            route
+        };
+        if let Some(mut saved) = restore.and_then(|p| p.profile_route) {
+            saved.remap(|i| {
+                if i < self.prefs.profiles.len() {
+                    i
+                } else {
+                    profile
+                }
+            });
+            profile_route = saved;
+        } else if matches!(action, Action::Split(_))
+            && let Some(parent) = self.current()
+        {
+            if parent.active_remote().is_none() {
+                // Inherit the local pane's fallback as well as its displayed
+                // profile, so leaving a matched directory also works in splits.
+                profile_route = parent.profile_route;
+            } else {
+                profile_route.select(profile, parent.profile_route.pinned);
+            }
+        }
         Ok(Pane {
             event_owner,
             id,
@@ -649,7 +697,7 @@ impl Workspace {
             title: initial_title,
             remote,
             inferred_remote: None,
-            saved_local_profile: None,
+            profile_route,
             shell: shell::ShellState {
                 cwd,
                 ..Default::default()
@@ -662,30 +710,22 @@ impl Workspace {
         })
     }
 
-    fn remap_profiles(&mut self, removed: usize) {
-        let remap = |index: &mut usize, fallback: usize| {
-            if *index == removed {
-                *index = fallback;
-            } else if *index > removed {
-                *index -= 1;
-            }
-        };
+    fn remap_profiles(&mut self, change: &appearance::ProfileChange) {
         for tab in &mut self.tabs {
-            let fallback = if tab.panes[tab.active].active_remote().is_some() {
-                self.prefs.remote_default_index()
-            } else {
-                self.prefs.local_default_index()
-            };
-            remap(&mut tab.profile, fallback);
             for pane in &mut tab.panes {
-                if let Some(index) = &mut pane.saved_local_profile {
-                    remap(index, self.prefs.local_default_index());
-                }
+                change.remap(pane.session.id, &mut pane.profile_route);
             }
+            let index = tab.panes[tab.active].profile_route.current();
+            tab.apply_profile(index, &self.prefs);
         }
     }
 
-    fn save(&mut self, cx: &mut Context<Self>, removed: Option<usize>) {
+    fn save(&mut self, cx: &mut Context<Self>, change: Option<appearance::ProfileChange>) {
+        if change.is_none()
+            && let Some(state) = &mut self.settings
+        {
+            state.cancel_profile_edit();
+        }
         if let Err(e) = self.prefs.save() {
             tracing::error!(target: "app_gpui", "failed to save terminal settings: {e}");
             self.error = Some(tf!(
@@ -702,11 +742,15 @@ impl Workspace {
                 continue;
             };
             let prefs = self.prefs.clone();
+            let change = change.clone();
             cx.defer(move |cx| {
                 let _ = target.update(cx, |s, w, cx| {
                     let old = std::mem::replace(&mut s.prefs, prefs);
-                    if let Some(index) = removed {
-                        s.remap_profiles(index);
+                    if let Some(state) = &mut s.settings {
+                        state.cancel_profile_edit();
+                    }
+                    if let Some(change) = &change {
+                        s.remap_profiles(change);
                     }
                     s.prefs.selected = s
                         .tabs
@@ -718,8 +762,8 @@ impl Workspace {
                                 pane.session.persist(s.prefs.restore);
                             }
                             let lines = s.prefs.profiles[tab.profile].scrollback;
-                            if removed.is_some()
-                                || old
+                            if change.is_none()
+                                && old
                                     .profiles
                                     .get(tab.profile)
                                     .is_none_or(|p| p.scrollback != lines)
@@ -779,7 +823,7 @@ impl Workspace {
             }
             Err(e) => {
                 tracing::error!(target: "app_gpui", "backend bridge init failed: {e}");
-                self.error = Some(tf!(
+                self.terminal_error = Some(tf!(
                     "文件传输初始化失败 · {e}",
                     "Could not initialize file transfer · {e}"
                 ));
@@ -826,33 +870,18 @@ impl Workspace {
             self.error = Some(tr("请先连接或进入 SSH 终端").into());
             return;
         };
-        let dir = if remote_path.ends_with('/') {
-            remote_path
-        } else {
-            let last = remote_path.rsplit('/').next().unwrap_or("");
-            if last.contains('.') {
-                let parent = std::path::Path::new(&remote_path)
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "/".into());
-                if parent.is_empty() {
-                    "/".into()
-                } else {
-                    parent
-                }
-            } else {
-                remote_path
-            }
-        };
         let Some(bridge) = self.backend(cx) else {
             return;
         };
-        let mut profile = remote.profile(&bridge);
-        profile.default_path = Some(dir);
+        let profile = remote.profile(&bridge);
         self.add_file_tab(window, cx);
-        self.files[self.file_index]
-            .file
-            .update(cx, |file, cx| file.connect_profile(profile, cx));
+        self.files[self.file_index].file.update(cx, |file, cx| {
+            file.connect_from_terminal(
+                profile,
+                crate::bridge::OpenLocation::Reveal(remote_path),
+                cx,
+            )
+        });
         self.show_files = true;
         self.focus_page(window, cx);
     }
@@ -1022,6 +1051,8 @@ impl Workspace {
                 &self.files[self.file_index].file.read(cx).focus_handle(cx),
                 cx,
             );
+        } else if let Some(search) = &self.search {
+            window.focus(&search.input.focus_handle(cx), cx);
         } else {
             window.focus(&self.focus, cx);
         }
@@ -1088,6 +1119,20 @@ impl Workspace {
                     return;
                 };
                 let panel = cx.new(|cx| Activity::new(bridge, cx));
+                cx.subscribe_in(
+                    &panel,
+                    window,
+                    |s, _, request: &crate::activity::ReconnectTransfer, w, cx| {
+                        s.hide_activity(w, cx);
+                        s.add_file_tab(w, cx);
+                        s.show_files = true;
+                        s.files[s.file_index]
+                            .file
+                            .update(cx, |file, cx| file.reconnect_transfer(request, cx));
+                        s.focus_page(w, cx);
+                    },
+                )
+                .detach();
                 let main = self.main_window.downcast::<Self>().unwrap();
                 cx.subscribe(&panel, move |_, _, _: &HideActivity, cx| {
                     cx.defer(move |cx| {
@@ -1102,8 +1147,12 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if matches!(action, Action::Close) && !self.show_files && self.guard_pane(window, cx) {
+            return;
+        }
         self.commit_settings_field(cx);
         self.tab_menu = None;
+        self.picker = None;
         self.rename = None;
         self.error = None;
         self.search = None;
@@ -1111,7 +1160,7 @@ impl Workspace {
         self.tool = None;
         self.global_search = None;
         self.divider = None;
-        let mut removed_profile = None;
+        let mut profile_change = None;
         let changed = matches!(
             action,
             Action::Toggle
@@ -1120,7 +1169,8 @@ impl Workspace {
                 | Action::ResetZoom
                 | Action::Profile(_)
                 | Action::NewProfile
-                | Action::DeleteProfile(_)
+                | Action::DeleteProfile
+                | Action::UndoDeleteProfile
                 | Action::Scrollback(_)
                 | Action::Scheme(_)
                 | Action::Face(..)
@@ -1133,6 +1183,7 @@ impl Workspace {
                 | Action::Fit
                 | Action::SidebarRight(_)
                 | Action::Restore
+                | Action::ProtectUnknown
                 | Action::DebugMode
         );
         match action {
@@ -1140,22 +1191,56 @@ impl Workspace {
                 let idx = index.min(self.prefs.profiles.len() - 1);
                 self.prefs.selected = idx;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
+                    for pane in &mut tab.panes {
+                        pane.profile_route.select(idx, pane.profile_route.pinned);
+                    }
                     tab.apply_profile(idx, &self.prefs);
                 }
             }
             Action::NewProfile => {
                 let idx = self.prefs.add_profile();
                 if let Some(tab) = self.tabs.get_mut(self.active) {
+                    for pane in &mut tab.panes {
+                        pane.profile_route.select(idx, true);
+                    }
                     tab.apply_profile(idx, &self.prefs);
                 }
             }
-            Action::DeleteProfile(idx) => {
-                if self.prefs.remove_profile(idx) {
-                    self.remap_profiles(idx);
-                    for tab in &self.tabs {
-                        tab.apply_history_limit(&self.prefs);
+            Action::DeleteProfile | Action::UndoDeleteProfile => {
+                let Some(change) =
+                    self.change_profiles(matches!(action, Action::UndoDeleteProfile), cx)
+                else {
+                    return;
+                };
+                self.remap_profiles(&change);
+                profile_change = Some(change);
+            }
+            Action::PinProfile => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let pin = !tab.panes[tab.active].profile_route.pinned;
+                    for pane in &mut tab.panes {
+                        if pin {
+                            pane.profile_route.pin(tab.profile);
+                        } else {
+                            pane.profile_route.pinned = false;
+                            if pane.inferred_remote.is_some() {
+                                pane.profile_route.enter_ssh(&self.prefs);
+                            }
+                            let remote = pane.active_remote().map(|r| r.host.clone());
+                            let cwd = if remote.is_some() {
+                                pane.active_remote_cwd()
+                            } else {
+                                pane.shell.cwd.as_ref()
+                            }
+                            .cloned();
+                            pane.profile_route.update(
+                                &self.prefs,
+                                remote.as_deref(),
+                                cwd.as_deref(),
+                            );
+                        }
                     }
-                    removed_profile = Some(idx);
+                    tab.apply_profile(tab.panes[tab.active].profile_route.current(), &self.prefs);
                 }
             }
             Action::Scrollback(dir) => {
@@ -1300,6 +1385,7 @@ impl Workspace {
                 self.prefs.opacity = self.prefs.opacity.saturating_add_signed(d).min(100)
             }
             Action::Restore => self.toggle_restore(),
+            Action::ProtectUnknown => self.prefs.confirm_unknown = !self.prefs.confirm_unknown,
             Action::DebugMode => {
                 self.prefs.debug_mode = !self.prefs.debug_mode;
                 self.sync_debug_monitor(window, cx);
@@ -1378,11 +1464,16 @@ impl Workspace {
                         return;
                     };
                     let mut profile = remote.profile(&bridge);
-                    profile.default_path = dir.or(profile.default_path);
+                    let location = if let Some(dir) = dir {
+                        profile.default_path = Some(dir);
+                        crate::bridge::OpenLocation::Default
+                    } else {
+                        crate::bridge::OpenLocation::MissingCwd
+                    };
                     self.add_file_tab(window, cx);
-                    self.files[self.file_index]
-                        .file
-                        .update(cx, |file, cx| file.connect_profile(profile, cx));
+                    self.files[self.file_index].file.update(cx, |file, cx| {
+                        file.connect_from_terminal(profile, location, cx)
+                    });
                     self.show_files = true;
                 } else {
                     self.error = Some(tr("请先从 SFTP 标签打开或手动运行 SSH").into())
@@ -1420,7 +1511,7 @@ impl Workspace {
                 self.file_command(crate::app::FileCommand::Find, window, cx);
                 return;
             }
-            Action::Find => self.search = Some(input::SearchState::default()),
+            Action::Find => self.open_find(false, window, cx),
             Action::Tab | Action::Restart(_) | Action::Ssh(..) | Action::Split(_) => {
                 // Only a split shares its existing tab's appearance. Resolve a new
                 // session independently before its parser consumes any output.
@@ -1459,7 +1550,7 @@ impl Workspace {
                     }
                     Err(e) => {
                         tracing::error!(target: "app_gpui::terminal", "shell launch failed: {e}");
-                        self.error =
+                        self.terminal_error =
                             Some(tf!("Shell 启动失败 · {e}", "Could not start shell · {e}"));
                     }
                 }
@@ -1470,7 +1561,7 @@ impl Workspace {
                     self.active = n;
                 }
             }
-            Action::Close => {
+            Action::Close | Action::ConfirmedClose => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     self.maximized = false;
                     let removed = tab.panes.remove(tab.active);
@@ -1535,7 +1626,7 @@ impl Workspace {
         }
         self.prefs.apply(window);
         if changed {
-            self.save(cx, removed_profile);
+            self.save(cx, profile_change);
         }
         self.checkpoint(window);
         self.focus_page(window, cx);
@@ -1544,12 +1635,25 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A background pane may have crossed a rule boundary while another
+        // pane owned the tab. Only let it change the tab when it gets focus.
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let index = tab.panes[tab.active].profile_route.current();
+            if tab.profile != index {
+                tab.apply_profile(index, &self.prefs);
+                self.commit_settings_field(cx);
+                self.prefs.selected = index;
+                self.prefs.apply(window);
+                self.cwd_changed = true;
+            }
+        }
         if self.show_files {
             self.prefs.profiles[self.prefs.local_default_index()]
                 .activate_theme(self.prefs.ui_appearance, window);
         } else {
             self.prefs.activate_theme(window);
         }
+        self.sync_visible_machine(cx);
         self.sync_blink(window, cx);
         if std::mem::take(&mut self.cwd_changed) {
             self.checkpoint(window);
@@ -1584,6 +1688,8 @@ impl Render for Workspace {
         let mut root =
             div()
                 .id("workspace")
+                .role(gpui::Role::Group)
+                .aria_label("OreoTerm")
                 .map(|d| self.menu_handlers(d, window, cx))
                 .relative()
                 .on_action(cx.listener(|s, _: &settings::ShowSettings, w, cx| {
@@ -1688,6 +1794,63 @@ impl Render for Workspace {
 }
 
 impl Workspace {
+    fn flash_copy(&mut self, cx: &mut Context<Self>) {
+        self.copied = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.copied = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn status_message(&self) -> Option<&str> {
+        self.terminal_error.as_deref().or(self.error.as_deref())
+    }
+
+    fn show_status_message(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(message) = self.status_message().map(str::to_owned) else {
+            return;
+        };
+        let persistent = self.terminal_error.is_some();
+        let title = tf!("终端消息", "Terminal message");
+        let reply = w.prompt(
+            gpui::PromptLevel::Info,
+            &title,
+            Some(&message),
+            &[
+                gpui::PromptButton::cancel(tr("关闭")),
+                gpui::PromptButton::new(tr("复制")),
+                gpui::PromptButton::new(tf!("清除消息", "Dismiss")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(button) = reply.await else {
+                return;
+            };
+            let _ = this.update(cx, move |s, cx| {
+                if button == 1 {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(message));
+                } else if button == 2 {
+                    let slot = if persistent {
+                        &mut s.terminal_error
+                    } else {
+                        &mut s.error
+                    };
+                    if slot.as_ref() == Some(&message) {
+                        *slot = None;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn terminal_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let sidebar = if self.ssh_sidebar.is_some() {
             px(sidebar::WIDTH)
@@ -1744,7 +1907,30 @@ impl Workspace {
                 let view = cx.entity();
                 let focused = i == tab.active;
                 let pane = div()
-                    .id(("pane", i))
+                    .id(("pane", tab.panes[i].id))
+                    .when(window.is_a11y_active(), |d| {
+                        let pane = &tab.panes[i];
+                        let target = pane
+                            .active_remote()
+                            .map(Remote::endpoint)
+                            .unwrap_or_else(|| tr("本地终端").to_owned());
+                        let n = i + 1;
+                        let name = tab.name.as_deref().unwrap_or(&pane.title);
+                        let label = tf!(
+                            "{name} · 分屏 {n} · {target}",
+                            "{name} · Pane {n} · {target}"
+                        );
+                        let term = pane.session.term.clone();
+                        let line_height = (self.prefs.font_size as f32 * 1.45).ceil();
+                        d.role(gpui::Role::Group)
+                            .aria_label(label)
+                            .aria_selected(focused)
+                            .when(focused, |d| d.aria_active_descendant())
+                            .a11y_synthetic_children(move |builder| {
+                                let rows = accessibility::visible_rows(&term.lock());
+                                accessibility::add_rows(builder, rows, line_height);
+                            })
+                    })
                     .absolute()
                     .left(b.left() - left)
                     .top(b.top() - px(top))
@@ -1812,6 +1998,7 @@ impl Workspace {
                                     let debug_search = s.debug_search_focused(w, cx);
                                     if focused
                                         && !debug_search
+                                        && s.search.is_none()
                                         && s.rename.is_none()
                                         && s.operations.is_none()
                                     {
@@ -1913,20 +2100,9 @@ impl Workspace {
         let in_copy_mode = self
             .current()
             .is_some_and(|p| p.session.term.lock().mode().contains(TermMode::VI));
-        if let Some(hint) = self.error.clone() {
-            status = status.child(
-                div()
-                    .id("status-message")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .tooltip(tabs::hint(hint.clone()))
-                    .text_color(theme::text_primary())
-                    .child(hint),
-            );
-        } else if let Some(p) = self.current() {
+        if let Some(p) = self.current() {
             let remote = p.active_remote();
-            let host = remote.map_or_else(|| tr("本地").to_owned(), |r| r.host.clone());
+            let host = remote.map_or_else(|| tr("本地").to_owned(), Remote::endpoint);
             let path = p.active_remote_cwd();
             let path_label = path.map(|dir| {
                 let home = if remote.is_none() {
@@ -1937,15 +2113,7 @@ impl Workspace {
                 status::path_label(dir, home.as_deref())
             });
             let detail = match remote {
-                Some(r) => {
-                    let user = r
-                        .username
-                        .as_ref()
-                        .map(|u| format!("{u}@"))
-                        .unwrap_or_default();
-                    let port = r.port.map(|v| format!(":{v}")).unwrap_or_default();
-                    format!("SSH  ·  {user}{host}{port}")
-                }
+                Some(_) => format!("SSH  ·  {host}"),
                 None => tr("本地终端").into(),
             };
             status = status
@@ -1961,7 +2129,7 @@ impl Workspace {
                             .child(theme::dot(!p.exited).size(px(6.)).flex_none())
                             .child(
                                 div()
-                                    .max_w(px(if width < px(850.) { 104. } else { 165. }))
+                                    .max_w(px(if width < px(850.) { 138. } else { 215. }))
                                     .truncate()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::text_primary())
@@ -2032,9 +2200,47 @@ impl Workspace {
         }
         let mcp_badge = self.mcp_badge(cx);
         let mut reserved = if mcp_badge.is_some() { 100. } else { 0. };
+        if let Some(message) = self.status_message() {
+            let persistent = self.terminal_error.is_some();
+            let hint = message.to_owned();
+            let label = if persistent && width < px(920.) {
+                tf!("查看错误", "View error")
+            } else {
+                hint.clone()
+            };
+            let budget = if width < px(920.) { 92. } else { 180. };
+            reserved += budget + 8.;
+            status = status.child(
+                div()
+                    .id("status-message")
+                    .role(gpui::Role::Button)
+                    .aria_label(hint.clone())
+                    .tooltip(tabs::hint(hint))
+                    .flex_none()
+                    .max_w(px(budget))
+                    .truncate()
+                    .cursor_pointer()
+                    .text_color(if persistent {
+                        theme::accent_red()
+                    } else {
+                        theme::text_primary()
+                    })
+                    .hover(|d| d.bg(theme::bg_hover()))
+                    .child(label)
+                    .on_click(cx.listener(|s, _, w, cx| s.show_status_message(w, cx))),
+            );
+        } else if self.copied.is_some() {
+            reserved += 58.;
+            status = status.child(
+                div()
+                    .flex_none()
+                    .text_color(theme::accent_green())
+                    .child(tf!("已复制", "Copied")),
+            );
+        }
         status = status.children(mcp_badge);
         let show_font = options.shows(Item::Font)
-            && self.error.is_none()
+            && self.status_message().is_none()
             && (!options.expanded || width >= px(1220.) || options.metrics().count() <= 2);
         if show_font {
             reserved += 115.;

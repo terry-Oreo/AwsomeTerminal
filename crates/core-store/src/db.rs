@@ -20,6 +20,7 @@ pub fn default_db_path() -> PathBuf {
 pub struct HistoryEntry {
     pub id: i64,
     pub bookmark_id: Option<Uuid>,
+    pub protocol: Option<core_model::ProtocolKind>,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -112,6 +113,7 @@ impl AppStore {
             CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 bookmark_id TEXT,
+                protocol TEXT,
                 host TEXT NOT NULL,
                 port INTEGER NOT NULL,
                 username TEXT NOT NULL,
@@ -121,6 +123,18 @@ impl AppStore {
             ",
         )
         .map_err(sql_err)?;
+        // Existing entries have no reliable protocol, even on port 22.
+        if !conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('history') WHERE name='protocol')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_err)?
+        {
+            conn.execute_batch("ALTER TABLE history ADD COLUMN protocol TEXT")
+                .map_err(sql_err)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -394,6 +408,7 @@ impl AppStore {
                 (id, bookmark_id, direction, state, local_path, remote_path, total_bytes, transferred_bytes, error, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
+                bookmark_id = excluded.bookmark_id,
                 state = excluded.state,
                 local_path = excluded.local_path,
                 remote_path = excluded.remote_path,
@@ -526,24 +541,86 @@ impl AppStore {
         username: &str,
         remote_path: &RemotePath,
     ) -> CoreResult<()> {
+        self.record_visit(bookmark_id, None, host, port, username, remote_path)
+    }
+
+    pub fn record_profile_history(
+        &self,
+        profile: &SftpProfile,
+        remote_path: &RemotePath,
+    ) -> CoreResult<()> {
+        // An S3 username may be an access key ID. History needs only the endpoint.
+        let username = if profile.is_s3() {
+            ""
+        } else {
+            profile.username.as_deref().unwrap_or_default()
+        };
+        self.record_visit(
+            Some(profile.id),
+            Some(profile.protocol),
+            &profile.host,
+            profile.effective_port(),
+            username,
+            remote_path,
+        )
+    }
+
+    fn record_visit(
+        &self,
+        bookmark_id: Option<Uuid>,
+        protocol: Option<core_model::ProtocolKind>,
+        host: &str,
+        port: u16,
+        username: &str,
+        remote_path: &RemotePath,
+    ) -> CoreResult<()> {
+        let protocol = protocol
+            .map(|p| serde_json::to_string(&p))
+            .transpose()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
         let now = Utc::now().to_rfc3339();
         let conn = self
             .conn
             .lock()
             .map_err(|e| CoreError::Store(e.to_string()))?;
         conn.execute(
-            "INSERT INTO history (bookmark_id, host, port, username, remote_path, visited_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO history (bookmark_id, host, port, username, remote_path, visited_at, protocol)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 bookmark_id.map(|u| u.to_string()),
                 host,
                 i64::from(port),
                 username,
                 remote_path.as_str(),
-                now
+                now,
+                protocol
             ],
         )
         .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Forget every occurrence of one displayed endpoint, preserving other accounts.
+    pub fn forget_history(&self, id: i64) -> CoreResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM history WHERE (host, port, username, IFNULL(protocol,'')) IN
+                     (SELECT host, port, username, IFNULL(protocol,'') FROM history WHERE id=?1)",
+            [id],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    pub fn clear_history(&self) -> CoreResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CoreError::Store(e.to_string()))?;
+        conn.execute("DELETE FROM history", []).map_err(sql_err)?;
         Ok(())
     }
 
@@ -554,7 +631,7 @@ impl AppStore {
             .map_err(|e| CoreError::Store(e.to_string()))?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, bookmark_id, host, port, username, remote_path, visited_at
+                "SELECT id, bookmark_id, host, port, username, remote_path, visited_at, protocol
                  FROM history ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sql_err)?;
@@ -568,12 +645,14 @@ impl AppStore {
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(sql_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, bm_s, host, port, username, remote_s, visited_s) = row.map_err(sql_err)?;
+            let (id, bm_s, host, port, username, remote_s, visited_s, protocol) =
+                row.map_err(sql_err)?;
             let bookmark_id = bm_s
                 .as_deref()
                 .map(Uuid::parse_str)
@@ -585,6 +664,7 @@ impl AppStore {
             out.push(HistoryEntry {
                 id,
                 bookmark_id,
+                protocol: protocol.and_then(|s| serde_json::from_str(&s).ok()),
                 host,
                 port: port as u16,
                 username,
@@ -603,6 +683,35 @@ fn sql_err(err: rusqlite::Error) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_migrates_without_guessing_protocol_or_exposing_access_keys() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE history(id INTEGER PRIMARY KEY, bookmark_id TEXT, host TEXT, port INTEGER, username TEXT, remote_path TEXT, visited_at TEXT);").unwrap();
+        let store = AppStore::from_connection(db).unwrap();
+        let root = RemotePath::root();
+        store
+            .record_history(None, "host", 22, "user", &root)
+            .unwrap();
+        let mut profile = SftpProfile::new("host");
+        for user in ["alice", "bob", "alice"] {
+            profile.username = Some(user.into());
+            store.record_profile_history(&profile, &root).unwrap();
+        }
+        let visits = store.recent_history(10).unwrap();
+        assert_eq!(visits[0].protocol, Some(core_model::ProtocolKind::Sftp));
+        assert_eq!(visits[3].protocol, None);
+        store.forget_history(visits[0].id).unwrap();
+        let remaining = store.recent_history(10).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].username, "bob");
+        let mut s3 = SftpProfile::new_s3("objects");
+        s3.username = Some("private-key".into());
+        store.record_profile_history(&s3, &root).unwrap();
+        assert!(store.recent_history(1).unwrap()[0].username.is_empty());
+        store.clear_history().unwrap();
+        assert!(store.recent_history(10).unwrap().is_empty());
+    }
 
     #[test]
     fn group_lifecycle_preserves_bookmarks_and_existing_tags() {

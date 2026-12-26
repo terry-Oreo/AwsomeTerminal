@@ -55,6 +55,12 @@ pub enum GuiInteractionRequest {
         upload: bool,
         reply: oneshot::Sender<(ConflictResolution, bool)>,
     },
+    Restart {
+        local: PathBuf,
+        remote: RemotePath,
+        upload: bool,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 pub struct GuiInteractionHandler {
@@ -136,6 +142,33 @@ impl InteractionHandler for GuiInteractionHandler {
             crate::conflicts::remember(choice);
         }
         Ok(choice)
+    }
+
+    // Never inherit a batch decision when resume would become replacement.
+    async fn confirm_restart(
+        &self,
+        local: &std::path::Path,
+        remote: &RemotePath,
+    ) -> CoreResult<bool> {
+        let _guard = self.conflict_lock.lock().await;
+        let (upload, previous) = crate::conflicts::current().ok_or(CoreError::Cancelled)?;
+        if previous == Some(ConflictResolution::Cancel) {
+            return Ok(false);
+        }
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(GuiInteractionRequest::Restart {
+                local: local.to_owned(),
+                remote: remote.clone(),
+                upload,
+                reply,
+            })
+            .map_err(|_| CoreError::Cancelled)?;
+        let allow = rx.await.map_err(|_| CoreError::Cancelled)?;
+        if !allow {
+            crate::conflicts::remember(ConflictResolution::Cancel);
+        }
+        Ok(allow)
     }
 }
 
@@ -291,6 +324,24 @@ impl ExternalTarget {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) enum OpenLocation {
+    #[default]
+    Default,
+    MissingCwd,
+    Reveal(String),
+}
+
+fn reveal_location(path: RemotePath, directory: bool) -> CoreResult<(RemotePath, Option<String>)> {
+    if directory {
+        return Ok((path, None));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| CoreError::InvalidPath(path.to_string()))?;
+    Ok((parent, path.file_name().map(str::to_owned)))
+}
+
 pub struct BackendBridge {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub store: Arc<AppStore>,
@@ -331,6 +382,15 @@ impl BackendBridge {
             Some(Arc::clone(&store)),
             Arc::clone(&interaction),
         ));
+        if let Err(error) = manager.restore_interrupted(
+            &tf!("原连接不可用", "Connection unavailable"),
+            &tf!(
+                "传输中断，重试前请核对连接和路径。",
+                "Interrupted. Check the connection and paths before retrying."
+            ),
+        ) {
+            tracing::warn!("Could not load the transfer journal: {error}");
+        }
         if let Ok(data) = std::fs::read(default_db_path().with_file_name("transfers.json"))
             && let Ok((concurrency, upload_bps, download_bps, verify)) =
                 serde_json::from_slice(&data)
@@ -555,7 +615,8 @@ impl BackendBridge {
         self: &Arc<Self>,
         profile: SftpProfile,
         s3_creds_override: Option<S3Credentials>,
-    ) -> CoreResult<(RemotePath, Vec<FileEntry>)> {
+        location: OpenLocation,
+    ) -> CoreResult<(RemotePath, Vec<FileEntry>, Option<String>)> {
         let sess: Arc<dyn ProtocolSession> = if profile.is_s3() {
             let mut creds = resolve_s3_keychain_creds(&profile, s3_creds_override);
             if ResolvedS3Config::from_profile(&profile, &creds).is_err()
@@ -581,18 +642,30 @@ impl BackendBridge {
             Arc::new(connect_sftp(&profile, &creds, Arc::clone(&self.interaction)).await?)
         };
 
-        let initial_dir = match &profile.default_path {
-            Some(p) if !p.is_empty() => sess.canonicalize(&RemotePath::new(p)).await?,
-            _ => sess.home_dir().await?,
+        // Resolve a terminal link only after authentication, on the session
+        // that will list it. Preserve a symlink's own name for file selection.
+        let (initial_dir, reveal) = if let OpenLocation::Reveal(raw) = location {
+            let path = if let Some(relative) = raw.strip_prefix("~/") {
+                sess.home_dir().await?.join(relative)
+            } else {
+                let path = RemotePath::new(&raw);
+                if !path.is_absolute() {
+                    return Err(CoreError::InvalidPath(raw));
+                }
+                path
+            };
+            let metadata = sess.stat(&path).await?;
+            let (dir, file) = reveal_location(path, metadata.is_dir_or_link_to_dir())?;
+            (sess.canonicalize(&dir).await?, file)
+        } else {
+            let dir = match &profile.default_path {
+                Some(p) if !p.is_empty() => sess.canonicalize(&RemotePath::new(p)).await?,
+                _ => sess.home_dir().await?,
+            };
+            (dir, None)
         };
         let entries = sess.list(&initial_dir).await?;
-        let _ = self.store.record_history(
-            Some(profile.id),
-            &profile.host,
-            profile.effective_port(),
-            profile.username.as_deref().unwrap_or(""),
-            &initial_dir,
-        );
+        let _ = self.store.record_profile_history(&profile, &initial_dir);
         let id = profile.id;
         *self.active_session.lock().unwrap() = Some((Some(profile), sess));
         let mut connections = self.connections.lock().unwrap();
@@ -604,7 +677,7 @@ impl BackendBridge {
             .entry(id)
             .or_default()
             .push(Arc::downgrade(self));
-        Ok((initial_dir, entries))
+        Ok((initial_dir, entries, reveal))
     }
 
     pub fn retry_connection(&self, id: Uuid) -> Option<Arc<Self>> {
@@ -618,17 +691,18 @@ impl BackendBridge {
             .find(|bridge| bridge.current_session().is_some_and(|s| s.is_alive()))
     }
 
-    pub async fn retry_file(&self, record: core_model::TransferRecord) -> CoreResult<()> {
+    pub async fn retry_file(
+        &self,
+        record: core_model::TransferRecord,
+        confirmed: Uuid,
+    ) -> CoreResult<()> {
         let (profile, session) = self
             .active_session
             .lock()
             .unwrap()
             .clone()
             .ok_or_else(|| CoreError::Disconnected("not connected".into()))?;
-        if record.bookmark_id.is_none()
-            || profile.map(|p| p.id) != record.bookmark_id
-            || !record.local_path.is_absolute()
-        {
+        if profile.map(|p| p.id) != Some(confirmed) || !record.local_path.is_absolute() {
             return Err(CoreError::InvalidPath(
                 record.local_path.display().to_string(),
             ));
@@ -639,15 +713,11 @@ impl BackendBridge {
             .is_download()
             .then(|| self.downloads.reserve(&record.local_path))
             .transpose()?;
-        let job = self.manager.retry(record)?;
-        // A subtree may have changed while disconnected. Ask before replacing
-        // existing destinations, including previously completed files.
+        let job = self.manager.retry_confirmed(record, confirmed)?;
+        // The target may have changed while disconnected. Retry alone does not
+        // authorize overwriting or resuming against a different object.
         let opts = TransferOptions {
-            conflict_policy: if direction.is_directory() {
-                core_model::ConflictPolicy::Ask
-            } else {
-                core_model::ConflictPolicy::Resume
-            },
+            conflict_policy: core_model::ConflictPolicy::Ask,
             ..Default::default()
         };
         crate::conflicts::batch(
@@ -1161,4 +1231,19 @@ mod tests {
         drop(first);
         assert!(downloads.reserve(&base.join("Export.csv")).is_ok());
     }
+}
+
+#[test]
+fn remote_link_uses_metadata_instead_of_filename_punctuation() {
+    let dotted = RemotePath::new("/srv/app.v2");
+    assert_eq!(
+        reveal_location(dotted.clone(), true).unwrap(),
+        (dotted, None)
+    );
+    let file = RemotePath::new("/srv/README");
+    assert_eq!(
+        reveal_location(file, false).unwrap(),
+        (RemotePath::new("/srv"), Some("README".into()))
+    );
+    assert!(reveal_location(RemotePath::root(), false).is_err());
 }

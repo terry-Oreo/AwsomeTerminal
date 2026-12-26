@@ -594,7 +594,7 @@ mod tests {
             shell: Default::default(),
             remote: Some(Remote::from_profile(&core_model::SftpProfile::new("demo"))),
             inferred_remote: None,
-            saved_local_profile: None,
+            profile_route: Default::default(),
             title: String::new(),
             exited: false,
             bounds: Default::default(),

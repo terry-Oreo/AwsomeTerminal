@@ -1,7 +1,9 @@
 mod client_setup;
 mod colors;
+mod finder;
 mod keys;
 mod mcp_panel;
+mod profiles;
 mod status_panel;
 use super::{Action, Workspace, appearance::*, tools::Tool};
 use crate::i18n::tr;
@@ -130,9 +132,13 @@ pub(super) struct Settings {
     page: Page,
     details: Option<Details>,
     scroll: gpui::ScrollHandle,
+    offsets: [gpui::Point<gpui::Pixels>; Page::ALL.len()],
+    finder: Option<finder::Finder>,
+    jump: Option<finder::Jump>,
     slider: Slider,
     slider_bounds: [Bounds<gpui::Pixels>; 2],
     colors: colors::Editor,
+    profile_edit: Option<profiles::ProfileEdit>,
     keys: keys::Editor,
     mcp_client: super::mcp::Config,
     setup: mcp_panel::Setup,
@@ -202,6 +208,7 @@ impl Settings {
 
 struct SettingsWindow {
     _key_guard: gpui::Subscription,
+    title: String,
     _activation: gpui::Subscription,
     owner: gpui::WeakEntity<Workspace>,
     focus: gpui::FocusHandle,
@@ -213,10 +220,20 @@ impl Render for SettingsWindow {
         let Ok(view) = self.owner.update(cx, |s, cx| {
             s.prefs.activate_theme(window);
             let state = s.settings.as_ref().expect("settings window state");
+            let title = if state.finder.is_some() {
+                tf!("搜索设置", "Search Settings")
+            } else {
+                state.page.category().1.to_owned()
+            };
+            let title = format!("{title} · {}", tr("OreoTerm 设置"));
+            if self.title != title {
+                window.set_window_title(&title);
+                self.title = title;
+            }
             let owner = cx.weak_entity();
             // Keyboard navigation may leave focus on a field or the button
             // that opened the font search. Keep IME input attached to it.
-            let input_focus = if state.editing_text() {
+            let input_focus = if state.finder.is_none() && state.editing_text() {
                 window.focused(cx).unwrap_or_else(|| focus.clone())
             } else {
                 focus.clone()
@@ -316,6 +333,13 @@ impl SettingsWindow {
         if !s.settings_marked.is_empty() {
             return;
         }
+        if s.settings
+            .as_ref()
+            .is_some_and(|state| state.finder.is_some())
+        {
+            s.finder_key(ks, w, cx);
+            return;
+        }
         if s.handling_color_key(ks, w, cx) {
             return;
         }
@@ -347,6 +371,17 @@ impl SettingsWindow {
                 "w" if modifiers.platform => s.action(Action::Settings, w, cx),
                 _ => return, // Leave text editing and IME input to the draft's field.
             }
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if modifiers.platform
+            && ks.key == "f"
+            && s.settings.as_ref().is_some_and(|state| {
+                modifiers.shift || (state.page != Page::Shortcuts && state.font.is_none())
+            })
+        {
+            s.open_finder(w, cx);
             cx.stop_propagation();
             w.prevent_default();
             return;
@@ -422,20 +457,27 @@ impl Workspace {
     }
 
     fn select_settings_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        if self
-            .settings
-            .as_ref()
-            .is_some_and(|state| state.page == page)
+        if let Some(st) = self.settings.as_mut()
+            && st.page == page
         {
+            if st.finder.take().is_some() {
+                cx.notify();
+            }
             return;
         }
         self.commit_settings_field(cx);
         self.finish_slider(cx);
         if let Some(settings) = &mut self.settings {
+            let mut offsets = settings.offsets;
+            if settings.font.is_none() && !settings.colors.editing() {
+                offsets[settings.page as usize] = settings.scroll.offset();
+            }
             *settings = Settings {
                 page,
+                offsets,
                 ..Default::default()
             };
+            settings.scroll.set_offset(offsets[page as usize]);
         }
         self.settings_marked.clear();
         self.error = None;
@@ -559,6 +601,7 @@ impl Workspace {
                         owner,
                         focus,
                         _key_guard: guard,
+                        title: String::new(),
                         _activation: activation,
                     }
                 })
@@ -696,7 +739,7 @@ impl Workspace {
             return;
         }
         if ks.key == "escape" {
-            if settings.details.take().is_some() {
+            if settings.profile_edit.take().is_some() || settings.details.take().is_some() {
                 cx.notify();
             } else {
                 self.action(Action::Settings, w, cx);
@@ -743,98 +786,103 @@ impl Workspace {
         };
         let owner = cx.weak_entity();
         let second_owner = owner.clone();
-        div()
-            .id(("visual-slider", kind as usize))
-            .role(gpui::Role::Slider)
-            .aria_label(label)
-            .aria_numeric_value(f64::from(pct))
-            .aria_value(format!("{pct}%"))
-            .aria_min_numeric_value(0.)
-            .aria_max_numeric_value(100.)
-            .aria_numeric_value_step(1.)
-            .aria_orientation(gpui::Orientation::Horizontal)
-            .tab_index(0)
-            .rounded(px(6.))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .focus_visible(|d| d.border_color(theme::accent_cyan()))
-            .on_key_down(cx.listener(move |s, e: &gpui::KeyDownEvent, w, cx| {
-                let step = match e.keystroke.key.as_str() {
-                    "left" => -1,
-                    "right" => 1,
-                    _ => return,
-                };
-                s.adjust_slider(kind, step, cx);
-                cx.stop_propagation();
-                w.prevent_default();
-            }))
-            .on_a11y_action(gpui::AccessibleAction::Increment, move |_, _, cx| {
-                let _ = owner.update(cx, |s, cx| s.adjust_slider(kind, 1, cx));
-            })
-            .on_a11y_action(gpui::AccessibleAction::Decrement, move |_, _, cx| {
-                let _ = second_owner.update(cx, |s, cx| s.adjust_slider(kind, -1, cx));
-            })
-            .w(px(174.))
-            .px(px(9.))
-            .flex_none()
-            .h(px(28.))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |b, _, w, cx| {
-                        entity.update(cx, |s, _| {
-                            if let Some(state) = &mut s.settings {
-                                state.slider_bounds[kind as usize] = b;
-                            }
-                        });
-                        let width = b.size.width * pct as f32 / 100.;
-                        let y = b.center().y;
-                        for (len, color) in [
-                            (b.size.width, gpui::solid_background(theme::border())),
-                            (width, theme::gradient()),
-                        ] {
-                            w.paint_quad(
-                                gpui::fill(
-                                    Bounds::new(
-                                        gpui::point(b.left(), y - px(2.)),
-                                        gpui::size(len, px(4.)),
-                                    ),
-                                    color,
-                                )
-                                .corner_radii(px(2.)),
-                            );
+        self.setting_target(
+            match kind {
+                Slider::Transparency => "transparency-slider",
+                Slider::Blur => "blur-slider",
+            },
+            div().id(("visual-slider", kind as usize)),
+        )
+        .role(gpui::Role::Slider)
+        .aria_label(label)
+        .aria_numeric_value(f64::from(pct))
+        .aria_value(format!("{pct}%"))
+        .aria_min_numeric_value(0.)
+        .aria_max_numeric_value(100.)
+        .aria_numeric_value_step(1.)
+        .aria_orientation(gpui::Orientation::Horizontal)
+        .tab_index(0)
+        .rounded(px(6.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(|d| d.border_color(theme::accent_cyan()))
+        .on_key_down(cx.listener(move |s, e: &gpui::KeyDownEvent, w, cx| {
+            let step = match e.keystroke.key.as_str() {
+                "left" => -1,
+                "right" => 1,
+                _ => return,
+            };
+            s.adjust_slider(kind, step, cx);
+            cx.stop_propagation();
+            w.prevent_default();
+        }))
+        .on_a11y_action(gpui::AccessibleAction::Increment, move |_, _, cx| {
+            let _ = owner.update(cx, |s, cx| s.adjust_slider(kind, 1, cx));
+        })
+        .on_a11y_action(gpui::AccessibleAction::Decrement, move |_, _, cx| {
+            let _ = second_owner.update(cx, |s, cx| s.adjust_slider(kind, -1, cx));
+        })
+        .w(px(174.))
+        .px(px(9.))
+        .flex_none()
+        .h(px(28.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |b, _, w, cx| {
+                    entity.update(cx, |s, _| {
+                        if let Some(state) = &mut s.settings {
+                            state.slider_bounds[kind as usize] = b;
                         }
-                        for (r, color) in [(7., theme::accent_cyan()), (5.5, rgb(0xffffff))] {
-                            w.paint_quad(
-                                gpui::fill(
-                                    Bounds::new(
-                                        gpui::point(b.left() + width - px(r), y - px(r)),
-                                        gpui::size(px(2. * r), px(2. * r)),
-                                    ),
-                                    color,
-                                )
-                                .corner_radii(px(r)),
-                            );
-                        }
-                    },
-                )
-                .size_full(),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |s, e: &gpui::MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    s.commit_settings_field(cx);
-                    if let Some(state) = &mut s.settings {
-                        state.slider = kind;
-                        s.sliding = true;
-                        s.drag_slider(e.position.x, cx);
+                    });
+                    let width = b.size.width * pct as f32 / 100.;
+                    let y = b.center().y;
+                    for (len, color) in [
+                        (b.size.width, gpui::solid_background(theme::border())),
+                        (width, theme::gradient()),
+                    ] {
+                        w.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    gpui::point(b.left(), y - px(2.)),
+                                    gpui::size(len, px(4.)),
+                                ),
+                                color,
+                            )
+                            .corner_radii(px(2.)),
+                        );
                     }
-                }),
+                    for (r, color) in [(7., theme::accent_cyan()), (5.5, rgb(0xffffff))] {
+                        w.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    gpui::point(b.left() + width - px(r), y - px(r)),
+                                    gpui::size(px(2. * r), px(2. * r)),
+                                ),
+                                color,
+                            )
+                            .corner_radii(px(r)),
+                        );
+                    }
+                },
             )
+            .size_full(),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, e: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                s.commit_settings_field(cx);
+                if let Some(state) = &mut s.settings {
+                    state.slider = kind;
+                    s.sliding = true;
+                    s.drag_slider(e.position.x, cx);
+                }
+            }),
+        )
     }
 
     pub(super) fn pick_image(&mut self, cx: &mut Context<Self>) {
@@ -916,8 +964,7 @@ impl Workspace {
         let initial = value.to_owned();
         let active = editing.is_some();
         let muted = editing.is_none() && value.is_empty();
-        div()
-            .id(id)
+        self.setting_target(id, div().id(id))
             .role(gpui::Role::TextInput)
             .aria_label(match kind {
                 RuleKind::Name => tr("配置名称"),
@@ -974,7 +1021,7 @@ impl Workspace {
     ) -> gpui::Stateful<gpui::Div> {
         let label = label.into();
         let name: gpui::SharedString = match id {
-            "prof-add" => tf!("新建配置", "New profile").into(),
+            "prof-add" => tf!("为当前标签复制配置", "Copy profile for this tab").into(),
             "weaker" => tf!("减弱磨砂", "Decrease blur").into(),
             "stronger" => tf!("增强磨砂", "Increase blur").into(),
             "dim" => tf!("降低图片不透明度", "Decrease image opacity").into(),
@@ -985,7 +1032,7 @@ impl Workspace {
             "sb-plus" => tf!("增加回滚行数", "Increase scrollback").into(),
             _ => label.clone(),
         };
-        button_base(div().id(id), name)
+        self.setting_target(id, button_base(div().id(id), name))
             .px(px(8.))
             .min_w(px(28.))
             .max_w(px(310.))
@@ -1025,6 +1072,9 @@ impl Workspace {
                     label,
                     self.prefs.ui_appearance == choice,
                 )
+                .when(self.prefs.ui_appearance == choice, |d| {
+                    self.setting_target("appearance", d)
+                })
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if s.prefs.ui_appearance == choice {
                         return;
@@ -1048,21 +1098,25 @@ impl Workspace {
             (Language::Chinese, "简体中文"),
             (Language::English, "English"),
         ] {
-            options = options.child(segment(label, label, self.prefs.language == lang).on_click(
-                cx.listener(move |s, _, w, cx| {
-                    if s.prefs.language == lang {
-                        return;
-                    }
-                    s.commit_settings_field(cx);
-                    s.prefs.language = lang;
-                    lang.activate();
-                    s.save(cx, None);
-                    w.set_window_title(tr("OreoTerm 设置"));
-                    super::menu::update_menu(&s.prefs, cx);
-                    cx.refresh_windows();
-                    cx.notify();
-                }),
-            ));
+            options = options.child(
+                segment(label, label, self.prefs.language == lang)
+                    .when(self.prefs.language == lang, |d| {
+                        self.setting_target("language", d)
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if s.prefs.language == lang {
+                            return;
+                        }
+                        s.commit_settings_field(cx);
+                        s.prefs.language = lang;
+                        lang.activate();
+                        s.save(cx, None);
+                        w.set_window_title(tr("OreoTerm 设置"));
+                        super::menu::update_menu(&s.prefs, cx);
+                        cx.refresh_windows();
+                        cx.notify();
+                    })),
+            );
         }
         row(tr("语言")).child(options)
     }
@@ -1079,13 +1133,21 @@ impl Workspace {
             Action::Blur => tr("原生磨砂 · 混合强度"),
             Action::SolidAnsi => tr("保持 ANSI 底色不透明"),
             Action::Restore => tr("恢复终端会话与窗口布局"),
+            Action::ProtectUnknown => {
+                if crate::i18n::english() {
+                    "Ask before closing when job status is unknown"
+                } else {
+                    "无法判断任务状态时，关闭前询问"
+                }
+            }
             Action::DebugMode => tr("调试模式"),
             _ => id,
         };
-        switch_control(id, label, enabled).on_click(cx.listener(move |s, _, w, cx| {
-            cx.stop_propagation();
-            s.action(action.clone(), w, cx)
-        }))
+        self.setting_target(id, switch_control(id, label, enabled))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                s.action(action.clone(), w, cx)
+            }))
     }
 
     fn font_preview(&self) -> gpui::Div {
@@ -1154,17 +1216,11 @@ impl Workspace {
             .gap(px(4.))
             .flex_wrap();
         for (i, prof) in p.profiles.iter().enumerate() {
-            let mut label = profile_label(&prof.name).to_owned();
-            let ordinal = p.profiles[..=i]
-                .iter()
-                .filter(|other| other.name == prof.name)
-                .count();
-            if ordinal > 1 {
-                label.push_str(&format!(" ({ordinal})"));
-            }
+            let label = p.profile_title(i);
             profile_chips = profile_chips.child(
                 div()
                     .id((id, i))
+                    .when(selected == i, |d| self.setting_target(id, d))
                     .role(gpui::Role::RadioButton)
                     .aria_label(label.clone())
                     .aria_toggled((selected == i).into())
@@ -1213,18 +1269,15 @@ impl Workspace {
         if remote.is_some() {
             return row(title).child(profile_chips);
         }
-        profile_chips = profile_chips
-            .child(self.settings_button("prof-add", "＋", false, Action::NewProfile, cx))
-            .when(p.profiles.len() > 1, |d| {
-                d.child(self.settings_button(
-                    "prof-del",
-                    tr("删除"),
-                    false,
-                    Action::DeleteProfile(selected),
-                    cx,
-                ))
-            });
-        row(title).child(profile_chips)
+        if p.profiles.len() > 1 {
+            profile_chips = profile_chips.child(self.delete_profile_button(selected, cx));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(row(title).child(profile_chips))
+            .child(self.profile_scope(cx))
     }
 
     fn profile_rules(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {
@@ -1262,7 +1315,10 @@ impl Workspace {
                 cx,
             )));
         }
-        rules
+        rules.child(caption(tf!(
+            "主机名完整匹配，* 可匹配任意字符。主机优先于路径，同类规则取首项。离开匹配目录后恢复之前的配置。",
+            "Host names match exactly. Use * for a wildcard. Host rules take priority, then paths. The previous profile returns when a match ends."
+        )))
     }
 
     fn background_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -1495,6 +1551,9 @@ impl Workspace {
             .child(section().child(panes).child(rule()).child(sidebar))
             .child(section().child(restore)
                 .child(caption(tr("启用后，退出应用会保留后台终端进程和最近输出，最长 24 小时。关闭单个分屏仍会结束它的进程。")))
+                .child(rule())
+                .child(row(tf!("无法判断任务状态时，关闭前询问", "Ask before closing when job status is unknown"))
+                    .child(self.switch("protect-unknown", p.confirm_unknown, Action::ProtectUnknown, cx)))
                 .child(rule()).child(debug))
             .when(!self.show_files, |d| {
                 let mut tools = row(tr("终端工具")).flex_wrap();
@@ -1685,6 +1744,7 @@ impl Workspace {
             navigation = navigation.child(
                 button_base(div().id(("settings-category", page as usize)), label)
                     .role(gpui::Role::Tab)
+                    .when(page == Page::Mcp, |d| self.setting_target("mcp", d))
                     .aria_selected(active)
                     .h(px(50.))
                     .min_w(px(82.))
@@ -1727,6 +1787,22 @@ impl Workspace {
                         w.prevent_default();
                     }))
                     .on_click(cx.listener(move |s, _, _, cx| s.select_settings_page(page, cx))),
+            );
+        }
+        if !editing_mapping && !settings.colors.editing() && settings.keys.recording.is_none() {
+            let title = tf!("搜索所有设置", "Search all settings");
+            navigation = navigation.child(
+                button_base(div().id("settings-search"), title.clone())
+                    .aria_keyshortcuts("⌘⇧F")
+                    .tooltip(super::hint(format!("{title}  ⌘⇧F")))
+                    .rounded(px(7.))
+                    .size(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|d| d.bg(theme::bg_hover()))
+                    .child(Icon::Search.view(17.))
+                    .on_click(cx.listener(|s, _, w, cx| s.open_finder(w, cx))),
             );
         }
         let warning = self.error.as_ref().or(settings.keys.warning.as_ref());
@@ -1841,7 +1917,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(navigation)
-            .child(content)
+            .child(if let Some(finder) = &settings.finder {
+                self.finder_view(finder, cx)
+            } else {
+                content
+            })
     }
 }
 

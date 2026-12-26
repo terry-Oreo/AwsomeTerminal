@@ -2,7 +2,11 @@ use super::{Action, Preferences, Shortcuts};
 use crate::theme;
 use gpui::{Window, WindowBackgroundAppearance, rgba};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const ITERM_FONT: &str = "Hack Nerd Font Mono";
 pub(super) const CURSORS: [&str; 4] = ["跟随程序", "方块", "竖线", "下划线"];
@@ -42,6 +46,105 @@ pub struct Look {
     #[serde(default)]
     pub match_path: String,
 }
+/// Each pane remembers its own nonmatching profile. A rule temporarily overlays
+/// that choice, and an interactive ssh command temporarily changes the base.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct ProfileRoute {
+    pub(super) base: usize,
+    pub(super) matched: Option<usize>,
+    pub(super) pinned: bool,
+    local: Option<usize>,
+}
+
+impl ProfileRoute {
+    pub(super) fn new(base: usize) -> Self {
+        Self {
+            base,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn current(self) -> usize {
+        self.matched.unwrap_or(self.base)
+    }
+
+    pub(super) fn select(&mut self, index: usize, pinned: bool) {
+        self.base = index;
+        self.pinned = pinned;
+        self.matched = None;
+        if pinned && self.local.is_some() {
+            self.local = Some(index);
+        }
+    }
+
+    /// Lock the displayed value without turning a temporary rule into a fallback.
+    pub(super) fn pin(&mut self, index: usize) {
+        self.matched = Some(index);
+        self.pinned = true;
+    }
+
+    pub(super) fn enter_ssh(&mut self, prefs: &Preferences) {
+        if !self.pinned && self.local.is_none() {
+            self.local = Some(self.base);
+            self.base = prefs.remote_default_index();
+            self.matched = None;
+        }
+    }
+
+    pub(super) fn leave_ssh(&mut self) {
+        if let Some(local) = self.local.take() {
+            self.base = local;
+            if !self.pinned {
+                self.matched = None;
+            }
+        }
+    }
+
+    pub(super) fn update(&mut self, prefs: &Preferences, host: Option<&str>, cwd: Option<&Path>) {
+        if !self.pinned {
+            self.matched = prefs.matching_profile(host, cwd);
+        }
+    }
+
+    pub(super) fn remap(&mut self, f: impl Fn(usize) -> usize) {
+        self.base = f(self.base);
+        self.matched = self.matched.map(&f);
+        self.local = self.local.map(f);
+    }
+}
+
+/// Route changes are keyed by session, so undo also works after moving a tab.
+#[derive(Clone)]
+pub(super) struct ProfileChange {
+    pub index: usize,
+    pub replacement: usize,
+    pub restore: Option<Arc<HashMap<uuid::Uuid, ProfileRoute>>>,
+}
+
+impl ProfileChange {
+    pub fn remap(&self, id: uuid::Uuid, route: &mut ProfileRoute) {
+        let remove = |i| {
+            let i = if i == self.index { self.replacement } else { i };
+            i - usize::from(i > self.index)
+        };
+        if let Some(restore) = &self.restore {
+            if let Some(&original) = restore.get(&id) {
+                let mut projected = original;
+                projected.remap(remove);
+                if projected == *route {
+                    *route = original;
+                    return;
+                }
+            }
+            // A new pane, or a pane that changed context since deletion.
+            route.remap(|i| i + usize::from(i >= self.index));
+        } else {
+            route.remap(remove);
+        }
+    }
+}
+
 impl Default for Look {
     fn default() -> Self {
         Self {
@@ -95,6 +198,24 @@ impl Look {
         let mut colors = *theme::scheme(self.scheme);
         if let Some(edits) = self.custom_colors.get(&self.scheme) {
             edits.apply(&mut colors);
+        }
+        colors
+    }
+
+    pub fn minimum_contrast(&self) -> bool {
+        self.custom_colors
+            .get(&self.scheme)
+            .and_then(|e| e.minimum_contrast)
+            .unwrap_or(false)
+    }
+
+    /// Foregrounds on the preset base only. Backgrounds and OSC replies always
+    /// use the unmodified palette, even with display enhancement enabled.
+    pub fn foregrounds(&self, mut colors: theme::Scheme) -> theme::Scheme {
+        if self.minimum_contrast() {
+            for value in colors.ansi.iter_mut().chain([&mut colors.foreground]) {
+                *value = theme::legible_foreground(*value, colors.base);
+            }
         }
         colors
     }
@@ -190,6 +311,7 @@ impl Default for Preferences {
             status: Default::default(),
             ssh_sidebar_right: false,
             restore: false,
+            confirm_unknown: true,
             debug_mode: false,
         }
     }
@@ -317,6 +439,25 @@ impl Preferences {
         self.selected = idx;
         idx
     }
+    pub(super) fn replace_profile(&mut self, index: usize, replacement: usize) -> bool {
+        if index == replacement
+            || index >= self.profiles.len()
+            || replacement >= self.profiles.len()
+        {
+            return false;
+        }
+        for role in [
+            &mut self.local_default,
+            &mut self.remote_default,
+            &mut self.selected,
+        ] {
+            if *role == index {
+                *role = replacement;
+            }
+        }
+        self.remove_profile(index)
+    }
+
     pub fn remove_profile(&mut self, idx: usize) -> bool {
         if self.profiles.len() <= 1 || idx >= self.profiles.len() {
             return false;
@@ -366,41 +507,51 @@ impl Preferences {
     }
 
     pub fn matching_profile(&self, host: Option<&str>, cwd: Option<&Path>) -> Option<usize> {
+        self.matched_rule(host, cwd).map(|(index, _)| index)
+    }
+
+    pub(super) fn matched_rule(
+        &self,
+        host: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Option<(usize, &str)> {
         if let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) {
             let h_lower = h.to_ascii_lowercase();
             for (i, p) in self.profiles.iter().enumerate() {
-                if p.match_host
+                if let Some(pattern) = p
+                    .match_host
                     .split(',')
                     .map(str::trim)
                     .filter(|pat| !pat.is_empty())
-                    .any(|pat| {
+                    .find(|pat| {
                         let pat_lower = pat.to_ascii_lowercase();
                         if pat_lower.contains('*') {
                             wild_match(&pat_lower, &h_lower)
                         } else {
-                            h_lower == pat_lower || h_lower.contains(&pat_lower)
+                            h_lower == pat_lower
                         }
                     })
                 {
-                    return Some(i);
+                    return Some((i, pattern));
                 }
             }
         }
         if let Some(dir) = cwd {
             let dir_str = dir.to_string_lossy();
             for (i, p) in self.profiles.iter().enumerate() {
-                if p.match_path
+                if let Some(pattern) = p
+                    .match_path
                     .split(',')
                     .map(str::trim)
                     .filter(|pat| !pat.is_empty())
-                    .any(|pat| {
+                    .find(|pat| {
                         let expanded = expand_home(pat);
                         dir_str == expanded
                             || dir_str.starts_with(&format!("{}/", expanded.trim_end_matches('/')))
                             || (expanded == "/" && dir_str.starts_with('/'))
                     })
                 {
-                    return Some(i);
+                    return Some((i, pattern));
                 }
             }
         }
@@ -473,6 +624,107 @@ pub(super) fn write_json(path: PathBuf, value: &impl Serialize) -> anyhow::Resul
 mod tests {
     use super::*;
     use crate::terminal::settings::Page;
+
+    #[test]
+    fn prompt_rules_revert_to_manual_base_and_keep_ssh_and_splits_separate() {
+        let mut prefs = Preferences::default();
+        let manual = prefs.add_profile();
+        prefs.profiles[2].match_path = "/demo".into();
+        prefs.profiles[1].match_host = "prod, *.internal".into();
+        let mut route = ProfileRoute::new(manual);
+        let sibling = route;
+        for _ in 0..2 {
+            route.update(&prefs, None, Some(Path::new("/demo/data")));
+            assert_eq!(route.current(), 2);
+            assert_eq!(sibling.current(), manual);
+            let saved = serde_json::to_vec(&route).unwrap();
+            route = serde_json::from_slice(&saved).unwrap();
+            route.update(&prefs, None, Some(Path::new("/outside")));
+            assert_eq!(route.current(), manual);
+        }
+        route.update(&prefs, None, Some(Path::new("/demo")));
+        route.enter_ssh(&prefs);
+        route.update(&prefs, Some("prod"), Some(Path::new("/demo")));
+        assert_eq!(route.current(), 1);
+        route.update(&prefs, Some("nonprod"), Some(Path::new("/demo")));
+        assert_eq!(route.current(), 2);
+        route.update(&prefs, Some("nonprod"), Some(Path::new("/tmp")));
+        assert_eq!(route.current(), prefs.remote_default_index());
+        route.leave_ssh();
+        route.update(&prefs, None, Some(Path::new("/demo")));
+        assert_eq!(route.current(), 2);
+        route.update(&prefs, None, Some(Path::new("/outside")));
+        assert_eq!(route.current(), manual);
+        route.pin(2);
+        route.update(&prefs, None, Some(Path::new("/outside")));
+        assert_eq!(route.current(), 2);
+        route.pinned = false;
+        route.update(&prefs, None, Some(Path::new("/outside")));
+        assert_eq!(route.current(), manual);
+        route.select(manual, true);
+        route.enter_ssh(&prefs);
+        route.update(&prefs, Some("prod"), Some(Path::new("/demo")));
+        assert_eq!(route.current(), manual);
+        route.leave_ssh();
+        assert_eq!(route.current(), manual);
+    }
+
+    #[test]
+    fn explicit_replacement_and_undo_remap_defaults_and_each_session() {
+        let mut prefs = Preferences::default();
+        prefs.set_default_profile(false, 1);
+        let initial = ProfileRoute {
+            base: 2,
+            matched: Some(1),
+            local: Some(1),
+            pinned: false,
+        };
+        let id = uuid::Uuid::new_v4();
+        let mut route = initial;
+        let mut change = ProfileChange {
+            index: 1,
+            replacement: 2,
+            restore: None,
+        };
+        assert!(!prefs.replace_profile(1, 1));
+        assert!(!prefs.replace_profile(1, 3));
+        assert!(prefs.replace_profile(change.index, change.replacement));
+        assert_eq!(prefs.profiles[prefs.remote_default_index()].scheme, 2);
+        assert_eq!(prefs.profiles[prefs.local_default_index()].scheme, 2);
+        change.remap(id, &mut route);
+        assert_eq!(route.current(), 1);
+        assert_eq!(route.base, 1);
+        change.restore = Some(HashMap::from([(id, initial)]).into());
+        let mut after_delete = route;
+        change.remap(id, &mut route);
+        assert_eq!(route, initial);
+        change.remap(uuid::Uuid::new_v4(), &mut after_delete);
+        assert_eq!(after_delete.current(), 2);
+    }
+
+    #[test]
+    fn contrast_enhancement_is_opt_in_per_preset_and_does_not_change_osc_replies() {
+        for (i, preset) in theme::SCHEMES.iter().enumerate() {
+            let mut look = Look::default();
+            look.set_scheme(i);
+            assert_eq!(look.foregrounds(look.colors()).ansi, preset.ansi);
+            look.custom_colors.entry(i).or_default().minimum_contrast = Some(true);
+            let ink = look.foregrounds(look.colors());
+            for (slot, (&raw, &adjusted)) in preset.ansi.iter().zip(&ink.ansi).enumerate() {
+                assert_eq!(super::super::paint::palette_for(slot, &look), raw);
+                assert!(theme::contrast(gpui::rgb(adjusted), gpui::rgb(preset.base)) >= 4.5);
+                if theme::contrast(gpui::rgb(raw), gpui::rgb(preset.base)) >= 4.5 {
+                    assert_eq!(adjusted, raw);
+                }
+            }
+            look.set_scheme((i + 1) % theme::SCHEMES.len());
+            assert!(!look.minimum_contrast());
+        }
+        for base in [0, 0x747474, 0x767676, 0x777777, 0xabcdef, 0xffffff] {
+            let ink = theme::legible_foreground(base, base);
+            assert!(theme::contrast(gpui::rgb(ink), gpui::rgb(base)) >= 4.5);
+        }
+    }
 
     #[test]
     fn edited_colors_persist_by_profile_and_scheme_and_reach_the_pty_palette() {
@@ -726,7 +978,7 @@ mod tests {
                 shell: Default::default(),
                 remote: None,
                 inferred_remote: None,
-                saved_local_profile: None,
+                profile_route: Default::default(),
                 title: String::new(),
                 exited: false,
                 bounds: Default::default(),

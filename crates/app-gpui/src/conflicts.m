@@ -6,9 +6,30 @@ extern void oreo_conflict_reply(void *context, NSInteger button, bool apply);
 
 @interface OreoConflictReply : NSObject
 @property(nonatomic) void *context;
+@property(nonatomic, copy) NSArray<NSButton *> *choices;
+@property(nonatomic, copy) NSArray<NSString *> *notes;
+@property(nonatomic, strong) NSButton *apply;
+@property(nonatomic, strong) NSTextField *explanation;
+@property(nonatomic, weak) NSButton *confirm;
+@property(nonatomic) NSInteger selection;
+- (void)choose:(NSButton *)sender;
 @end
 
 @implementation OreoConflictReply
+- (void)choose:(NSButton *)sender {
+    if (sender != self.apply) self.selection = sender.tag;
+    for (NSButton *radio in self.choices) {
+        radio.state = radio.tag == self.selection ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    BOOL replace = self.selection == 3;
+    BOOL replaceAll = replace && self.apply.state == NSControlStateValueOn;
+    self.explanation.stringValue = self.notes[replaceAll ? 4 : self.selection];
+    self.explanation.textColor = replace ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
+    self.confirm.title = replaceAll ? self.notes[5] : self.choices[self.selection].title;
+    if (@available(macOS 11.0, *)) self.confirm.hasDestructiveAction = replace;
+    self.confirm.keyEquivalent = replace ? @"" : @"\r";
+}
+
 - (void)dealloc {
     if (_context) oreo_conflict_reply(_context, 0, false);
 }
@@ -50,30 +71,47 @@ void oreo_conflict_sheet(NSView *view, void *context, const char *const *prompt,
     NSAlert *alert = [NSAlert new];
     alert.messageText = [NSString stringWithUTF8String:prompt[0]];
     alert.informativeText = [NSString stringWithUTF8String:prompt[1]];
-    alert.showsSuppressionButton = YES;
-    NSButton *apply = alert.suppressionButton;
-    apply.title = [NSString stringWithUTF8String:prompt[2]];
-    apply.state = NSControlStateValueOff;
-
-    NSView *comparison = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 414, 100)];
-    addEndpoint(comparison, source, 60);
-    NSBox *divider = [[NSBox alloc] initWithFrame:NSMakeRect(0, 49, 414, 2)];
+    // Radio buttons describe mutually exclusive strategies, not extra sheet exits.
+    NSView *comparison = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 434, 260)];
+    addEndpoint(comparison, source, 219);
+    NSBox *divider = [[NSBox alloc] initWithFrame:NSMakeRect(0, 207, 434, 2)];
     divider.boxType = NSBoxSeparator;
     [comparison addSubview:divider];
-    addEndpoint(comparison, target, 2);
-    alert.accessoryView = comparison;
-    for (NSInteger i = 0; i < 5; ++i) {
-        NSButton *button = [alert addButtonWithTitle:[NSString stringWithUTF8String:actions[i]]];
-        // Keep Both is the sole Return action. Escape and dismissal always cancel.
-        button.keyEquivalent = i == 0 ? @"\r" : i == 4 ? @"\e" : @"";
-        if (@available(macOS 11.0, *)) {
-            if (i == 3) button.hasDestructiveAction = YES;
-        }
+    addEndpoint(comparison, target, 158);
+    NSMutableArray *choices = [NSMutableArray arrayWithCapacity:4];
+    NSMutableArray *notes = [NSMutableArray arrayWithCapacity:6];
+    for (NSInteger i = 0; i < 6; ++i) {
+        [notes addObject:[NSString stringWithUTF8String:prompt[3 + i]]];
     }
+    reply.notes = notes;
+    for (NSInteger i = 0; i < 4; ++i) {
+        NSButton *radio = [NSButton radioButtonWithTitle:[NSString stringWithUTF8String:actions[i]]
+                                                target:reply action:@selector(choose:)];
+        radio.tag = i;
+        radio.frame = NSMakeRect(i % 2 * 215, 117 - i / 2 * 26, 212, 22);
+        [comparison addSubview:radio];
+        [choices addObject:radio];
+    }
+    reply.choices = choices;
+    reply.explanation = [NSTextField wrappingLabelWithString:@""];
+    reply.explanation.frame = NSMakeRect(0, 40, 434, 43);
+    reply.explanation.font = [NSFont systemFontOfSize:12];
+    [comparison addSubview:reply.explanation];
+    reply.apply = [NSButton checkboxWithTitle:[NSString stringWithUTF8String:prompt[2]]
+                                       target:reply action:@selector(choose:)];
+    reply.apply.frame = NSMakeRect(0, 3, 434, 22);
+    reply.apply.state = NSControlStateValueOff;
+    [comparison addSubview:reply.apply];
+    alert.accessoryView = comparison;
+    // Reserve enough room for the longest label, even in English.
+    reply.confirm = [alert addButtonWithTitle:reply.notes[5]];
+    [alert addButtonWithTitle:[NSString stringWithUTF8String:actions[4]]].keyEquivalent = @"\e";
+    [alert layout];
+    [reply choose:reply.choices.firstObject];
     [alert beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse result) {
         void *sender = reply.context;
         reply.context = NULL;
-        if (sender) oreo_conflict_reply(sender, result - NSAlertFirstButtonReturn + 1,
-                                         apply.state == NSControlStateValueOn);
+        NSInteger choice = result == NSAlertFirstButtonReturn ? reply.selection + 1 : 0;
+        if (sender) oreo_conflict_reply(sender, choice, reply.apply.state == NSControlStateValueOn);
     }];
 }

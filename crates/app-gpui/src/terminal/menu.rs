@@ -2,6 +2,7 @@
 //! Keep one action type per item so a disabled command cannot operate on a hidden tab.
 use super::{settings::*, *};
 use crate::app::FileCommand;
+use crate::text_input::{Cut, Redo, Undo};
 use gpui::{App, KeyBinding, Menu, MenuItem};
 
 gpui::actions!(
@@ -27,6 +28,7 @@ gpui::actions!(
         ToggleWorkspace,
         ToggleSidebar,
         ResourceInfo,
+        MessageInfo,
         ZoomIn,
         ZoomOut,
         ResetZoom,
@@ -63,7 +65,7 @@ pub fn install_menu(prefs: &Preferences, cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-m", Minimize, None),
     ]);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| cx.defer(Workspace::request_quit));
     update_menu(prefs, cx);
 }
 
@@ -100,6 +102,10 @@ pub(super) fn update_menu(prefs: &Preferences, cx: &mut App) {
             MenuItem::action(tf!("关闭整个标签…", "Close Entire Tab…"), CloseGroup),
         ]),
         Menu::new(tf!("编辑", "Edit")).items([
+            MenuItem::action(tf!("撤销    ⌘Z", "Undo    ⌘Z"), Undo),
+            MenuItem::action(tf!("重做    ⇧⌘Z", "Redo    ⇧⌘Z"), Redo),
+            MenuItem::separator(),
+            MenuItem::action(tf!("剪切    ⌘X", "Cut    ⌘X"), Cut),
             MenuItem::action(tf!("复制    ⌘C", "Copy    ⌘C"), Copy),
             MenuItem::action(tf!("粘贴    ⌘V", "Paste    ⌘V"), Paste),
             MenuItem::action(label("edit_paste"), EditPaste),
@@ -127,6 +133,7 @@ pub(super) fn update_menu(prefs: &Preferences, cx: &mut App) {
             ),
             MenuItem::action(label("sidebar"), ToggleSidebar),
             MenuItem::action(tf!("资源详情", "Resource Details"), ResourceInfo),
+            MenuItem::action(tf!("终端消息…", "Terminal Message…"), MessageInfo),
             MenuItem::action(tr("自定义状态栏…"), ShowStatusBar),
             MenuItem::separator(),
             MenuItem::action(label("zoom_in"), ZoomIn),
@@ -252,7 +259,13 @@ impl Workspace {
         macro_rules! edit {
             ($ty:ty,$key:literal) => {
                 root = root.on_action(cx.listener(|_, _: &$ty, w, cx| {
-                    w.defer(cx, |w, cx| {
+                    let focus = w.focused(cx);
+                    w.defer(cx, move |w, cx| {
+                        // Closing Find between menu selection and dispatch must
+                        // not redirect Paste to the newly focused terminal.
+                        if focus.is_none() || w.focused(cx) != focus {
+                            return;
+                        }
                         w.dispatch_event(
                             gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
                                 keystroke: gpui::Keystroke::parse($key).unwrap(),
@@ -272,7 +285,7 @@ impl Workspace {
             d.on_action(cx.listener(move |s, _: &RenameTab, w, cx| s.begin_rename(selected, w, cx)))
                 .on_action(cx.listener(move |s, _: &MoveTab, w, cx| s.move_tab(selected, w, cx)))
         })
-        .when(ready && count > 1, |d| {
+        .when(ready && count > 0, |d| {
             d.on_action(cx.listener(|s, _: &ShowTabs, w, cx| {
                 s.open_tab_picker(w.viewport_size().width / 2., w, cx)
             }))
@@ -288,6 +301,9 @@ impl Workspace {
                 d.on_action(cx.listener(|s, _: &ResourceInfo, _, cx| s.toggle_resource_details(cx)))
             },
         )
+        .when(ready && !files && self.status_message().is_some(), |d| {
+            d.on_action(cx.listener(|s, _: &MessageInfo, w, cx| s.show_status_message(w, cx)))
+        })
         .on_action(cx.listener(|s, _: &ShortcutHelp, _, cx| s.open_shortcut_settings(cx)))
         .on_action(cx.listener(|_, _: &Fullscreen, w, _| w.toggle_fullscreen()))
         .on_action(cx.listener(|_, _: &Minimize, w, _| w.minimize_window()))

@@ -60,27 +60,41 @@ impl Workspace {
                             .child(Icon::Check.view(13.).text_color(theme::on_accent()))
                     });
                 options = options.child(
-                    button_base(div().id(("status-item", item as usize)), tr(label))
-                        .role(gpui::Role::CheckBox)
-                        .aria_toggled(active.into())
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(4.))
-                        .h(px(28.))
-                        .rounded(px(5.))
-                        .hover(|d| d.bg(theme::bg_hover()))
-                        .child(check)
-                        .child(if item == Item::Font {
-                            tf!("字号与编码", "Font & encoding")
-                        } else {
-                            tr(label).to_owned()
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.update_status(|bar| bar.toggle(item), cx)
-                        })),
+                    self.setting_target(
+                        match item {
+                            Item::Host => "host",
+                            Item::Path => "path",
+                            Item::Command => "command",
+                            Item::Font => "encoding",
+                            Item::Cpu => "cpu",
+                            Item::Memory => "memory",
+                            Item::Disk => "disk",
+                            Item::Swap => "swap",
+                            Item::Download => "download",
+                            Item::Upload => "upload",
+                        },
+                        button_base(div().id(("status-item", item as usize)), tr(label)),
+                    )
+                    .role(gpui::Role::CheckBox)
+                    .aria_toggled(active.into())
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(4.))
+                    .h(px(28.))
+                    .rounded(px(5.))
+                    .hover(|d| d.bg(theme::bg_hover()))
+                    .child(check)
+                    .child(if item == Item::Font {
+                        tf!("字号与编码", "Font & encoding")
+                    } else {
+                        tr(label).to_owned()
+                    })
+                    .on_click(
+                        cx.listener(move |s, _, _, cx| s.update_status(|bar| bar.toggle(item), cx)),
+                    ),
                 );
             }
             group = group.child(options);
@@ -134,7 +148,11 @@ impl Workspace {
             "关闭时，可点按资源详情按钮查看已选读数。",
             "When off, select Resource Details to see the metrics you chose."
         );
-        let toggle = switch_control("status-expanded", label.clone(), bar.expanded)
+        let toggle = self
+            .setting_target(
+                "status-expanded",
+                switch_control("status-expanded", label.clone(), bar.expanded),
+            )
             .aria_description(explanation.clone())
             .tooltip(crate::terminal::hint(explanation))
             .on_click(

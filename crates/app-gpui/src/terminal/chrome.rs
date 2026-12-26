@@ -51,7 +51,7 @@ impl Workspace {
         let Some(bridge) = self.bridge.get() else {
             return;
         };
-        let count = bridge.manager.active_count();
+        let count = bridge.manager.activity_counts();
         if count != self.transfer_count {
             self.transfer_count = count;
             cx.notify();
@@ -138,21 +138,6 @@ impl Workspace {
         } else {
             tf!("{} 项", "{} items", search.match_count)
         };
-        let input_owner = cx.entity();
-        let query = format!("{}{}", search.query, self.marked);
-        let caret = query.len();
-        let input = crate::text_input::InputLine {
-            text: if query.is_empty() {
-                tr("终端内查找").into()
-            } else {
-                query.clone()
-            },
-            selected: false,
-            focused: self.focus.is_focused(window),
-            placeholder: query.is_empty(),
-            font_size: px(13.),
-            caret,
-        };
         let mut bar = div()
             .id("terminal-find")
             .role(gpui::Role::Group)
@@ -170,7 +155,7 @@ impl Workspace {
             .gap(px(3.))
             .text_size(px(12.))
             .border_1()
-            .border_color(if self.focus.is_focused(window) {
+            .border_color(if search.input.focus_handle(cx).is_focused(window) {
                 theme::accent_cyan()
             } else {
                 theme::border_strong()
@@ -179,33 +164,10 @@ impl Workspace {
             .child(
                 div()
                     .id("find-input")
-                    .role(gpui::Role::SearchInput)
-                    .aria_label(tr("终端内查找"))
-                    .aria_value(query)
                     .flex_1()
                     .min_w_0()
-                    .h(px(26.))
                     .px(px(6.))
-                    .cursor_text()
-                    .overflow_hidden()
-                    .on_click(cx.listener(|s, _, w, cx| w.focus(&s.focus, cx)))
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, w, cx| {
-                                let (line, x) = input.paint(bounds, w, cx);
-                                input_owner.update(cx, |s, _| {
-                                    if let Some(find) = &mut s.search {
-                                        find.caret_bounds = Some(Bounds::new(
-                                            gpui::point(x + line.x_for_index(caret), bounds.top()),
-                                            gpui::size(px(1.), bounds.size.height),
-                                        ));
-                                    }
-                                });
-                            },
-                        )
-                        .size_full(),
-                    ),
+                    .child(search.input.clone()),
             )
             .child(self.search_options(Some(search), cx))
             .when(!count_txt.is_empty(), |d| {
@@ -247,9 +209,8 @@ impl Workspace {
                     } else {
                         s.search = None;
                         s.marked.clear();
-                        s.error = None;
                     }
-                    w.focus(&s.focus, cx);
+                    s.focus_page(w, cx);
                     cx.notify();
                 },
             )));
@@ -454,16 +415,24 @@ impl Workspace {
         if !self.show_files && (count <= 1 || self.search.is_some()) {
             bar = bar.children(self.grant_label(i));
         }
+        let (pending, failed) = self.transfer_count;
+        let mut progress = self.prefs.shortcuts.hint("progress", tr("传输进度"));
+        if pending + failed > 0 {
+            progress.push_str(&tf!(
+                " · 进行中 {pending} 项，待处理失败 {failed} 项",
+                " · {pending} active, {failed} unresolved failures"
+            ));
+        }
         bar.child(Self::drag_space())
             .child(self.context_tools(cx))
             .child(
                 icon_control(
                     "progress",
                     Icon::Transfer,
-                    self.prefs.shortcuts.hint("progress", tr("传输进度")),
+                    progress,
                     self.activity.is_some(),
                 )
-                .when(self.transfer_count > 0, |d| {
+                .when(pending > 0, |d| {
                     d.child(
                         div()
                             .px(px(5.))
@@ -471,7 +440,19 @@ impl Workspace {
                             .bg(theme::accent_cyan())
                             .text_color(theme::on_accent())
                             .text_size(px(11.))
-                            .child(self.transfer_count.to_string()),
+                            .child(pending.to_string()),
+                    )
+                })
+                .when(failed > 0, |d| {
+                    d.child(
+                        div()
+                            .px(px(5.))
+                            .rounded_full()
+                            .bg(theme::tint(theme::accent_red(), 0.14))
+                            .text_color(theme::accent_red())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(12.))
+                            .child(format!("! {failed}")),
                     )
                 })
                 .on_click(cx.listener(|s, _, w, cx| s.action(Action::Progress, w, cx))),

@@ -711,6 +711,32 @@ pub fn contrast(a: Rgba, b: Rgba) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// Find the first 8-bit blend toward either endpoint that meets the text
+/// target. Keep existing colors exact when no adjustment is necessary.
+pub fn legible_foreground(ink: u32, paper: u32) -> u32 {
+    let readable = |color| contrast(rgb(color), rgb(paper)) >= 4.5;
+    if readable(ink) {
+        return ink;
+    }
+    let endpoint = if readable(0xffffff) { 255u32 } else { 0 };
+    let blend = |amount: u32| {
+        let [_, r, g, b] = ink.to_be_bytes();
+        let channel =
+            |v: u8| ((u32::from(v) * (255 - amount) + endpoint * amount + 127) / 255) as u8;
+        u32::from_be_bytes([0, channel(r), channel(g), channel(b)])
+    };
+    let (mut low, mut high) = (0, 255);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if readable(blend(mid)) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    blend(high)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

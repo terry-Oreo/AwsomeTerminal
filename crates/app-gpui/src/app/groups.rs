@@ -87,11 +87,7 @@ impl MySftpApp {
             .find(|(key, _)| Some(*key) == id)
             .map(|(_, name)| name.clone())
             .unwrap_or_default();
-        let input = cx.new(|cx| {
-            TextInput::new("分组名称", cx)
-                .native_input()
-                .with_value(value)
-        });
+        let input = cx.new(|cx| TextInput::new("分组名称", cx).with_value(value));
         cx.focus_view(&input, w);
         self.groups.edit = Some(Edit::Name(id, input));
         self.groups.error = None;

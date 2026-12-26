@@ -46,6 +46,11 @@ impl MySftpApp {
         }
         let focus = self.quick_connect_input.focus_handle(cx);
         let focused = focus.is_focused(window);
+        let suggestions = focused
+            && !self.has_overlay()
+            && !self.connecting
+            && !self.quick_connect_input.read(cx).composing()
+            && self.suggestions.visible();
         let address = div()
             .w_full()
             .max_w(px(554.))
@@ -103,9 +108,33 @@ impl MySftpApp {
                     .child(tr("连接到服务器")),
             )
             .child(address)
+            .when(suggestions, |d| d.child(self.suggestion_list(cx)))
+            .when(self.retry_after_connect.is_some() && !suggestions, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .child(tf!(
+                            "为中断任务选择连接，传输前会再次确认。",
+                            "Choose a connection. Confirm before retrying."
+                        ))
+                        .child(file_link(
+                            "cancel-transfer-recovery",
+                            Icon::Close,
+                            tr("取消"),
+                            cx.listener(|s, _, _, cx| {
+                                s.retry_after_connect = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
             .when(!self.connecting, |d| {
                 d.child(
                     div()
+                        .when(suggestions, |d| d.invisible())
                         .mt(px(11.))
                         .flex()
                         .items_center()
@@ -141,7 +170,8 @@ impl MySftpApp {
                 )
             })
             .when(
-                !self.status_message.is_empty()
+                !suggestions
+                    && !self.status_message.is_empty()
                     && (!self.connecting || self.quick_connect_input.read(cx).value().is_empty()),
                 |d| {
                     d.child(

@@ -13,6 +13,61 @@ use std::{
 pub struct HideActivity;
 impl gpui::EventEmitter<HideActivity> for Activity {}
 
+pub struct ReconnectTransfer {
+    pub record: TransferRecord,
+    pub profile: Option<core_model::SftpProfile>,
+}
+impl gpui::EventEmitter<ReconnectTransfer> for Activity {}
+
+pub(crate) fn retry_detail(
+    record: &TransferRecord,
+    profile: Option<&core_model::SftpProfile>,
+) -> String {
+    let identity = profile
+        .map(|p| {
+            // S3 usernames may be access keys. Identify the endpoint and bucket instead.
+            let account = if p.is_s3() {
+                p.s3_options().bucket.unwrap_or_default()
+            } else {
+                p.username.clone().unwrap_or_default()
+            };
+            format!(
+                "{}  {}:{}  {account}",
+                p.protocol.scheme().to_uppercase(),
+                p.host,
+                p.effective_port()
+            )
+        })
+        .unwrap_or_else(|| {
+            tf!(
+                "原书签不存在或临时连接已关闭",
+                "Bookmark missing or temporary connection closed"
+            )
+        });
+    let local = record.local_path.display().to_string();
+    let remote = format!("{identity}  {}", record.remote_path);
+    let (source, target) = if record.direction.is_download() {
+        (remote, local)
+    } else {
+        (local, remote)
+    };
+    let note = if record.direction.is_directory() {
+        tf!(
+            "将重新扫描整个目录，包含新增文件。替换前会询问。",
+            "Rescan the folder including new files. Ask before replacing."
+        )
+    } else {
+        tf!(
+            "重名时询问，无法续传时需另行确认覆盖。",
+            "Ask on conflict. Replacement requires confirmation if resume fails."
+        )
+    };
+    tf!(
+        "来源  {source}\n目标  {target}\n{note}",
+        "From  {source}\nTo  {target}\n{note}"
+    )
+}
+
 type Row = (Arc<str>, TransferRecord, TransferSnapshot);
 
 fn active(state: TransferState) -> bool {
@@ -40,7 +95,6 @@ pub struct Activity {
     scroll: gpui::ScrollHandle,
     mount_scroll: gpui::ScrollHandle,
     rows: Vec<Row>,
-    recovered: Vec<Row>,
     retrying: std::collections::HashSet<TransferId>,
     retry_message: Option<String>,
     bridge: Arc<BackendBridge>,
@@ -77,30 +131,11 @@ impl Activity {
             }
         })
         .detach();
-        // The panel can reopen mid-transfer. Never treat a live job as interrupted.
-        let recovered = bridge
-            .store
-            .list_transfers(true)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|mut record| {
-                if bridge.manager.snapshot(record.id).is_some() {
-                    return None;
-                }
-                let id = record.bookmark_id?;
-                let profile = bridge.store.get_bookmark(id).ok()??;
-                record.state = TransferState::Failed;
-                let metrics = core_proto::TransferMetrics::new(record.total_bytes);
-                metrics.set_bytes_transferred(record.transferred_bytes);
-                Some((Arc::from(profile.nickname), record, metrics.snapshot()))
-            })
-            .collect();
         let mut panel = Self {
             focus: cx.focus_handle(),
             selected: None,
             scroll: gpui::ScrollHandle::new(),
             mount_scroll: gpui::ScrollHandle::new(),
-            recovered,
             retrying: Default::default(),
             retry_message: None,
             rows: vec![],
@@ -113,14 +148,19 @@ impl Activity {
             history: vec![0.; 32],
         };
         panel.sample();
+        if let Some(index) = panel
+            .rows
+            .iter()
+            .position(|(_, r, _)| r.state == TransferState::Failed)
+        {
+            panel.selected = Some(panel.rows[index].1.id);
+            panel.scroll.scroll_to_item(index);
+        }
         panel
     }
 
     fn sample(&mut self) {
         self.rows = self.bridge.manager.activity(40);
-        self.recovered
-            .retain(|(_, r, _)| self.bridge.manager.snapshot(r.id).is_none());
-        self.rows.extend(self.recovered.iter().cloned());
         // Transfer order changes while jobs run. Keep the user's selected ID.
         if !self
             .rows
@@ -152,49 +192,53 @@ impl Activity {
     }
 
     fn retry(&mut self, record: TransferRecord, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = record.bookmark_id else { return };
-        let Some(connection) = self.bridge.retry_connection(id) else {
-            self.retry_message = Some(tf!(
-                "请先重新打开原连接的书签，再重试。",
-                "Reconnect using the original bookmark first."
-            ));
-            cx.notify();
+        let Some(connection) = record
+            .bookmark_id
+            .and_then(|id| self.bridge.retry_connection(id))
+        else {
+            let profile = record
+                .bookmark_id
+                .and_then(|id| self.bridge.store.get_bookmark(id).ok().flatten());
+            let detail = retry_detail(&record, profile.as_ref());
+            let (title, action) = if profile.is_some() {
+                (
+                    tf!(
+                        "原连接已断开，重新连接后核对任务？",
+                        "Reconnect and review this transfer?"
+                    ),
+                    tf!("重连并重试…", "Reconnect and Retry…"),
+                )
+            } else {
+                (
+                    tf!(
+                        "请选择连接，认证后再次核对目标。",
+                        "Choose a connection and verify the destination after signing in."
+                    ),
+                    tf!("重新选择连接…", "Choose Connection…"),
+                )
+            };
+            let answer = window.prompt(
+                gpui::PromptLevel::Warning,
+                &title,
+                Some(&detail),
+                &[
+                    gpui::PromptButton::cancel(tr("取消")),
+                    gpui::PromptButton::new(action),
+                ],
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                if answer.await == Ok(1) {
+                    let _ = this.update(cx, |_, cx| cx.emit(ReconnectTransfer { record, profile }));
+                }
+            })
+            .detach();
             return;
         };
         let Some(profile) = connection.active_profile() else {
             return;
         };
-        let host = format!(
-            "{}:{}  {}",
-            profile.host,
-            profile.effective_port(),
-            if profile.is_s3() {
-                profile.s3_options().bucket.unwrap_or_default()
-            } else {
-                profile.username.unwrap_or_default()
-            }
-        );
-        let arrow = if record.direction.is_download() {
-            "←"
-        } else {
-            "→"
-        };
-        let note = if record.direction.is_directory() {
-            tf!(
-                "重新扫描整个目录，包含新文件和未扫描的子目录。遇到重名文件时会询问。",
-                "Rescan the entire folder, including new files and unvisited subfolders. Ask before replacing files."
-            )
-        } else {
-            tf!(
-                "续传会校验已有部分，无法续传时将从头覆盖。",
-                "Resume checks existing data and may replace the destination."
-            )
-        };
-        let detail = format!(
-            "{} {arrow} {host}  {}\n{note}",
-            record.local_path.display(),
-            record.remote_path
-        );
+        let detail = retry_detail(&record, Some(&profile));
         let answer = window.prompt(
             gpui::PromptLevel::Warning,
             &tf!("重试传输？", "Retry transfer?"),
@@ -213,7 +257,7 @@ impl Activity {
             let result = if answer.await == Ok(1) {
                 let rt = connection.rt.clone();
                 Some(
-                    rt.spawn(async move { connection.retry_file(record).await })
+                    rt.spawn(async move { connection.retry_file(record, profile.id).await })
                         .await,
                 )
             } else {
@@ -222,10 +266,7 @@ impl Activity {
             let _ = this.update(cx, |s, cx| {
                 s.retrying.remove(&job);
                 s.retry_message = match result {
-                    Some(Ok(Ok(()))) => {
-                        s.recovered.retain(|(_, r, _)| r.id != job);
-                        Some(tf!("重试成功", "Retry completed"))
-                    }
+                    Some(Ok(Ok(()))) => Some(tf!("重试成功", "Retry completed")),
                     Some(Ok(Err(e))) => Some(e.to_string()),
                     Some(Err(e)) => Some(e.to_string()),
                     None => None,
@@ -538,7 +579,6 @@ impl Activity {
             )
             .when(
                 matches!(rec.state, TransferState::Failed | TransferState::Cancelled)
-                    && rec.bookmark_id.is_some()
                     && !self.retrying.contains(&id),
                 |d| {
                     let record = rec.clone();
@@ -557,7 +597,6 @@ impl Activity {
                             cx.listener(move |s, _, _, cx| {
                                 match s.bridge.manager.retire_interrupted(id) {
                                     Ok(()) => {
-                                        s.recovered.retain(|(_, r, _)| r.id != id);
                                         s.sample();
                                     }
                                     Err(error) => s.retry_message = Some(error.to_string()),

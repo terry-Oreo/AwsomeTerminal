@@ -122,13 +122,34 @@ pub async fn ask(
             )
         },
         tf!(
-            "无法续传时将从头传输并覆盖目标文件。",
-            "If resuming is not possible, the transfer starts over and replaces the destination file."
+            "比较来源和目标，再选择处理方式。",
+            "Compare both files and choose an action."
         ),
         tf!(
             "应用到本批剩余冲突",
             "Apply to remaining conflicts in this batch"
         ),
+        tf!(
+            "自动更名，原文件不变。",
+            "Use a new name and keep the existing file."
+        ),
+        tf!(
+            "保留目标文件，不传输此项。",
+            "Keep the destination and skip this transfer."
+        ),
+        tf!(
+            "校验已有内容。无法续传时会单独询问是否覆盖。",
+            "Check existing data. Ask before replacing if resume fails."
+        ),
+        tf!(
+            "将替换上方的目标文件，无法撤销。",
+            "Replace the destination above. This cannot be undone."
+        ),
+        tf!(
+            "将替换本项和本批后续所有同名目标，无法撤销。",
+            "Replace this file and all remaining conflicts. This cannot be undone."
+        ),
+        tf!("全部覆盖", "Replace All"),
     ]);
     let [source, target] = comparison(host, upload, &ctx).map(strings);
     let actions = strings([

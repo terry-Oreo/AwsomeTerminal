@@ -1,6 +1,93 @@
 use super::*;
 
 impl MySftpApp {
+    pub(crate) fn reconnect_transfer(
+        &mut self,
+        request: &crate::activity::ReconnectTransfer,
+        cx: &mut Context<Self>,
+    ) {
+        self.retry_after_connect = Some(request.record.clone());
+        if let Some(profile) = &request.profile {
+            self.connect_profile(profile.clone(), cx);
+        } else {
+            self.toggle_bookmarks(cx);
+            self.exchange_notice = Some((
+                tf!(
+                    "请选择重试使用的书签，也可关闭后输入服务器地址。连接后会再次确认。",
+                    "Choose a bookmark, or close and enter a server address. Confirm the transfer after connection."
+                ),
+                false,
+            ));
+        }
+    }
+
+    // Authentication may take time. Bind the prompt and transfer to exactly
+    // this authenticated session, even if the tab changes before the reply.
+    pub(super) fn confirm_retry(&self, record: core_model::TransferRecord, cx: &mut Context<Self>) {
+        let bridge = self.bridge.clone();
+        let Some(profile) = bridge.active_profile() else {
+            return;
+        };
+        let window = self.window;
+        let detail = crate::activity::retry_detail(&record, Some(&profile));
+        let changed = Some(profile.id) != record.bookmark_id;
+        let title = if changed {
+            tf!(
+                "原连接不可用，确认改用此连接并重试？",
+                "Original connection unavailable. Retry with this connection?"
+            )
+        } else {
+            tf!(
+                "已重新连接，确认重试传输？",
+                "Reconnected. Retry this transfer?"
+            )
+        };
+        cx.spawn(async move |this, cx| {
+            let Ok(answer) = window.update(cx, |_, w, cx| {
+                w.prompt(
+                    gpui::PromptLevel::Warning,
+                    &title,
+                    Some(&detail),
+                    &[
+                        gpui::PromptButton::cancel(tr("取消")),
+                        gpui::PromptButton::new(tf!("重试", "Retry")),
+                    ],
+                    cx,
+                )
+            }) else {
+                return;
+            };
+            if answer.await != Ok(1)
+                || this.update(cx, |s, _| Arc::ptr_eq(&s.bridge, &bridge)).ok() != Some(true)
+            {
+                return;
+            }
+            let connection = bridge.clone();
+            let result = bridge
+                .rt
+                .spawn(async move {
+                    // A replacement is explicit. The transfer manager still verifies
+                    // the authenticated bookmark and the original task ID.
+                    connection.retry_file(record, profile.id).await
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if !Arc::ptr_eq(&s.bridge, &bridge) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(())) => {
+                        s.set_status(tf!("重试成功", "Retry completed"), false, cx);
+                        s.refresh_current(cx);
+                    }
+                    Ok(Err(e)) => s.set_status(e.to_string(), true, cx),
+                    Err(e) => s.set_status(e.to_string(), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn upload_local_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.upload_to(paths, self.browser.current_dir.clone(), cx);
     }

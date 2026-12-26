@@ -427,6 +427,7 @@ fn english_label(label: &str) -> &str {
         "已暂停" => "Paused",
         "↑ 上传" => "↑ Upload",
         "↓ 下载" => "↓ Download",
+        "下载" => "Download",
         "复制" => "Copy",
         "同步" => "Sync",
         "继续" => "Resume",
@@ -781,6 +782,7 @@ fn english_label(label: &str) -> &str {
 
 #[test]
 fn connection_and_status_labels_have_english_text() {
+    assert_eq!(english_label("下载"), "Download");
     for label in [
         "新建 S3 连接",
         "自定义",

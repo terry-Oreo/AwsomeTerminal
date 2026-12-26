@@ -520,8 +520,7 @@ impl MySftpApp {
                         None,
                         cx.listener(|this, _, w, cx| {
                             this.context_menu = None;
-                            let input =
-                                cx.new(|cx| TextInput::new("新文件名称", cx).native_input());
+                            let input = cx.new(|cx| TextInput::new("新文件名称", cx));
                             w.focus(&input.focus_handle(cx), cx);
                             this.modal = Some(ModalState::NewFile { input });
                             cx.notify();

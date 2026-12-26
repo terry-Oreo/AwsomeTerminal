@@ -71,6 +71,41 @@ async fn resume_validates_whole_prefix_and_restores_mtime() {
 }
 
 #[tokio::test]
+async fn interactive_resume_never_silently_overwrites_on_a_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("report");
+    let handler = NonInteractiveHandler {
+        default_conflict_resolution: Some(core_proto::ConflictResolution::Resume),
+        ..Default::default()
+    };
+    let mgr = TransferManager::new(1, None, Arc::new(handler));
+    let opts = TransferOptions {
+        conflict_policy: ConflictPolicy::Ask,
+        ..Default::default()
+    };
+    let remote = RemotePath::new("/report");
+    for data in ["abc", "XYZ", "more-than-six"] {
+        std::fs::write(&p, data).unwrap();
+        let result = mgr
+            .download_file(&Fake, &remote, &p, &opts, None, CancellationToken::new())
+            .await;
+        if data == "abc" {
+            result.unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), b"abcdef");
+        } else {
+            assert!(matches!(result, Err(CoreError::Cancelled)));
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), data);
+        }
+    }
+    std::fs::write(&p, "xyz").unwrap();
+    assert!(matches!(
+        mgr.upload_file(&Fake, &p, &remote, &opts, None, CancellationToken::new())
+            .await,
+        Err(CoreError::Cancelled)
+    ));
+}
+
+#[tokio::test]
 async fn checksum_errors_are_terminal_and_do_not_replace_destination() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("report");
@@ -107,6 +142,23 @@ async fn checksum_errors_are_terminal_and_do_not_replace_destination() {
     );
     assert!(mgr.activity(0).is_empty());
     assert_eq!(mgr.activity(2).len(), 2);
+    assert_eq!(mgr.activity_counts(), (0, 2));
+    let restored = TransferManager::new(
+        1,
+        Some(journal.clone()),
+        Arc::new(NonInteractiveHandler::strict()),
+    );
+    restored
+        .restore_interrupted("missing", "interrupted")
+        .unwrap();
+    assert_eq!(restored.activity_counts(), (0, 2));
+    let rows = restored.activity(40);
+    assert!(
+        rows.iter()
+            .all(|r| r.0.as_ref() == "missing" && r.1.bookmark_id.is_none())
+    );
+    restored.retire_interrupted(rows[0].1.id).unwrap();
+    assert_eq!(restored.activity_counts(), (0, 1));
     assert!(
         mgr.activity(2)
             .iter()
@@ -199,6 +251,46 @@ async fn waiting_files_survive_reopen_and_keep_one_record_after_rename_or_cancel
     let interrupted = reopened.list_transfers(true).unwrap();
     assert_eq!(interrupted.len(), 1);
     assert_eq!(interrupted[0].state, TransferState::Failed);
+}
+
+#[tokio::test]
+async fn orphan_recovery_requires_current_row_and_explicit_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recovered");
+    let store = Arc::new(core_store::AppStore::open_in_memory().unwrap());
+    let handler = Arc::new(NonInteractiveHandler::strict());
+    let root = TransferManager::new(1, Some(store.clone()), handler.clone());
+    let old = root.for_connection("old", handler.clone());
+    drop(old.queue_download(&path, &RemotePath::new("/report"), CancellationToken::new()));
+    assert_eq!(root.activity_counts(), (0, 1));
+    let row = root.activity(40)[0].1.clone();
+    let account = uuid::Uuid::new_v4();
+    let tab = root
+        .for_connection("new", handler)
+        .with_bookmark(Some(account));
+    assert!(tab.retry(row.clone()).is_err());
+    assert!(
+        tab.retry_confirmed(row.clone(), uuid::Uuid::new_v4())
+            .is_err()
+    );
+    let mut changed = row.clone();
+    changed.remote_path = RemotePath::new("/another");
+    assert!(tab.retry_confirmed(changed, account).is_err());
+    let job = tab.retry_confirmed(row.clone(), account).unwrap();
+    assert_eq!(
+        store.get_transfer(row.id).unwrap().unwrap().bookmark_id,
+        Some(account)
+    );
+    assert_eq!(root.activity_counts(), (1, 0));
+    job.run(&Fake, &TransferOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(root.activity_counts(), (0, 0));
+    assert!(tab.retry_confirmed(row, account).is_err());
+    drop(old.queue_download(&path, &RemotePath::new("/report"), CancellationToken::new()));
+    let dismissed = root.activity(40)[0].1.clone();
+    root.retire_interrupted(dismissed.id).unwrap();
+    assert!(tab.retry_confirmed(dismissed, account).is_err());
 }
 
 #[tokio::test]

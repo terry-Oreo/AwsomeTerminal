@@ -194,7 +194,6 @@ impl Workspace {
                     let owner = cx.weak_entity();
                     cx.new(|cx| {
                         TextInput::new(tf!("搜索主机", "Search hosts"), cx)
-                            .native_input()
                             .embedded()
                             .on_change(move |query, _, cx| {
                                 let _ = owner.update(cx, |s, cx| {
@@ -257,7 +256,7 @@ impl Workspace {
         // Leave editing shortcuts and ordinary keystrokes to TextInput, never
         // to a PTY. Command shortcuts outside editing are still workspace-wide.
         if ks.modifiers.platform {
-            return matches!(key, "a" | "c" | "v" | "x");
+            return crate::text_input::editing_shortcut(ks);
         }
         match key {
             "up" | "down" => hosts.move_selection(key == "up"),

@@ -1,5 +1,6 @@
 use crate::bridge::{
-    BackendBridge, EditorWatchInfo, GuiInteractionRequest, MountedFolderInfo, SshConfigHost,
+    BackendBridge, EditorWatchInfo, GuiInteractionRequest, MountedFolderInfo, OpenLocation,
+    SshConfigHost,
 };
 use crate::browser_state::{BrowserState, SortColumn, SortOrder, is_path_address};
 use crate::i18n::tr;
@@ -53,6 +54,7 @@ mod limits;
 mod object;
 mod relay;
 mod search;
+mod suggestions;
 mod synchronize;
 mod transfers;
 mod vault;
@@ -189,10 +191,12 @@ pub struct MySftpApp {
     address: String,
     more_selection: Option<usize>,
     retry: Option<connection_error::Retry>,
+    retry_after_connect: Option<core_model::TransferRecord>,
     bookmark_filter: Entity<TextInput>,
     bookmark_scroll: gpui::UniformListScrollHandle,
     drag_origin: Option<(Point<Pixels>, usize)>,
     quick_connect_input: Entity<TextInput>,
+    suggestions: suggestions::Suggestions,
     path_input: Entity<TextInput>,
     filter_input: Entity<TextInput>,
     bookmarks: BookmarkGroups,
@@ -223,19 +227,22 @@ impl MySftpApp {
 
         let quick_connect_input = cx.new(|cx| {
             let weak_for_submit = app_weak.clone();
+            let weak_for_change = app_weak.clone();
             TextInput::new(
                 tf!("主机名、SSH 别名或完整地址", "Hostname, SSH alias, or URL"),
                 cx,
             )
             .address()
             .embedded()
-            .native_input()
+            .on_change(move |val, _, cx| {
+                let _ = weak_for_change.update(cx, |app, cx| app.suggest(val, cx));
+            })
             .on_submit(move |val, window, cx| {
                 let text = val.to_string();
                 let app = weak_for_submit.clone();
                 // A path submission clears this input. Release its key handler first.
                 window.defer(cx, move |window, cx| {
-                    let _ = app.update(cx, |app, cx| app.connect_from_uri(&text, window, cx));
+                    let _ = app.update(cx, |app, cx| app.submit_address(&text, window, cx));
                 });
             })
         });
@@ -248,7 +255,6 @@ impl MySftpApp {
             let app = app_weak.clone();
             TextInput::new(tf!("输入目录路径", "Enter a folder path"), cx)
                 .embedded()
-                .native_input()
                 .on_submit(move |value, window, cx| {
                     let _ = app.update(cx, |app, cx| {
                         if !app.has_overlay() {
@@ -264,7 +270,6 @@ impl MySftpApp {
             let search = app_weak.clone();
             TextInput::new(tf!("筛选本层", "Filter This Folder"), cx)
                 .embedded()
-                .native_input()
                 .on_submit(move |val, _, cx| {
                     if let Some(ent) = search.upgrade() {
                         ent.update(cx, |app, cx| app.search_tree(val, cx));
@@ -290,7 +295,6 @@ impl MySftpApp {
         let bookmark_filter = cx.new(|cx| {
             TextInput::new(tf!("搜索书签名称或主机", "Search names or hosts"), cx)
                 .embedded()
-                .native_input()
                 .on_change(move |_, _, cx| {
                     let _ = app_weak.update(cx, |s, cx| {
                         s.selected_bookmark = None;
@@ -317,10 +321,12 @@ impl MySftpApp {
             address: String::new(),
             more_selection: None,
             retry: None,
+            retry_after_connect: None,
             bookmark_filter,
             bookmark_scroll: Default::default(),
             drag_origin: None,
             quick_connect_input,
+            suggestions: Default::default(),
             path_input,
             filter_input,
             bookmarks: BookmarkGroups::default(),
@@ -354,6 +360,26 @@ impl MySftpApp {
     ) {
         cx.spawn(async move |this, cx| {
             while let Some(req) = rx.recv().await {
+                if let GuiInteractionRequest::Restart { local, remote, upload, reply } = req {
+                    if let Ok(current) = this.update(cx, |s, _| s.window) {
+                        window = current;
+                    }
+                    let arrow = if upload { "→" } else { "←" };
+                    let detail = format!("{} {arrow} {host}  {remote}\n{}", local.display(),
+                        tf!("已有数据无法安全续传。从头传输会替换已有内容，仅影响此项。",
+                            "Cannot safely resume. Starting over replaces the existing data for this item only."));
+                    let prompt = window.update(cx, |_, w, cx| w.prompt(
+                        gpui::PromptLevel::Warning, &tf!("从头传输并覆盖？", "Restart and replace?"),
+                        Some(&detail), &[gpui::PromptButton::cancel(tr("取消")),
+                        gpui::PromptButton::new(tf!("覆盖此项", "Replace This Item"))], cx
+                    ));
+                    let allow = match prompt {
+                        Ok(answer) => answer.await == Ok(1),
+                        Err(_) => false,
+                    };
+                    let _ = reply.send(allow);
+                    continue;
+                }
                 if let GuiInteractionRequest::Conflict { ctx, upload, reply } = req {
                     // A transfer outlives its file tab. Keep the window handle for
                     // conflicts, following the live tab if it moves to a new window.
@@ -419,6 +445,7 @@ impl MySftpApp {
         self.exchange_notice = None;
         self.bookmarks_open = !self.bookmarks_open;
         if self.bookmarks_open {
+            self.suggestions = Default::default();
             self.bookmark_filter.update(cx, |input, cx| input.clear(cx));
             self.reload_bookmarks();
             self.ssh_hosts = self.bridge.discover_ssh_config_hosts();
@@ -520,7 +547,9 @@ impl MySftpApp {
                     reply: Some(reply),
                 }
             }
-            GuiInteractionRequest::Conflict { .. } => return,
+            GuiInteractionRequest::Conflict { .. } | GuiInteractionRequest::Restart { .. } => {
+                return;
+            }
         });
         cx.notify();
     }
@@ -563,6 +592,17 @@ impl MySftpApp {
         cx: &mut Context<Self>,
     ) {
         if self.connecting {
+            return;
+        }
+        if self.retry_after_connect.is_some() {
+            self.set_status(
+                tf!(
+                    "重试需要可核对账号的服务器连接，请选择书签或输入服务器地址。",
+                    "To verify the account, choose a bookmark or enter a server address."
+                ),
+                true,
+                cx,
+            );
             return;
         }
         let label = mounted
@@ -780,9 +820,31 @@ impl MySftpApp {
         uploads: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.connect_at(profile, s3_creds, uploads, OpenLocation::Default, cx);
+    }
+
+    pub(crate) fn connect_from_terminal(
+        &mut self,
+        profile: SftpProfile,
+        location: OpenLocation,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_at(profile, None, Vec::new(), location, cx);
+    }
+
+    fn connect_at(
+        &mut self,
+        profile: SftpProfile,
+        s3_creds: Option<S3Credentials>,
+        uploads: Vec<PathBuf>,
+        location: OpenLocation,
+        cx: &mut Context<Self>,
+    ) {
         if self.connecting {
             return;
         }
+        self.suggestions = Default::default();
+        let retry_transfer = self.retry_after_connect.take();
         if self.bookmarks_open {
             self.toggle_bookmarks(cx);
         }
@@ -840,8 +902,13 @@ impl MySftpApp {
         let retry = if s3_creds.is_some() {
             connection_error::Retry::Typed(Some(address.clone()))
         } else {
-            connection_error::Retry::Profile(Box::new(profile.clone()), address.clone())
+            connection_error::Retry::Profile(
+                Box::new(profile.clone()),
+                address.clone(),
+                location.clone(),
+            )
         };
+        let fallback = matches!(location, OpenLocation::MissingCwd);
         let protocol = profile.protocol;
         let key_only = profile.ssh_key_only();
         let s3_target = connection_error::S3Failure::new(&profile);
@@ -856,12 +923,12 @@ impl MySftpApp {
             let bridge = Arc::clone(&connection);
             let join = connection
                 .rt
-                .spawn(async move { bridge.connect_async(profile, s3_creds).await });
+                .spawn(async move { bridge.connect_async(profile, s3_creds, location).await });
             let result = join.await;
             let _ = this.update(cx, |app, cx| {
                 app.connecting = false;
                 match result {
-                    Ok(Ok((dir, entries))) => {
+                    Ok(Ok((dir, entries, reveal))) => {
                         app.reset_navigation(cx);
                         app.address = address.clone();
                         if protocol == ProtocolKind::S3 && app.browser.sort_col == SortColumn::Permissions {
@@ -875,6 +942,16 @@ impl MySftpApp {
                         app.quick_connect_input
                             .update(cx, |input, cx| input.connected(Some(address), cx));
                         app.set_status("", false, cx);
+                        if let Some(name) = reveal {
+                            if let Some(row) = app.browser.visible_indices.iter().position(|&i| app.browser.entries[i].name == name) {
+                                app.browser.select(row, false, false);
+                                app.reveal_cursor();
+                            } else {
+                                app.set_status(tf!("已打开 {dir}，列表中未找到 {name}", "Opened {dir}, but {name} is missing from the listing"), true, cx);
+                            }
+                        } else if fallback {
+                            app.set_status(tf!("未获取 SSH 当前目录，已打开 {dir}。启用 Shell 集成可同步目录。", "SSH working directory unavailable. Opened {dir}. Enable shell integration to sync folders."), false, cx);
+                        }
                         app.focus_listing(cx);
                         tracing::info!(
                             target: "app_gpui::sftp",
@@ -885,6 +962,8 @@ impl MySftpApp {
                         );
                         if !uploads.is_empty() {
                             app.upload_to(uploads, dir, cx);
+                        } else if let Some(record) = retry_transfer {
+                            app.confirm_retry(record, cx);
                         }
                     }
                     Ok(Err(core_model::CoreError::Cancelled)) => {
@@ -1514,6 +1593,13 @@ impl Render for MySftpApp {
             .text_color(theme::text_primary())
             .font_family(".SystemUIFont")
             .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, window, cx| {
+                if !e.keystroke.modifiers.modified()
+                    && s.suggestion_key(&e.keystroke.key, window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if s.more_key(&e.keystroke.key, window, cx) {
                     cx.stop_propagation();
                     return;

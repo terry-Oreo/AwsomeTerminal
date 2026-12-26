@@ -121,7 +121,7 @@ impl QueuedFile<'_> {
     }
 
     fn finish_waiting(&self, err: &CoreError) {
-        if (self.manager.bookmark.is_some() || self.direction.is_directory())
+        if self.manager.track_queue(self.direction)
             && matches!(
                 self.manager.snapshot(self.id),
                 Some((TransferState::Queued | TransferState::Running, _))
@@ -140,7 +140,7 @@ impl QueuedFile<'_> {
 
 impl Drop for QueuedFile<'_> {
     fn drop(&mut self) {
-        if self.settled || (self.manager.bookmark.is_none() && !self.direction.is_directory()) {
+        if self.settled || !self.manager.track_queue(self.direction) {
             return;
         }
         // A stopped batch must never leave phantom live rows in the panel.
@@ -226,19 +226,65 @@ impl TransferManager {
         self
     }
 
-    /// Cheap toolbar count across all connections. Paused jobs are still pending.
-    pub fn active_count(&self) -> usize {
-        self.active
-            .lock()
-            .expect("active mutex poisoned")
-            .values()
-            .filter(|item| {
-                matches!(
-                    item.record.lock().expect("rec mutex poisoned").state,
-                    TransferState::Queued | TransferState::Running | TransferState::Paused
-                )
+    /// Restore the journal once, before opening any connections. The progress
+    /// panel and every window share the same rows, including orphaned transfers.
+    pub fn restore_interrupted(&self, missing: &str, interrupted: &str) -> CoreResult<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let records = store.list_transfers(true)?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let labels: HashMap<_, Arc<str>> = store
+            .list_bookmarks()?
+            .into_iter()
+            .map(|p| {
+                let name = if p.nickname.is_empty() {
+                    p.host
+                } else {
+                    p.nickname
+                };
+                (p.id, Arc::from(name))
             })
-            .count()
+            .collect();
+        let mut active = self.active.lock().expect("active mutex poisoned");
+        for mut record in records {
+            let source = record.bookmark_id.and_then(|id| labels.get(&id)).cloned();
+            record.state = TransferState::Failed;
+            record.error.get_or_insert_with(|| interrupted.into());
+            let metrics = Arc::new(TransferMetrics::new(record.total_bytes));
+            metrics.set_bytes_transferred(record.transferred_bytes);
+            active.entry(record.id).or_insert_with(|| {
+                Arc::new(ActiveTransfer {
+                    source: source.unwrap_or_else(|| Arc::from(missing)),
+                    metrics,
+                    cancel: CancellationToken::new(),
+                    record: Mutex::new(record),
+                })
+            });
+        }
+        Ok(())
+    }
+
+    /// Cheap toolbar counts across all connections. Paused jobs are pending.
+    pub fn activity_counts(&self) -> (usize, usize) {
+        let active = self.active.lock().expect("active mutex poisoned");
+        let (mut pending, mut failed) = (0, 0);
+        for item in active.values() {
+            match item.record.lock().expect("rec mutex poisoned").state {
+                TransferState::Queued | TransferState::Running | TransferState::Paused => {
+                    pending += 1
+                }
+                TransferState::Failed => failed += 1,
+                TransferState::Completed | TransferState::Cancelled => {}
+            }
+        }
+        (pending, failed)
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.activity_counts().0
     }
 
     /// Keep running jobs visible even during a directory transfer with many small files.
@@ -292,9 +338,27 @@ impl TransferManager {
     }
 
     /// Keep a single journal row through repeated failures, including after restart.
-    pub fn retry(&self, mut record: TransferRecord) -> CoreResult<QueuedFile<'_>> {
+    pub fn retry(&self, record: TransferRecord) -> CoreResult<QueuedFile<'_>> {
+        self.enqueue_retry(record, None)
+    }
+
+    /// Retry a specific, still-visible row on the explicitly confirmed session.
+    /// The original journal identity stays intact until all checks pass.
+    pub fn retry_confirmed(
+        &self,
+        record: TransferRecord,
+        confirmed: Uuid,
+    ) -> CoreResult<QueuedFile<'_>> {
+        self.enqueue_retry(record, Some(confirmed))
+    }
+
+    fn enqueue_retry(
+        &self,
+        mut record: TransferRecord,
+        confirmed: Option<Uuid>,
+    ) -> CoreResult<QueuedFile<'_>> {
         if self.bookmark.is_none()
-            || record.bookmark_id != self.bookmark
+            || confirmed.or(record.bookmark_id) != self.bookmark
             || !matches!(
                 record.direction,
                 TransferDirection::Upload
@@ -308,16 +372,25 @@ impl TransferManager {
         let mut finished = self.finished.lock().unwrap();
         let mut active = self.active.lock().unwrap();
         let id = record.id;
-        if let Some(job) = active.get(&id)
-            && !matches!(
-                job.record.lock().unwrap().state,
+        if let Some(job) = active.get(&id) {
+            let current = job.record.lock().unwrap();
+            if !matches!(
+                current.state,
                 TransferState::Failed | TransferState::Cancelled
-            )
-        {
-            return Err(CoreError::Other(
-                "Transfer already started or completed".into(),
-            ));
+            ) || current.bookmark_id != record.bookmark_id
+                || current.direction != record.direction
+                || current.local_path != record.local_path
+                || current.remote_path != record.remote_path
+                || (confirmed.is_some() && current.updated_at != record.updated_at)
+            {
+                return Err(CoreError::Other(
+                    "Transfer changed or already started".into(),
+                ));
+            }
+        } else if confirmed.is_some() {
+            return Err(CoreError::Other("Transfer was dismissed".into()));
         }
+        record.bookmark_id = self.bookmark;
         let cancel = CancellationToken::new();
         let direction = record.direction;
         let local = record.local_path.clone();
@@ -393,6 +466,12 @@ impl TransferManager {
         }
     }
 
+    fn track_queue(&self, direction: TransferDirection) -> bool {
+        direction.is_directory()
+            || self.bookmark.is_some()
+            || (!self.source.is_empty() && self.folder_progress.is_none())
+    }
+
     fn queue_file(
         &self,
         direction: TransferDirection,
@@ -402,7 +481,7 @@ impl TransferManager {
     ) -> QueuedFile<'_> {
         let id = Uuid::new_v4();
         let cancel = cancel.child_token();
-        if self.bookmark.is_some() || direction.is_directory() {
+        if self.track_queue(direction) {
             let now = Utc::now();
             let record = TransferRecord {
                 id,
@@ -490,6 +569,7 @@ impl TransferManager {
         let part_path = checked_part_path(&target_local)?;
 
         let mut offset = 0u64;
+        let mut confirm_restart = false;
         if target_local.exists() {
             let local_meta = std::fs::metadata(&target_local)?;
             let local_size = local_meta.len();
@@ -536,8 +616,13 @@ impl TransferManager {
                     target_local = unique_local_path(&target_local);
                 }
                 ConflictResolution::Resume => {
+                    confirm_restart = options.conflict_policy == ConflictPolicy::Ask;
                     if part_path.exists() {
-                        offset = resume_offset(&part_path, remote_size)?;
+                        // Two distinct local objects exist. A valid prefix in a
+                        // staging file does not authorize replacing the final file.
+                        if !confirm_restart {
+                            offset = resume_offset(&part_path, remote_size)?;
+                        }
                     } else if local_size < remote_size {
                         std::fs::copy(&target_local, &part_path)?;
                         offset = local_size;
@@ -545,7 +630,12 @@ impl TransferManager {
                 }
                 ConflictResolution::Overwrite => {}
             }
-        } else if options.conflict_policy == ConflictPolicy::Resume && part_path.exists() {
+        } else if matches!(
+            options.conflict_policy,
+            ConflictPolicy::Resume | ConflictPolicy::Ask
+        ) && part_path.exists()
+        {
+            confirm_restart = options.conflict_policy == ConflictPolicy::Ask;
             offset = resume_offset(&part_path, remote_size)?;
         }
 
@@ -587,6 +677,17 @@ impl TransferManager {
                 .await?
             {
                 offset = 0;
+            }
+            if confirm_restart
+                && offset == 0
+                && (cancel.is_cancelled()
+                    || !self
+                        .interaction
+                        .confirm_restart(&target_local, remote)
+                        .await?
+                    || cancel.is_cancelled())
+            {
+                return Err(CoreError::Cancelled);
             }
             let transferred = offset
                 + session
@@ -709,6 +810,7 @@ impl TransferManager {
 
         let mut target_remote = remote.clone();
         let mut offset = 0u64;
+        let mut confirm_restart = false;
 
         if session.exists(&target_remote).await? {
             let remote_entry = session.stat(&target_remote).await?;
@@ -756,6 +858,7 @@ impl TransferManager {
                     target_remote = unique_remote_path(session, &target_remote).await?;
                 }
                 ConflictResolution::Resume => {
+                    confirm_restart = options.conflict_policy == ConflictPolicy::Ask;
                     if remote_size < local_size
                         && session
                             .capabilities()
@@ -836,6 +939,17 @@ impl TransferManager {
                 .await?
             {
                 offset = 0;
+            }
+            if confirm_restart
+                && offset == 0
+                && (cancel.is_cancelled()
+                    || !self
+                        .interaction
+                        .confirm_restart(local, &target_remote)
+                        .await?
+                    || cancel.is_cancelled())
+            {
+                return Err(CoreError::Cancelled);
             }
             let expected = verify
                 .map(|algo| compute_local_checksum(local, algo).map(|hash| (algo, hash)))
