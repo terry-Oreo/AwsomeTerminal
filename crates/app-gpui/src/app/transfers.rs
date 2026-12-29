@@ -176,10 +176,6 @@ impl MySftpApp {
         .detach();
     }
 
-    pub(super) fn download_entry(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
-        self.download_entries(vec![entry], None, cx);
-    }
-
     pub(super) fn choose_download(&mut self, entries: Vec<FileEntry>, cx: &mut Context<Self>) {
         self.context_menu = None;
         let bridge = self.bridge.clone();

@@ -34,7 +34,41 @@ pub(super) struct Groups {
     error: Option<&'static str>,
 }
 
+impl Groups {
+    pub(super) fn editing(&self) -> bool {
+        self.edit.is_some()
+    }
+}
+
 impl MySftpApp {
+    pub(super) fn change_group(&mut self, next: bool, cx: &mut Context<Self>) {
+        let choices = [Filter::All, Filter::Ungrouped]
+            .into_iter()
+            .chain(
+                self.groups
+                    .catalog
+                    .names
+                    .iter()
+                    .map(|(id, _)| Filter::Group(*id)),
+            )
+            .collect::<Vec<_>>();
+        let index = choices
+            .iter()
+            .position(|f| f == &self.groups.filter)
+            .unwrap_or_default();
+        let step = if next { 1 } else { choices.len() - 1 };
+        self.groups.filter = choices[(index + step) % choices.len()];
+        self.reload_bookmarks();
+        cx.notify();
+    }
+
+    pub(super) fn request_group_removal(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.groups.filter.id() {
+            self.groups.edit = Some(Edit::Remove(id));
+            cx.notify();
+        }
+    }
+
     pub(super) fn show_group_filters(&self) -> bool {
         !self.groups.catalog.names.is_empty()
             || self.groups.edit.is_some()
@@ -200,10 +234,7 @@ impl MySftpApp {
                     .child(tiny_btn(
                         "remove-group",
                         tr("删除"),
-                        cx.listener(move |s, _, _, cx| {
-                            s.groups.edit = Some(Edit::Remove(id));
-                            cx.notify();
-                        }),
+                        cx.listener(|s, _, _, cx| s.request_group_removal(cx)),
                     ));
             }
         }

@@ -3,7 +3,7 @@
 use super::{settings::*, *};
 use crate::app::FileCommand;
 use crate::text_input::{Cut, Redo, Undo};
-use gpui::{App, KeyBinding, Menu, MenuItem};
+use gpui::{App, Menu, MenuItem};
 
 gpui::actions!(
     oreoterm,
@@ -59,12 +59,6 @@ gpui::actions!(
 );
 
 pub fn install_menu(prefs: &Preferences, cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-,", ShowSettings, None),
-        KeyBinding::new("cmd-alt-i", ToggleDebugMode, None),
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-    ]);
     cx.on_action(|_: &Quit, cx| cx.defer(Workspace::request_quit));
     update_menu(prefs, cx);
 }
@@ -81,35 +75,63 @@ pub(super) fn update_menu(prefs: &Preferences, cx: &mut App) {
     };
     cx.set_menus([
         Menu::new("OreoTerm").items([
-            MenuItem::action(tr("设置…"), ShowSettings),
-            MenuItem::action(tr("调试模式"), ToggleDebugMode),
+            MenuItem::action(label("settings"), ShowSettings),
+            MenuItem::action(label("debug_mode"), ToggleDebugMode),
             MenuItem::separator(),
             MenuItem::os_submenu(tf!("服务", "Services"), gpui::SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action(tr("退出 OreoTerm"), Quit),
+            MenuItem::action(label("quit"), Quit),
         ]),
         Menu::new(tf!("文件", "File")).items([
             MenuItem::action(label("tab"), NewTab),
-            MenuItem::action(tr("重命名标签"), RenameTab),
-            MenuItem::action(tr("移到独立窗口"), MoveTab),
+            MenuItem::action(label("rename_tab"), RenameTab),
+            MenuItem::action(label("move_tab"), MoveTab),
             MenuItem::separator(),
             MenuItem::action(label("edit_location"), EditLocation),
-            MenuItem::action(tf!("上级目录", "Enclosing Folder"), ParentDirectory),
-            MenuItem::action(tf!("新建文件夹…", "New Folder…"), NewFolder),
-            MenuItem::action(tr("刷新"), Refresh),
+            MenuItem::action(label("up"), ParentDirectory),
+            MenuItem::action(label("new_folder"), NewFolder),
+            MenuItem::action(label("refresh"), Refresh),
             MenuItem::separator(),
             MenuItem::action(label("close"), ClosePane),
-            MenuItem::action(tf!("关闭整个标签…", "Close Entire Tab…"), CloseGroup),
+            MenuItem::action(label("close_group"), CloseGroup),
         ]),
         Menu::new(tf!("编辑", "Edit")).items([
-            MenuItem::action(tf!("撤销    ⌘Z", "Undo    ⌘Z"), Undo),
-            MenuItem::action(tf!("重做    ⇧⌘Z", "Redo    ⇧⌘Z"), Redo),
+            MenuItem::action(
+                prefs
+                    .shortcuts
+                    .hint("undo", &tf!("撤销    ⌘Z", "Undo    ⌘Z")),
+                Undo,
+            ),
+            MenuItem::action(
+                prefs
+                    .shortcuts
+                    .hint("redo", &tf!("重做    ⇧⌘Z", "Redo    ⇧⌘Z")),
+                Redo,
+            ),
             MenuItem::separator(),
-            MenuItem::action(tf!("剪切    ⌘X", "Cut    ⌘X"), Cut),
-            MenuItem::action(tf!("复制    ⌘C", "Copy    ⌘C"), Copy),
-            MenuItem::action(tf!("粘贴    ⌘V", "Paste    ⌘V"), Paste),
+            MenuItem::action(
+                prefs.shortcuts.hint("cut", &tf!("剪切    ⌘X", "Cut    ⌘X")),
+                Cut,
+            ),
+            MenuItem::action(
+                prefs
+                    .shortcuts
+                    .hint("copy", &tf!("复制    ⌘C", "Copy    ⌘C")),
+                Copy,
+            ),
+            MenuItem::action(
+                prefs
+                    .shortcuts
+                    .hint("paste", &tf!("粘贴    ⌘V", "Paste    ⌘V")),
+                Paste,
+            ),
             MenuItem::action(label("edit_paste"), EditPaste),
-            MenuItem::action(tf!("全选    ⌘A", "Select All    ⌘A"), SelectAll),
+            MenuItem::action(
+                prefs
+                    .shortcuts
+                    .hint("select_all", &tf!("全选    ⌘A", "Select All    ⌘A")),
+                SelectAll,
+            ),
             MenuItem::separator(),
             MenuItem::action(label("find"), Find),
             MenuItem::action(label("search"), GlobalFind),
@@ -132,19 +154,19 @@ pub(super) fn update_menu(prefs: &Preferences, cx: &mut App) {
                 ToggleWorkspace,
             ),
             MenuItem::action(label("sidebar"), ToggleSidebar),
-            MenuItem::action(tf!("资源详情", "Resource Details"), ResourceInfo),
-            MenuItem::action(tf!("终端消息…", "Terminal Message…"), MessageInfo),
-            MenuItem::action(tr("自定义状态栏…"), ShowStatusBar),
+            MenuItem::action(label("resource_info"), ResourceInfo),
+            MenuItem::action(label("message_info"), MessageInfo),
+            MenuItem::action(label("settings_status"), ShowStatusBar),
             MenuItem::separator(),
             MenuItem::action(label("zoom_in"), ZoomIn),
             MenuItem::action(label("zoom_out"), ZoomOut),
             MenuItem::action(label("reset_zoom"), ResetZoom),
             MenuItem::separator(),
-            MenuItem::action(tf!("切换全屏", "Toggle Full Screen"), Fullscreen),
+            MenuItem::action(label("fullscreen"), Fullscreen),
         ]),
         Menu::new(tr("会话")).items([
             MenuItem::action(label("remote_files"), OpenRemote),
-            MenuItem::action(tf!("在终端中打开", "Open in Terminal"), OpenTerminal),
+            MenuItem::action(label("open_terminal"), OpenTerminal),
             MenuItem::action(label("integrate"), Integration),
             MenuItem::separator(),
             MenuItem::action(label("workspaces"), NamedLayouts),
@@ -158,29 +180,27 @@ pub(super) fn update_menu(prefs: &Preferences, cx: &mut App) {
             MenuItem::action(label("bookmarks"), Bookmarks),
             MenuItem::action(label("progress"), Progress),
             MenuItem::separator(),
-            MenuItem::action(tr("上传"), Upload),
-            MenuItem::action(tr("下载"), Download),
-            MenuItem::action(tf!("更多操作", "More Actions"), More),
+            MenuItem::action(label("upload"), Upload),
+            MenuItem::action(label("download"), Download),
+            MenuItem::action(label("more"), More),
             MenuItem::separator(),
-            MenuItem::action(tf!("重新连接", "Reconnect"), Reconnect),
-            MenuItem::action(tf!("断开连接", "Disconnect"), Disconnect),
+            MenuItem::action(label("reconnect"), Reconnect),
+            MenuItem::action(label("disconnect"), Disconnect),
         ]),
         Menu::new(tf!("窗口", "Window")).items([
-            MenuItem::action(tf!("最小化", "Minimize"), Minimize),
-            MenuItem::action(tf!("缩放", "Zoom"), ZoomWindow),
+            MenuItem::action(label("minimize"), Minimize),
+            MenuItem::action(label("zoom_window"), ZoomWindow),
             MenuItem::separator(),
             MenuItem::action(label("prev_tab"), PreviousTab),
             MenuItem::action(label("next_tab"), NextTab),
-            MenuItem::action(tf!("显示全部标签", "Show All Tabs"), ShowTabs),
+            MenuItem::action(label("show_tabs"), ShowTabs),
             MenuItem::separator(),
             MenuItem::action(label("prev_pane"), PreviousPane),
             MenuItem::action(label("next_pane"), NextPane),
             MenuItem::action(label("maximize"), MaximizePane),
         ]),
-        Menu::new(tf!("帮助", "Help")).items([MenuItem::action(
-            tf!("键盘快捷键…", "Keyboard Shortcuts…"),
-            ShortcutHelp,
-        )]),
+        Menu::new(tf!("帮助", "Help"))
+            .items([MenuItem::action(label("settings_shortcuts"), ShortcutHelp)]),
     ]);
 }
 
@@ -259,22 +279,7 @@ impl Workspace {
         macro_rules! edit {
             ($ty:ty,$key:literal) => {
                 root = root.on_action(cx.listener(|_, _: &$ty, w, cx| {
-                    let focus = w.focused(cx);
-                    w.defer(cx, move |w, cx| {
-                        // Closing Find between menu selection and dispatch must
-                        // not redirect Paste to the newly focused terminal.
-                        if focus.is_none() || w.focused(cx) != focus {
-                            return;
-                        }
-                        w.dispatch_event(
-                            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
-                                keystroke: gpui::Keystroke::parse($key).unwrap(),
-                                is_held: false,
-                                prefer_character_input: false,
-                            }),
-                            cx,
-                        );
-                    });
+                    shortcuts::edit_key($key, w, cx);
                 }));
             };
         }

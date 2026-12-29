@@ -110,6 +110,10 @@ impl Destination {
 }
 
 impl Suggestions {
+    pub(super) fn selected_history(&self) -> Option<i64> {
+        self.rows.get(self.selected?)?.history
+    }
+
     pub(super) fn visible(&self) -> bool {
         !self.rows.is_empty()
     }
@@ -265,7 +269,32 @@ impl MySftpApp {
         cx.notify();
     }
 
-    fn forget_recent(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+    pub(super) fn clear_history(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.suggestions.has_history {
+            return;
+        }
+        let answer = w.prompt(
+            gpui::PromptLevel::Warning,
+            &tf!("清空所有最近连接？", "Clear recent connections?"),
+            Some(&tf!(
+                "书签和当前连接不受影响。",
+                "Bookmarks and open connections are unchanged."
+            )),
+            &[
+                gpui::PromptButton::cancel(tr("取消")),
+                gpui::PromptButton::new(tf!("清空", "Clear")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(1) {
+                let _ = this.update(cx, |s, cx| s.forget_recent(None, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn forget_recent(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
         let result = match id {
             Some(id) => self.bridge.store.forget_history(id),
             None => self.bridge.store.clear_history(),
@@ -367,28 +396,7 @@ impl MySftpApp {
                                 "clear-history",
                                 Icon::Trash,
                                 tf!("清空历史…", "Clear History…"),
-                                cx.listener(|_, _, w, cx| {
-                                    let answer = w.prompt(
-                                        gpui::PromptLevel::Warning,
-                                        &tf!("清空所有最近连接？", "Clear recent connections?"),
-                                        Some(&tf!(
-                                            "书签和当前连接不受影响。",
-                                            "Bookmarks and open connections are unchanged."
-                                        )),
-                                        &[
-                                            gpui::PromptButton::cancel(tr("取消")),
-                                            gpui::PromptButton::new(tf!("清空", "Clear")),
-                                        ],
-                                        cx,
-                                    );
-                                    cx.spawn(async move |this, cx| {
-                                        if answer.await == Ok(1) {
-                                            let _ =
-                                                this.update(cx, |s, cx| s.forget_recent(None, cx));
-                                        }
-                                    })
-                                    .detach();
-                                }),
+                                cx.listener(|s, _, w, cx| s.clear_history(w, cx)),
                             ))
                         }),
                 ),

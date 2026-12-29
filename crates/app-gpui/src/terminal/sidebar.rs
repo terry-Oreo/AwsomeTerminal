@@ -5,6 +5,20 @@ use core_model::SftpProfile;
 
 pub(super) const WIDTH: f32 = 216.;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostCommand {
+    Search,
+    Clear,
+    Refresh,
+    Manage,
+    Add,
+    Previous,
+    Next,
+    Ssh,
+    Sftp,
+    Tmux,
+}
+
 enum Row {
     Section(gpui::SharedString),
     Host {
@@ -138,6 +152,11 @@ impl Hosts {
         }
     }
 
+    fn selected_host(&self) -> Option<usize> {
+        self.selected
+            .filter(|i| self.visible.binary_search(i).is_ok() && self.profile(*i).is_some())
+    }
+
     fn is_empty(&self) -> bool {
         !self.rows.iter().any(|row| matches!(row, Row::Host { .. }))
     }
@@ -232,6 +251,68 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn host_command(
+        &mut self,
+        cmd: HostCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use HostCommand::*;
+        if self.operations.is_some() || self.file_overlay(cx) {
+            return;
+        }
+        if cmd == Search && self.ssh_sidebar.is_none() {
+            self.load_hosts(cx);
+        }
+        let Some(hosts) = &mut self.ssh_sidebar else {
+            return;
+        };
+        if hosts
+            .filter
+            .as_ref()
+            .is_some_and(|field| field.read(cx).composing())
+        {
+            return;
+        }
+        match cmd {
+            Search | Clear | Previous | Next => {
+                let Some(field) = hosts.filter.clone().filter(|_| !hosts.is_empty()) else {
+                    return;
+                };
+                match cmd {
+                    Search => field.update(cx, |input, cx| input.focus_and_select(None, w, cx)),
+                    Clear => {
+                        field.update(cx, |input, cx| input.clear(cx));
+                        hosts.filter("");
+                    }
+                    _ => hosts.move_selection(cmd == Previous),
+                }
+                w.focus(&field.focus_handle(cx), cx);
+            }
+            Refresh => self.load_hosts(cx),
+            Manage | Add => {
+                self.open_files(None, w, cx);
+                if cmd == Add
+                    && let Some(tab) = self.files.get(self.file_index)
+                {
+                    tab.file.update(cx, |app, cx| app.new_ssh_bookmark(w, cx));
+                }
+            }
+            Ssh | Sftp | Tmux => {
+                let Some(index) = hosts.selected_host() else {
+                    return;
+                };
+                if cmd == Tmux {
+                    let profile = hosts.profile(index).cloned();
+                    self.tmux_panel(profile, w, cx);
+                } else {
+                    self.launch_host(index, 1, Some(cmd == Sftp), w, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn sidebar_key(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -261,7 +342,7 @@ impl Workspace {
         match key {
             "up" | "down" => hosts.move_selection(key == "up"),
             "enter" => {
-                if let Some(index) = hosts.selected.filter(|_| !event.is_held) {
+                if let Some(index) = hosts.selected_host().filter(|_| !event.is_held) {
                     self.launch_host(index, 1, Some(self.show_files), w, cx);
                 }
             }
@@ -482,12 +563,14 @@ impl Workspace {
                     .child(tf!("SSH 主机", "SSH Hosts")),
             )
             .child(
-                toolbar_icon("ssh-manage", Icon::Bookmark, tr("管理连接"))
-                    .on_click(cx.listener(|s, _, w, cx| s.open_files(None, w, cx))),
+                toolbar_icon("ssh-manage", Icon::Bookmark, tr("管理连接")).on_click(
+                    cx.listener(|s, _, w, cx| s.host_command(HostCommand::Manage, w, cx)),
+                ),
             )
             .child(
-                toolbar_icon("ssh-refresh", Icon::Refresh, tr("刷新"))
-                    .on_click(cx.listener(|s, _, _, cx| s.load_hosts(cx))),
+                toolbar_icon("ssh-refresh", Icon::Refresh, tr("刷新")).on_click(
+                    cx.listener(|s, _, w, cx| s.host_command(HostCommand::Refresh, w, cx)),
+                ),
             )
             .child(
                 toolbar_icon("ssh-close", Icon::Close, tr("关闭"))
@@ -509,16 +592,7 @@ impl Workspace {
         }
         sidebar
             .when_some(hosts.filter.clone(), |d, field| {
-                let clear = cx.listener(|s, _, w, cx| {
-                    if let Some(hosts) = &mut s.ssh_sidebar
-                        && let Some(filter) = &hosts.filter
-                    {
-                        filter.update(cx, |input, cx| input.clear(cx));
-                        w.focus(&filter.focus_handle(cx), cx);
-                        hosts.filter("");
-                        cx.notify();
-                    }
-                });
+                let clear = cx.listener(|s, _, w, cx| s.host_command(HostCommand::Clear, w, cx));
                 d.child(
                     crate::app::search_box("host-search", &field, window, cx, clear)
                         .mx(px(10.))
@@ -546,7 +620,7 @@ impl Workspace {
                     })
                     .child(items),
             )
-            .when_some(hosts.selected, |d, index| {
+            .when_some(hosts.selected_host(), |d, _| {
                 let primary = if self.show_files { "SFTP" } else { "SSH" };
                 d.child(
                     div()
@@ -556,41 +630,38 @@ impl Workspace {
                         .px(px(8.))
                         .py(px(5.))
                         .text_size(px(12.))
-                        .children(["SSH", "SFTP", "tmux"].into_iter().map(|label| {
-                            div()
-                                .id(label)
-                                .role(gpui::Role::Button)
-                                .aria_label(label)
-                                .flex_1()
-                                .h(px(26.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .text_color(theme::text_secondary())
-                                .when(label == primary, |d| {
-                                    d.text_color(theme::accent_cyan())
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                })
-                                .hover(|d| d.bg(theme::bg_hover()))
-                                .active(|d| d.bg(theme::bg_selected()))
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    if label == "tmux" {
-                                        if let Some(p) = s
-                                            .ssh_sidebar
-                                            .as_ref()
-                                            .and_then(|h| h.profile(index))
-                                            .cloned()
-                                        {
-                                            s.tmux_panel(Some(p), w, cx);
-                                        }
-                                    } else {
-                                        s.launch_host(index, 1, Some(label == "SFTP"), w, cx);
-                                    }
-                                }))
-                                .child(label)
-                        })),
+                        .children(
+                            [
+                                ("SSH", HostCommand::Ssh),
+                                ("SFTP", HostCommand::Sftp),
+                                ("tmux", HostCommand::Tmux),
+                            ]
+                            .into_iter()
+                            .map(|(label, cmd)| {
+                                div()
+                                    .id(label)
+                                    .role(gpui::Role::Button)
+                                    .aria_label(label)
+                                    .flex_1()
+                                    .h(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .text_color(theme::text_secondary())
+                                    .when(label == primary, |d| {
+                                        d.text_color(theme::accent_cyan())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                    })
+                                    .hover(|d| d.bg(theme::bg_hover()))
+                                    .active(|d| d.bg(theme::bg_selected()))
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.host_command(cmd, w, cx);
+                                    }))
+                                    .child(label)
+                            }),
+                        ),
                 )
             })
     }
@@ -625,12 +696,7 @@ impl Workspace {
                     .hover(|b| b.bg(theme::bg_selected()))
                     .child(Icon::Plus.view(14.))
                     .child(tf!("添加主机…", "Add Host…"))
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.open_files(None, w, cx);
-                        if let Some(tab) = s.files.get(s.file_index) {
-                            tab.file.update(cx, |app, cx| app.new_ssh_bookmark(w, cx));
-                        }
-                    })),
+                    .on_click(cx.listener(|s, _, w, cx| s.host_command(HostCommand::Add, w, cx))),
             )
     }
 }
@@ -638,6 +704,20 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortcut_requires_a_visible_host_and_never_opens_a_section() {
+        let mut hosts = Hosts::default();
+        hosts.extend("SFTP", ["a", "b"].map(SftpProfile::new).into_iter());
+        hosts.filter("b");
+        assert_eq!(hosts.selected_host(), Some(2));
+        for stale in [0, 1, 3] {
+            hosts.selected = Some(stale);
+            assert_eq!(hosts.selected_host(), None);
+        }
+        hosts.filter("missing");
+        assert_eq!(hosts.selected_host(), None);
+    }
+
     #[test]
     fn double_click_follows_page_and_buttons_launch_once() {
         for files in [false, true] {

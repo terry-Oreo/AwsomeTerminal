@@ -89,6 +89,34 @@ fn progress(
     (pausable(direction, state) && snapshot.total_bytes > 0).then(|| snapshot.progress_fraction())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransferCommand {
+    Tasks,
+    Mounts,
+    Collapse,
+    Previous,
+    Next,
+    Pause,
+    Cancel,
+    Retry,
+    Reveal,
+    Dismiss,
+}
+
+impl TransferCommand {
+    fn available(self, direction: TransferDirection, state: TransferState, retrying: bool) -> bool {
+        use TransferState::*;
+        match self {
+            Self::Pause => pausable(direction, state),
+            Self::Cancel => active(state),
+            Self::Retry => matches!(state, Failed | Cancelled) && !retrying,
+            Self::Reveal => state == Completed && direction.is_download(),
+            Self::Dismiss => state == Failed && !retrying,
+            _ => false,
+        }
+    }
+}
+
 pub struct Activity {
     focus: gpui::FocusHandle,
     selected: Option<TransferId>,
@@ -319,34 +347,42 @@ impl Activity {
         cx.notify();
     }
 
-    fn handle_key(&mut self, event: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        let ks = &event.keystroke;
-        if ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt {
+    fn dismiss_record(&mut self, id: TransferId, cx: &mut Context<Self>) {
+        match self.bridge.manager.retire_interrupted(id) {
+            Ok(()) => self.sample(),
+            Err(error) => self.retry_message = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_command(
+        &mut self,
+        cmd: TransferCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use TransferCommand::*;
+        if !self.focus.is_focused(w) {
             return;
         }
-        let key = ks.key.as_str();
         let row = self
             .rows
             .iter()
             .position(|(_, r, _)| Some(r.id) == self.selected);
-        match key {
-            "escape" => cx.emit(HideActivity),
-            "tab" | "left" | "right" => {
+        match cmd {
+            Tasks | Mounts => {
                 self.collapsed = false;
-                self.mounts_view = match key {
-                    "tab" => !self.mounts_view,
-                    "right" => true,
-                    _ => false,
-                };
+                self.mounts_view = cmd == Mounts;
             }
-            "up" | "down" => {
+            Collapse => self.collapsed = !self.collapsed,
+            Previous | Next => {
                 self.collapsed = false;
                 if self.mounts_view {
                     let mut offset = self.mount_scroll.offset();
-                    offset.y += px(if key == "up" { 36. } else { -36. });
+                    offset.y += px(if cmd == Previous { 36. } else { -36. });
                     self.mount_scroll.set_offset(offset);
                 } else if let Some(index) = row {
-                    let next = if key == "up" {
+                    let next = if cmd == Previous {
                         index.saturating_sub(1)
                     } else {
                         (index + 1).min(self.rows.len() - 1)
@@ -355,35 +391,63 @@ impl Activity {
                     self.scroll.scroll_to_item(next);
                 }
             }
-            "enter" | "space" if self.collapsed => self.collapsed = false,
-            "enter" | "space" | "backspace" | "delete" if !self.mounts_view && !self.collapsed => {
-                if let Some(index) = row.filter(|_| !event.is_held) {
-                    let (_, r, snap) = &self.rows[index];
-                    match key {
-                        "space" if pausable(r.direction, r.state) => {
-                            self.pause(r.id, !snap.paused, cx)
-                        }
-                        "backspace" | "delete" if active(r.state) => self.cancel(r.id, w, cx),
-                        "enter"
-                            if r.state == TransferState::Completed && r.direction.is_download() =>
-                        {
-                            cx.reveal_path(&r.local_path)
-                        }
-                        "enter"
-                            if matches!(
-                                r.state,
-                                TransferState::Failed | TransferState::Cancelled
-                            ) && !self.retrying.contains(&r.id) =>
-                        {
-                            self.retry(r.clone(), w, cx)
-                        }
-                        _ => {}
-                    }
+            _ if self.mounts_view || self.collapsed => return,
+            _ => {
+                let Some(index) = row else { return };
+                let (_, r, snap) = &self.rows[index];
+                if !cmd.available(r.direction, r.state, self.retrying.contains(&r.id)) {
+                    return;
+                }
+                match cmd {
+                    Pause => self.pause(r.id, !snap.paused, cx),
+                    Cancel => self.cancel(r.id, w, cx),
+                    Reveal => cx.reveal_path(&r.local_path),
+                    Retry => self.retry(r.clone(), w, cx),
+                    Dismiss => self.dismiss_record(r.id, cx),
+                    _ => return,
                 }
             }
-            _ => return,
         }
         cx.notify();
+    }
+
+    fn handle_key(&mut self, event: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        use TransferCommand::*;
+        let ks = &event.keystroke;
+        if ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt {
+            return;
+        }
+        let cmd = match ks.key.as_str() {
+            "escape" => {
+                cx.emit(HideActivity);
+                None
+            }
+            "tab" if self.mounts_view => Some(Tasks),
+            "tab" | "right" => Some(Mounts),
+            "left" => Some(Tasks),
+            "up" => Some(Previous),
+            "down" => Some(Next),
+            "enter" | "space" if self.collapsed => Some(Collapse),
+            "space" => Some(Pause),
+            "backspace" | "delete" => Some(Cancel),
+            "enter" => self
+                .rows
+                .iter()
+                .find(|(_, r, _)| Some(r.id) == self.selected)
+                .map(|(_, r, _)| {
+                    if r.state == TransferState::Completed {
+                        Reveal
+                    } else {
+                        Retry
+                    }
+                }),
+            _ => return,
+        };
+        if let Some(cmd) = cmd
+            && (!event.is_held || matches!(cmd, Previous | Next))
+        {
+            self.run_command(cmd, w, cx);
+        }
         w.prevent_default();
         cx.stop_propagation();
     }
@@ -593,17 +657,8 @@ impl Activity {
                 rec.state == TransferState::Failed && !self.retrying.contains(&id),
                 |d| {
                     d.child(
-                        action("dismiss", tf!("移除记录", "Dismiss record"), Icon::Close).on_click(
-                            cx.listener(move |s, _, _, cx| {
-                                match s.bridge.manager.retire_interrupted(id) {
-                                    Ok(()) => {
-                                        s.sample();
-                                    }
-                                    Err(error) => s.retry_message = Some(error.to_string()),
-                                }
-                                cx.notify();
-                            }),
-                        ),
+                        action("dismiss", tf!("移除记录", "Dismiss record"), Icon::Close)
+                            .on_click(cx.listener(move |s, _, _, cx| s.dismiss_record(id, cx))),
                     )
                 },
             )
@@ -995,6 +1050,27 @@ impl Render for Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transfer_commands_require_compatible_job_state_and_direction() {
+        use TransferCommand::*;
+        use TransferDirection::*;
+        use TransferState::*;
+        assert!(Pause.available(Download, Running, false));
+        assert!(Pause.available(Upload, Paused, false));
+        assert!(!Pause.available(DownloadDirectory, Running, false));
+        assert!(Cancel.available(Upload, Queued, false));
+        assert!(!Cancel.available(Download, Completed, false));
+        assert!(Retry.available(Upload, Failed, false));
+        assert!(Retry.available(Upload, Cancelled, false));
+        assert!(!Retry.available(Upload, Failed, true));
+        assert!(Dismiss.available(Download, Failed, false));
+        assert!(!Dismiss.available(Download, Cancelled, false));
+        assert!(!Dismiss.available(Upload, Failed, true));
+        assert!(Reveal.available(Download, Completed, false));
+        assert!(!Reveal.available(Upload, Completed, false));
+        assert!(!Reveal.available(Download, Running, false));
+    }
+
     #[test]
     fn idle_tabs_hide_zero_counts() {
         assert_eq!(counted("传输".into(), 0), "传输");

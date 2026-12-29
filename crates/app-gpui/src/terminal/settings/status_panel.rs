@@ -1,10 +1,35 @@
 use super::super::status::{self, Capacity, Item, Status, Style};
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(in crate::terminal) enum StatusCommand {
+    Toggle(Item),
+    Compact,
+    Style(Style),
+    Capacity(Capacity),
+    Reset,
+}
+
+impl StatusCommand {
+    fn apply(self, bar: &mut Status) {
+        match self {
+            Self::Toggle(item) => bar.toggle(item),
+            Self::Compact => bar.compact = !bar.compact,
+            Self::Style(style) => bar.style = style,
+            Self::Capacity(disk) => bar.disk = disk,
+            Self::Reset => *bar = Status::default(),
+        }
+    }
+}
+
 impl Workspace {
-    fn update_status(&mut self, change: impl FnOnce(&mut Status), cx: &mut Context<Self>) {
+    pub(in crate::terminal) fn status_command(
+        &mut self,
+        command: StatusCommand,
+        cx: &mut Context<Self>,
+    ) {
         let previous = self.prefs.status.probe();
-        change(&mut self.prefs.status);
+        command.apply(&mut self.prefs.status);
         if previous != self.prefs.status.probe() {
             self.poll_machines(cx);
         }
@@ -17,14 +42,20 @@ impl Workspace {
         title: &'static str,
         current: T,
         choices: &[(T, &'static str)],
-        change: fn(&mut Status, T),
+        command: fn(T) -> StatusCommand,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut options = segmented(title);
         for &(value, label) in choices {
-            options = options.child(segment(label, label, current == value).on_click(
-                cx.listener(move |s, _, _, cx| s.update_status(|bar| change(bar, value), cx)),
-            ));
+            options = options.child(
+                segment(label, label, current == value).on_click(cx.listener(
+                    move |s, _, _, cx| {
+                        if current != value {
+                            s.status_command(command(value), cx);
+                        }
+                    },
+                )),
+            );
         }
         row(title).child(options)
     }
@@ -92,9 +123,9 @@ impl Workspace {
                     } else {
                         tr(label).to_owned()
                     })
-                    .on_click(
-                        cx.listener(move |s, _, _, cx| s.update_status(|bar| bar.toggle(item), cx)),
-                    ),
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.status_command(StatusCommand::Toggle(item), cx)
+                    })),
                 );
             }
             group = group.child(options);
@@ -135,7 +166,7 @@ impl Workspace {
                 (Style::Meter, tr("用量条")),
                 (Style::Plain, tr("纯数值")),
             ],
-            |bar, style| bar.style = style,
+            StatusCommand::Style,
             cx,
         )
         .child(div().w(px(110.)).child(sample))
@@ -155,14 +186,12 @@ impl Workspace {
             )
             .aria_description(explanation.clone())
             .tooltip(crate::terminal::hint(explanation))
-            .on_click(
-                cx.listener(|s, _, _, cx| s.update_status(|bar| bar.expanded = !bar.expanded, cx)),
-            );
+            .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_values(cx)));
         let height = self.status_options(
             tr("状态栏高度"),
             bar.compact,
             &[(false, tr("标准")), (true, tr("紧凑"))],
-            |bar, compact| bar.compact = compact,
+            |_| StatusCommand::Compact,
             cx,
         );
         let layout = section().child(row(label).child(toggle)).child(height);
@@ -205,7 +234,7 @@ impl Workspace {
                         (Capacity::Free, tr("可用容量")),
                         (Capacity::Both, tr("已用 / 可用")),
                     ],
-                    |bar, disk| bar.disk = disk,
+                    StatusCommand::Capacity,
                     cx,
                 ))
             });
@@ -220,9 +249,7 @@ impl Workspace {
             .hover(|d| d.bg(theme::bg_hover()))
             .child(Icon::Undo.view(15.))
             .child(tr("恢复默认"))
-            .on_click(
-                cx.listener(|s, _, _, cx| s.update_status(|bar| *bar = Status::default(), cx)),
-            );
+            .on_click(cx.listener(|s, _, _, cx| s.status_command(StatusCommand::Reset, cx)));
         sections()
             .child(layout)
             .child(items)
@@ -245,5 +272,30 @@ impl Workspace {
                     })
                     .child(restore),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_changes_preserve_probes_and_reset_restores_defaults() {
+        let mut bar = Status::default();
+        let before = bar.probe();
+        StatusCommand::Compact.apply(&mut bar);
+        StatusCommand::Style(Style::Meter).apply(&mut bar);
+        StatusCommand::Capacity(Capacity::Both).apply(&mut bar);
+        assert!(!bar.compact && bar.style == Style::Meter && bar.disk == Capacity::Both);
+        assert!(bar.probe() == before);
+        for item in Item::METRICS {
+            StatusCommand::Toggle(item).apply(&mut bar);
+        }
+        assert!(bar.probe().is_none());
+        StatusCommand::Reset.apply(&mut bar);
+        assert_eq!(
+            serde_json::to_value(bar).unwrap(),
+            serde_json::to_value(Status::default()).unwrap()
+        );
     }
 }

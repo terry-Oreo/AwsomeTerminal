@@ -407,7 +407,7 @@ impl MySftpApp {
         } else {
             Icon::Remote
         };
-        let edit_hint = tf!("编辑目录  ⌘L", "Edit Path  ⌘L");
+        let edit_hint = tf!("编辑目录", "Edit Path");
         let first = depth.saturating_sub(4).max(1);
         bar.child(
             div()
@@ -632,8 +632,9 @@ impl MySftpApp {
                     .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(|this, ev: &MouseDownEvent, w, cx| {
                             if this.loading.is_none() && this.bridge.current_session().is_some() {
+                                w.focus(&this.focus_handle, cx);
                                 this.context_menu = Some(ContextMenuState {
                                     position: ev.position,
                                     target: ContextTarget::CurrentDir,
@@ -871,8 +872,9 @@ impl MySftpApp {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
                     cx.stop_propagation();
+                    w.focus(&this.focus_handle, cx);
                     if !this.browser.is_selected(row_idx) {
                         this.browser.select(row_idx, false, false);
                     }

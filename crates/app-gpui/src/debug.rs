@@ -644,6 +644,27 @@ pub struct RuntimeStats {
     pub scale_factor: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DebugCommand {
+    Toggle,
+    Vsync,
+    All,
+    Info,
+    Warn,
+    Error,
+    Trace,
+    Search,
+    ClearSearch,
+    Reverse,
+    Pause,
+    Previous,
+    Next,
+    Copy,
+    Clear,
+    CopySelection,
+    CloseDetail,
+}
+
 pub enum DebugMonitorEvent {
     DisableDebug,
 }
@@ -670,6 +691,7 @@ pub struct DebugMonitor {
     filtered_logs: Vec<LogEntry>,
     last_log_seq: u64,
     selected_seq: Option<u64>,
+    log_scroll: gpui::UniformListScrollHandle,
     copied_until: Option<Instant>,
     _poll_task: gpui::Task<()>,
 }
@@ -726,6 +748,7 @@ impl DebugMonitor {
             filtered_logs: Vec::new(),
             last_log_seq: 0,
             selected_seq: None,
+            log_scroll: Default::default(),
             copied_until: None,
             _poll_task: poll_task,
         };
@@ -783,6 +806,93 @@ impl DebugMonitor {
         self.refresh_logs();
         cx.notify();
         true
+    }
+
+    pub(crate) fn run_command(
+        &mut self,
+        cmd: DebugCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use DebugCommand::*;
+        if self.search_input.read(cx).composing() {
+            return;
+        }
+        match cmd {
+            Toggle => return self.toggle_expanded(cx),
+            Search => {
+                if !self.expanded {
+                    self.toggle_expanded(cx);
+                }
+                self.search_input
+                    .update(cx, |input, cx| input.focus_and_select(None, w, cx));
+            }
+            _ if !self.expanded => return,
+            ClearSearch => {
+                self.clear_search(cx);
+            }
+            Vsync => self.vsync_probe = !self.vsync_probe,
+            Trace => log_store().set_trace_enabled(!log_store().trace_enabled()),
+            All | Info | Warn | Error => {
+                self.level_filter = match cmd {
+                    All => LogFilter::All,
+                    Info => LogFilter::InfoPlus,
+                    Warn => LogFilter::WarnPlus,
+                    _ => LogFilter::ErrorOnly,
+                };
+                self.refresh_logs();
+            }
+            Reverse => {
+                self.newest_first = !self.newest_first;
+                self.refresh_logs();
+            }
+            Pause => {
+                self.paused = !self.paused;
+                if !self.paused {
+                    self.refresh_logs();
+                }
+            }
+            Previous | Next => {
+                let Some(idx) =
+                    adjacent_entry(&self.filtered_logs, self.selected_seq, cmd == Previous)
+                else {
+                    return;
+                };
+                self.selected_seq = Some(self.filtered_logs[idx].seq);
+                self.log_scroll
+                    .scroll_to_item(idx, gpui::ScrollStrategy::Nearest);
+            }
+            Copy | CopySelection => {
+                let text = if cmd == CopySelection {
+                    let Some(entry) = self
+                        .filtered_logs
+                        .iter()
+                        .find(|e| Some(e.seq) == self.selected_seq)
+                    else {
+                        return;
+                    };
+                    entry.format_line()
+                } else {
+                    if self.filtered_logs.is_empty() {
+                        return;
+                    }
+                    self.filtered_logs
+                        .iter()
+                        .map(LogEntry::format_line)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.copied_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+            CloseDetail => self.selected_seq = None,
+            Clear => {
+                log_store().clear();
+                self.selected_seq = None;
+                self.refresh_logs();
+            }
+        }
+        cx.notify();
     }
 
     fn tick(&mut self) {
@@ -943,6 +1053,17 @@ impl DebugMonitor {
                     .child(msg),
             )
     }
+}
+
+fn adjacent_entry(logs: &[LogEntry], selected: Option<u64>, previous: bool) -> Option<usize> {
+    let last = logs.len().checked_sub(1)?;
+    // A new log may have arrived ahead of the selected row since the last key.
+    let current = selected.and_then(|seq| logs.iter().position(|e| e.seq == seq));
+    Some(if previous {
+        current.map_or(last, |i| i.saturating_sub(1))
+    } else {
+        current.map_or(0, |i| (i + 1).min(last))
+    })
 }
 
 fn push_series(series: &mut Vec<f64>, val: f64) {
@@ -1130,6 +1251,11 @@ impl Render for DebugMonitor {
             .selected_seq
             .and_then(|seq| self.filtered_logs.iter().find(|e| e.seq == seq).cloned());
 
+        let command = |cmd| {
+            cx.listener(move |this, _: &gpui::MouseDownEvent, w, cx| {
+                this.run_command(cmd, w, cx);
+            })
+        };
         let header = div()
             .h(px(34.))
             .flex_none()
@@ -1167,10 +1293,7 @@ impl Render for DebugMonitor {
                 } else {
                     tr("按需渲染")
                 },
-                cx.listener(|this, _, _, cx| {
-                    this.vsync_probe = !this.vsync_probe;
-                    cx.notify();
-                }),
+                command(DebugCommand::Vsync),
             ))
             .child(tiny_btn(
                 "debug-collapse",
@@ -1337,44 +1460,28 @@ impl Render for DebugMonitor {
                         tf!("全部 {}", "All {}", self.log_counts.total),
                         self.level_filter == LogFilter::All,
                         theme::accent_cyan(),
-                        cx.listener(|this, _, _, cx| {
-                            this.level_filter = LogFilter::All;
-                            this.refresh_logs();
-                            cx.notify();
-                        }),
+                        command(DebugCommand::All),
                     ))
                     .child(filter_chip(
                         "dbg-filter-info",
                         "INFO+".into(),
                         self.level_filter == LogFilter::InfoPlus,
                         theme::accent_cyan(),
-                        cx.listener(|this, _, _, cx| {
-                            this.level_filter = LogFilter::InfoPlus;
-                            this.refresh_logs();
-                            cx.notify();
-                        }),
+                        command(DebugCommand::Info),
                     ))
                     .child(filter_chip(
                         "dbg-filter-warn",
                         format!("WARN+ {}", self.log_counts.warn),
                         self.level_filter == LogFilter::WarnPlus,
                         theme::accent_amber(),
-                        cx.listener(|this, _, _, cx| {
-                            this.level_filter = LogFilter::WarnPlus;
-                            this.refresh_logs();
-                            cx.notify();
-                        }),
+                        command(DebugCommand::Warn),
                     ))
                     .child(filter_chip(
                         "dbg-filter-err",
                         format!("ERR {}", self.log_counts.error),
                         self.level_filter == LogFilter::ErrorOnly,
                         theme::accent_red(),
-                        cx.listener(|this, _, _, cx| {
-                            this.level_filter = LogFilter::ErrorOnly;
-                            this.refresh_logs();
-                            cx.notify();
-                        }),
+                        command(DebugCommand::Error),
                     ))
                     .child(div().flex_1())
                     .child(filter_chip(
@@ -1386,11 +1493,7 @@ impl Render for DebugMonitor {
                         },
                         trace_on,
                         theme::accent_cyan(),
-                        cx.listener(|_, _, _, cx| {
-                            let next = !log_store().trace_enabled();
-                            log_store().set_trace_enabled(next);
-                            cx.notify();
-                        }),
+                        command(DebugCommand::Trace),
                     )),
             )
             .child(
@@ -1406,11 +1509,7 @@ impl Render for DebugMonitor {
                         } else {
                             tr("旧→新")
                         },
-                        cx.listener(|this, _, _, cx| {
-                            this.newest_first = !this.newest_first;
-                            this.refresh_logs();
-                            cx.notify();
-                        }),
+                        command(DebugCommand::Reverse),
                     ))
                     .child(tiny_btn(
                         "dbg-pause",
@@ -1419,13 +1518,7 @@ impl Render for DebugMonitor {
                         } else {
                             tr("暂停")
                         },
-                        cx.listener(|this, _, _, cx| {
-                            this.paused = !this.paused;
-                            if !this.paused {
-                                this.refresh_logs();
-                            }
-                            cx.notify();
-                        }),
+                        command(DebugCommand::Pause),
                     ))
                     .child(tiny_btn(
                         "dbg-copy",
@@ -1434,27 +1527,12 @@ impl Render for DebugMonitor {
                         } else {
                             tr("复制")
                         },
-                        cx.listener(|this, _, _, cx| {
-                            let text = this
-                                .filtered_logs
-                                .iter()
-                                .map(LogEntry::format_line)
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            this.copied_until = Some(Instant::now() + Duration::from_secs(2));
-                            cx.notify();
-                        }),
+                        command(DebugCommand::Copy),
                     ))
                     .child(tiny_btn(
                         "dbg-clear",
                         tr("清空"),
-                        cx.listener(|this, _, _, cx| {
-                            log_store().clear();
-                            this.selected_seq = None;
-                            this.refresh_logs();
-                            cx.notify();
-                        }),
+                        command(DebugCommand::Clear),
                     )),
             );
 
@@ -1485,12 +1563,12 @@ impl Render for DebugMonitor {
                                 .collect()
                         }),
                     )
+                    .track_scroll(&self.log_scroll)
                     .size_full(),
                 )
             });
 
         let detail = selected_entry.map(|entry| {
-            let line = entry.format_line();
             let badge_color = entry.level.color();
             div()
                 .flex_none()
@@ -1532,19 +1610,12 @@ impl Render for DebugMonitor {
                         .child(tiny_btn(
                             "dbg-copy-entry",
                             tr("复制此条"),
-                            cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
-                                this.copied_until = Some(Instant::now() + Duration::from_secs(2));
-                                cx.notify();
-                            }),
+                            command(DebugCommand::CopySelection),
                         ))
                         .child(tiny_btn(
                             "dbg-close-detail",
                             "×",
-                            cx.listener(|this, _, _, cx| {
-                                this.selected_seq = None;
-                                cx.notify();
-                            }),
+                            command(DebugCommand::CloseDetail),
                         )),
                 )
                 .child(
@@ -1588,6 +1659,21 @@ impl Render for DebugMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_selection_tracks_log_identity_across_updates() {
+        let store = DebugLogStore::new(3);
+        assert_eq!(adjacent_entry(&[], None, false), None);
+        store.push(LogLevel::Info, "app_gpui".into(), "first".into());
+        store.push(LogLevel::Info, "app_gpui".into(), "second".into());
+        let (_, _, logs) = store.snapshot_filtered(LogFilter::All, "", true);
+        let selected = logs[0].seq;
+        store.push(LogLevel::Info, "app_gpui".into(), "third".into());
+        let (_, _, logs) = store.snapshot_filtered(LogFilter::All, "", true);
+        assert_eq!(adjacent_entry(&logs, None, true), Some(2));
+        assert_eq!(adjacent_entry(&logs, Some(selected), true), Some(0));
+        assert_eq!(adjacent_entry(&logs, Some(selected), false), Some(2));
+    }
 
     #[test]
     fn log_store_evicts_updates_counts_and_filters() {

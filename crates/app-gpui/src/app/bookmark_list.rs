@@ -93,12 +93,39 @@ fn visible_bookmark_rows(groups: &[(BookmarkCategory, usize)]) -> std::ops::Rang
 }
 
 impl MySftpApp {
+    pub(super) fn default_bookmark_protocol(&self) -> ProtocolKind {
+        match self.bookmark_category {
+            BookmarkCategory::Ftp => ProtocolKind::Ftps,
+            BookmarkCategory::S3 => ProtocolKind::S3,
+            BookmarkCategory::Sftp | BookmarkCategory::SshConfig => ProtocolKind::Sftp,
+            BookmarkCategory::All => self
+                .bridge
+                .active_profile()
+                .as_ref()
+                .map(|p| p.protocol)
+                .unwrap_or(ProtocolKind::Sftp),
+        }
+    }
+
+    pub(super) fn set_bookmark_category(
+        &mut self,
+        category: BookmarkCategory,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_delete = None;
+        self.selected_bookmark = None;
+        self.bookmark_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.bookmark_category = category;
+        cx.notify();
+    }
+
     pub(super) fn close_bookmarks(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.toggle_bookmarks(cx);
         w.focus(&self.focus_handle(cx), cx);
     }
 
-    fn clear_bookmark_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn clear_bookmark_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.bookmark_filter.update(cx, |i, cx| i.clear(cx));
         self.selected_bookmark = None;
         self.pending_delete = None;
@@ -547,15 +574,7 @@ impl MySftpApp {
             0
         };
         let total_count = sftp_count + ftp_count + s3_count + ssh_count;
-        let add_default_proto = match category {
-            BookmarkCategory::Ftp => ProtocolKind::Ftps,
-            BookmarkCategory::S3 => ProtocolKind::S3,
-            BookmarkCategory::Sftp | BookmarkCategory::SshConfig => ProtocolKind::Sftp,
-            BookmarkCategory::All => current
-                .as_ref()
-                .map(|p| p.protocol)
-                .unwrap_or(ProtocolKind::Sftp),
-        };
+        let add_default_proto = self.default_bookmark_protocol();
 
         let groups = matches.groups(category, self.groups.filter == groups::Filter::All);
         let rows = visible_bookmark_rows(&groups);
@@ -840,12 +859,7 @@ impl MySftpApp {
                                     })
                                 })
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.pending_delete = None;
-                                    s.selected_bookmark = None;
-                                    s.bookmark_scroll
-                                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
-                                    s.bookmark_category = group;
-                                    cx.notify();
+                                    s.set_bookmark_category(group, cx);
                                 }))
                                 .child(title)
                         }),

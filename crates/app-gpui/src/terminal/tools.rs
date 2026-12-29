@@ -490,6 +490,61 @@ impl Workspace {
         self.dismiss_tool(cx);
         self.checkpoint(w);
     }
+    pub(super) fn panel_command(
+        &mut self,
+        cmd: shortcuts::Panel,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use shortcuts::Panel::*;
+        if let Some(search) = &mut self.search {
+            match cmd {
+                Regex | Case => {
+                    if cmd == Regex {
+                        search.regex = !search.regex;
+                    } else {
+                        search.case_sensitive = !search.case_sensitive;
+                    }
+                    self.find(false, false);
+                }
+                Previous | Next => self.find(cmd == Next, true),
+                Close => {
+                    self.search = None;
+                    self.marked.clear();
+                    w.focus(&self.focus, cx);
+                }
+                _ => return,
+            }
+        } else if self.tool.is_some() {
+            match cmd {
+                Regex | Case => {
+                    if cmd == Regex {
+                        self.tool_regex = !self.tool_regex;
+                    } else {
+                        self.tool_case = !self.tool_case;
+                    }
+                    self.refresh_tool(cx);
+                }
+                Previous => self.tool_index = self.tool_index.saturating_sub(1),
+                Next => {
+                    self.tool_index = (self.tool_index + 1).min(self.hits.len().saturating_sub(1))
+                }
+                Close => self.dismiss_tool(cx),
+                More if !self.global_page.older.is_empty() => self.start_global_search(cx),
+                Choose => self.choose_hit(self.tool_index, w, cx),
+                EditHistory => {
+                    if let Some(val) = self.hits.get(self.tool_index).and_then(|h| h.value.clone())
+                    {
+                        self.start_paste_edit(val);
+                    }
+                }
+                Paste => self.choose_hit(0, w, cx),
+                _ => return,
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn tool_key(
         &mut self,
         k: &Keystroke,
@@ -516,8 +571,7 @@ impl Workspace {
         }
         if self.tool == Some(Tool::PasteEdit) {
             match k.key.as_str() {
-                "enter" if k.modifiers.platform => self.choose_hit(0, w, cx),
-                "enter" => self.tool_input("\n", cx),
+                "enter" if !k.modifiers.platform => self.tool_input("\n", cx),
                 "backspace" => {
                     self.tool_query.pop();
                 }
@@ -541,19 +595,6 @@ impl Workspace {
             "up" => self.tool_index = self.tool_index.saturating_sub(1),
             "down" | "tab" => {
                 self.tool_index = (self.tool_index + 1).min(self.hits.len().saturating_sub(1))
-            }
-            "e" if k.modifiers.platform && self.tool == Some(Tool::Global) => {
-                self.tool_regex = !self.tool_regex;
-                self.refresh_tool(cx);
-            }
-            "i" if k.modifiers.platform && self.tool == Some(Tool::Global) => {
-                self.tool_case = !self.tool_case;
-                self.refresh_tool(cx);
-            }
-            "e" if k.modifiers.platform && self.tool == Some(Tool::PasteHistory) => {
-                if let Some(val) = self.hits.get(self.tool_index).and_then(|h| h.value.clone()) {
-                    self.start_paste_edit(val);
-                }
             }
             "backspace" => {
                 if self.tool_query.len() > self.tool_prefix.len() {
@@ -610,7 +651,11 @@ impl Workspace {
                     .h(px(20.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .tooltip(tabs::hint(hint))
+                    .tooltip(tabs::hint(
+                        self.prefs
+                            .shortcuts
+                            .hint(if regex { "regex" } else { "case" }, &hint),
+                    ))
                     .font_family(theme::mono_font())
                     .text_size(px(12.))
                     .text_color(theme::text_secondary())
@@ -621,23 +666,16 @@ impl Workspace {
                     .child(label)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |s, _, _, cx| {
-                            if global {
+                        cx.listener(move |s, _, w, cx| {
+                            s.panel_command(
                                 if regex {
-                                    s.tool_regex = !s.tool_regex;
+                                    shortcuts::Panel::Regex
                                 } else {
-                                    s.tool_case = !s.tool_case;
-                                }
-                                s.refresh_tool(cx);
-                            } else if let Some(search) = &mut s.search {
-                                if regex {
-                                    search.regex = !search.regex;
-                                } else {
-                                    search.case_sensitive = !search.case_sensitive;
-                                }
-                                s.find(false, false);
-                            }
-                            cx.notify();
+                                    shortcuts::Panel::Case
+                                },
+                                w,
+                                cx,
+                            );
                         }),
                     ),
             );
@@ -652,7 +690,7 @@ impl Workspace {
             Tool::Dirs => tr("历史目录 (↵ 填入 cd 命令)"),
             Tool::Complete => tr("自动补全"),
             Tool::PasteHistory => tr("粘贴历史"),
-            Tool::PasteEdit => tr("编辑后粘贴 (⌘↵ 粘贴 · Esc 取消)"),
+            Tool::PasteEdit => tr("粘贴前编辑"),
             Tool::Integrate => tr("启用当前 Shell 的目录与命令标记"),
         };
         let board = matches!(tool, Tool::History | Tool::PasteHistory);
@@ -812,7 +850,10 @@ impl Workspace {
                                     .text_size(px(13.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .hover(|d| d.opacity(0.9))
-                                    .child(tr("粘贴到终端 (⌘↵)"))
+                                    .child(self.prefs.shortcuts.hint(
+                                        "paste_confirm",
+                                        &tf!("粘贴到终端", "Paste into Terminal"),
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|s, _, w, cx| s.choose_hit(0, w, cx)),

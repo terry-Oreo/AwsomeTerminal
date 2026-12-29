@@ -15,7 +15,7 @@ gpui::actions!(oreoterm, [Cut, Undo, Redo]);
 /// for a focused editor even when a user has mapped the chord to another action.
 pub(crate) fn editing_shortcut(ks: &gpui::Keystroke) -> bool {
     let m = ks.modifiers;
-    (m.platform || m.control)
+    (m.platform != m.control)
         && !m.alt
         && (matches!(
             ks.key.as_str(),
@@ -804,7 +804,15 @@ mod tests {
                 "{key}"
             );
         }
-        for key in ["cmd-f", "cmd-j", "cmd-t", "cmd-alt-i"] {
+        for key in [
+            "cmd-f",
+            "cmd-j",
+            "cmd-t",
+            "cmd-alt-i",
+            "ctrl-cmd-z",
+            "ctrl-cmd-x",
+            "ctrl-cmd-v",
+        ] {
             assert!(
                 !editing_shortcut(&gpui::Keystroke::parse(key).unwrap()),
                 "{key}"

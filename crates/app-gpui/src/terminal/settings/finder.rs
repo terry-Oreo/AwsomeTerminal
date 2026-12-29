@@ -20,7 +20,7 @@ struct Entry {
 }
 
 pub(super) struct Finder {
-    input: gpui::Entity<TextInput>,
+    pub(super) input: gpui::Entity<TextInput>,
     results: Vec<Entry>,
     selected: usize,
     scroll: gpui::ScrollHandle,
@@ -334,10 +334,6 @@ impl Workspace {
         }
         match ks.key.as_str() {
             "escape" => state.finder = None,
-            "w" if ks.modifiers.platform => self.action(Action::Settings, w, cx),
-            "f" if ks.modifiers.platform => finder
-                .input
-                .update(cx, |f, cx| f.focus_and_select(None, w, cx)),
             "up" | "down" => {
                 finder.selected = if ks.key == "up" {
                     finder.selected.saturating_sub(1)

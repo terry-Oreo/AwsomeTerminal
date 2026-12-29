@@ -7,7 +7,7 @@ use crate::{
 use gpui::{Entity, Pixels};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Group {
+pub(in crate::terminal) enum Group {
     #[default]
     Interface,
     Terminal,
@@ -250,6 +250,23 @@ impl Workspace {
             )
     }
 
+    pub(super) fn select_color_group(&mut self, group: Group, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.settings {
+            state.colors.group = group;
+            state.colors.confirming = None;
+            state.scroll.set_offset(Default::default());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_contrast(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.prefs.minimum_contrast();
+        self.update_colors(
+            |edits| edits.minimum_contrast = (!enabled).then_some(true),
+            cx,
+        );
+    }
+
     fn update_colors(&mut self, change: impl FnOnce(&mut Edits), cx: &mut Context<Self>) {
         let index = self.prefs.scheme;
         let edits = self.prefs.custom_colors.entry(index).or_default();
@@ -325,12 +342,7 @@ impl Workspace {
             groups = groups.child(
                 segment(("color-group", kind as usize), title, group == kind).on_click(
                     cx.listener(move |s, _, _, cx| {
-                        if let Some(state) = &mut s.settings {
-                            state.colors.group = kind;
-                            state.colors.confirming = None;
-                            state.scroll.set_offset(Default::default());
-                            cx.notify();
-                        }
+                        s.select_color_group(kind, cx);
                     }),
                 ),
             );
@@ -412,7 +424,7 @@ impl Workspace {
                 .child(row(label.clone()).child(
                     self.setting_target("minimum-contrast", switch_control("minimum-contrast", label, enabled))
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.update_colors(|edits| edits.minimum_contrast = (!enabled).then_some(true), cx);
+                            s.toggle_contrast(cx);
                         }))))
                 .child(caption(tf!(
                     "按不透明背景检查原色。! 表示低于 4.5∶1。增强仅调整默认底色上的正文与 ANSI 前景，不改原色。",
@@ -655,7 +667,6 @@ impl Workspace {
                 "enter" if draft.input.focus_handle(cx).is_focused(w) => {
                     self.finish_color(Finish::Apply, w, cx)
                 }
-                "w" if modifiers.platform => self.action(Action::Settings, w, cx),
                 "tab" if !modifiers.platform && !modifiers.control => {
                     if modifiers.shift {
                         w.focus_prev(cx)

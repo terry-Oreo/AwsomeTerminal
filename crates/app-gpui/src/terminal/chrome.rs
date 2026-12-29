@@ -202,6 +202,12 @@ impl Workspace {
                 None,
             ),
         ] {
+            let command = match direction {
+                Some(true) => "find_next",
+                Some(false) => "find_previous",
+                None => "find_close",
+            };
+            let label = self.prefs.shortcuts.hint(command, &label);
             bar = bar.child(icon_control(id, icon, label, false).on_click(cx.listener(
                 move |s, _, w, cx| {
                     if let Some(forward) = direction {
@@ -301,7 +307,7 @@ impl Workspace {
                     tr("下载"),
                 ),
                 (
-                    "file-more",
+                    "more",
                     FileCommand::More,
                     Icon::More,
                     tf!("更多操作", "More Actions").as_str(),

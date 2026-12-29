@@ -26,7 +26,7 @@ Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS setting
 - **Panes & Sessions** controls the main terminal's split layout and session restoration.
 - **Status Bar** controls the visible fields, resource metrics, charts and bar height.
 - **MCP** lets you [share open local and SSH panes with AI](#share-terminals-over-mcp).
-- **Shortcuts** lets you customize 44 actions and the global shortcut, or map a key combination to text or a key sequence.
+- **Shortcuts** lets you customize 290 actions and the global shortcut, or map a key combination to text or a key sequence.
 
 ### Tab profiles and colors
 
@@ -59,7 +59,11 @@ The default font is Hack Nerd Font Mono at 12 pt with a blinking block cursor. I
 3. Changes save to `terminal.json` and apply across windows. The eight original bindings migrate automatically. A conflict leaves the existing binding in place and identifies the action using it. While recording, press Esc to cancel or Delete to clear. To swap two shortcuts, clear one first.
 4. Use **Modified only** to review changes. The curved arrow restores one action. **Restore Defaults** resets actions and disables the global shortcut while keeping your input mappings. If a mapping uses a default shortcut, change that mapping first.
 
-Under **Actions**, you can change or clear each of ⌘1–9 for both terminal and file transfer tabs. ⌘, (Settings), ⌘Q, ⌥⌘I and ⌘A/C/V remain reserved. ⌘W closes the settings window outside recording. Named workspaces, command broadcasts, SSH with tmux and connection bookmarks start unassigned.
+Search the 22 groups by English or Chinese name, group, or shortcut. Try `Terminal History`, `连接书签`, or `cmd+d`. The terminal and file browser share the ⌘1–9 tab bindings. You can reassign Settings, Quit, Debug Mode and Minimize. The **OreoTerm → Settings…** menu remains available even when its shortcut is cleared.
+
+- **Focus** determines which command runs. For example, ⌘Return maximizes a pane in the terminal and confirms a paste in the paste editor. These bindings are independent. File actions depend on the active connection, protocol and selection. Transfer commands require focus in the progress panel.
+- **Editing** keeps the standard macOS shortcuts. Add an extra binding for Cut, Copy, Paste, Select All, Undo or Redo. Typing, Ctrl and Option combinations without Command remain available to input methods, editors and terminal applications.
+- **Commands with parameters or confirmations** open the corresponding editor or guide, or act on the current selection. Confirm deletion, grant MCP access and approve client configuration changes in the interface.
 
 ### Input mappings
 

@@ -69,7 +69,12 @@ impl Draft {
 }
 
 impl Workspace {
-    fn edit_mapping(&mut self, original: Option<Mapping>, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::terminal::settings) fn edit_mapping(
+        &mut self,
+        original: Option<Mapping>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(state) = &mut self.settings else {
             return;
         };

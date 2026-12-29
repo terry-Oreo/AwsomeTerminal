@@ -292,31 +292,161 @@ fn verified(since: Instant, listed: Option<Instant>, shared: usize) -> bool {
     shared > 0 && listed.is_some_and(|time| time >= since)
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::terminal) enum McpCommand {
+    Start,
+    Previous,
+    Next,
+    Exit,
+    PreviewCodex,
+    PreviewAntigravity,
+    Select(Config),
+    Manual,
+    Copy,
+    CopyTest,
+    StopHttp,
+}
+
+const TEST_PROMPT: &str =
+    "请仅调用 OreoTerm 的 list_sessions 列出已共享分屏，不读取屏幕，不发送输入。";
+
 fn guide_button(
     id: &'static str,
     label: &'static str,
-    next: Option<Guide>,
+    command: McpCommand,
     primary: bool,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement + use<> {
-    control(id, label, primary).on_click(cx.listener(move |s, _, _, cx| {
-        if let Some(st) = &mut s.settings {
-            st.scroll.set_offset(Default::default());
-            st.guide = next.map(|step| match step {
-                Guide::Verify { .. } => Guide::Verify {
-                    since: Instant::now(),
-                    copied: false,
-                },
-                step => step,
-            });
-            st.mcp_copied = None;
-        }
-        s.error = None;
-        cx.notify();
-    }))
+    control(id, label, primary).on_click(cx.listener(move |s, _, _, cx| s.mcp_command(command, cx)))
+}
+
+fn copyable_config(config: Config, http_running: bool) -> bool {
+    match config {
+        Config::Token => false,
+        Config::Url => http_running,
+        Config::Json | Config::VsCode | Config::Toml | Config::Path => true,
+    }
 }
 
 impl Workspace {
+    fn copy_client_config(&mut self, kind: Config, cx: &mut Context<Self>) {
+        match kind.copy_text(self.mcp_http.as_ref()) {
+            Ok(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                if let Some(st) = &mut self.settings {
+                    st.mcp_copied = Some(kind);
+                }
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(in crate::terminal) fn mcp_command(&mut self, command: McpCommand, cx: &mut Context<Self>) {
+        use McpCommand::*;
+        let Some(st) = self.settings.as_ref().filter(|s| s.page == Page::Mcp) else {
+            return;
+        };
+        let kind = st.mcp_client;
+        let http = kind == Config::Url;
+        let ready = !http || self.mcp_http.is_some();
+        let guide = st.guide;
+        let next = match command {
+            // Only the visible confirmation button can supply a plan for writing.
+            PreviewCodex | PreviewAntigravity => {
+                let client = if matches!(command, PreviewCodex) {
+                    Client::Codex
+                } else {
+                    Client::Antigravity
+                };
+                if !matches!(guide, None | Some(Guide::Client)) {
+                    return;
+                }
+                return self.setup_client(client, None, cx);
+            }
+            StopHttp => {
+                // Repeating Stop must never start a new server.
+                self.mcp_http = None;
+                guide
+            }
+            Select(Config::Token) => return,
+            Select(_) | Manual => {
+                if matches!(st.setup, Setup::Pending(_)) {
+                    return;
+                }
+                if let Some(st) = self.settings.as_mut() {
+                    st.setup = Setup::Idle;
+                    if let Select(config) = command {
+                        st.mcp_client = config;
+                    }
+                }
+                guide.map(|_| Guide::Client)
+            }
+            Copy => {
+                if matches!(guide, None | Some(Guide::Client))
+                    && matches!(st.setup, Setup::Idle | Setup::Error(_))
+                    && copyable_config(kind, self.mcp_http.is_some())
+                {
+                    self.copy_client_config(kind, cx);
+                }
+                return;
+            }
+            CopyTest => {
+                if let Some(Guide::Verify { since, .. }) = guide
+                    && !verified(since, self.last_session_list(http), self.mcp_status().1)
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        tr(TEST_PROMPT).to_owned(),
+                    ));
+                    Some(Guide::Verify {
+                        since,
+                        copied: true,
+                    })
+                } else {
+                    return;
+                }
+            }
+            Start => Some(Guide::Client),
+            Exit => None,
+            Previous => match guide {
+                Some(Guide::Permissions) => Some(Guide::Client),
+                Some(Guide::Verify { .. }) => Some(Guide::Permissions),
+                _ => return,
+            },
+            Next if ready => match guide {
+                Some(Guide::Client)
+                    if !matches!(
+                        st.setup,
+                        Setup::Pending(_) | Setup::Confirm(_) | Setup::Removed
+                    ) =>
+                {
+                    Some(Guide::Permissions)
+                }
+                Some(Guide::Permissions) if self.mcp_status().1 > 0 => Some(Guide::Verify {
+                    since: Instant::now(),
+                    copied: false,
+                }),
+                Some(Guide::Verify { since, .. })
+                    if verified(since, self.last_session_list(http), self.mcp_status().1) =>
+                {
+                    None
+                }
+                _ => return,
+            },
+            Next => return,
+        };
+        if let Some(st) = self.settings.as_mut() {
+            if !matches!(command, CopyTest | StopHttp) {
+                st.scroll.set_offset(Default::default());
+            }
+            st.guide = next;
+            st.mcp_copied = None;
+        }
+        self.error = None;
+        cx.notify();
+    }
+
     pub(super) fn mcp_settings(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {
         let (state, count, last) = self.mcp_status();
         let mut summary = heading(Icon::Network, tf!("请求活动", "Request activity"))
@@ -342,14 +472,20 @@ impl Workspace {
                 .child(summary.child(guide_button(
                     "guide",
                     tr("配置向导"),
-                    Some(Guide::Client),
+                    McpCommand::Start,
                     true,
                     cx,
                 )))
                 .child(self.access_card(cx))
                 .child(self.client_card(settings, cx));
         };
-        summary = summary.child(guide_button("leave-guide", tr("退出向导"), None, false, cx));
+        summary = summary.child(guide_button(
+            "leave-guide",
+            tr("退出向导"),
+            McpCommand::Exit,
+            false,
+            cx,
+        ));
         let mut progress = div().flex().gap(px(6.));
         for (i, label) in [tr("配置客户端"), tr("授权分屏"), tr("验证连接")]
             .into_iter()
@@ -410,7 +546,7 @@ impl Workspace {
                     nav = nav.child(guide_button(
                         "permissions",
                         tr("下一步"),
-                        Some(Guide::Permissions),
+                        McpCommand::Next,
                         true,
                         cx,
                     ));
@@ -428,7 +564,7 @@ impl Workspace {
                 nav = nav.child(guide_button(
                     "back-client",
                     tr("上一步"),
-                    Some(Guide::Client),
+                    McpCommand::Previous,
                     false,
                     cx,
                 ));
@@ -436,10 +572,7 @@ impl Workspace {
                     nav = nav.child(guide_button(
                         "verify",
                         tr("下一步"),
-                        Some(Guide::Verify {
-                            since: Instant::now(),
-                            copied: false,
-                        }),
+                        McpCommand::Next,
                         true,
                         cx,
                     ));
@@ -454,9 +587,7 @@ impl Workspace {
             Guide::Verify { since, copied } => {
                 let success = verified(since, self.last_session_list(http), count);
                 let transport = if http { "HTTP" } else { "stdio" };
-                let prompt = tr(
-                    "请仅调用 OreoTerm 的 list_sessions 列出已共享分屏，不读取屏幕，不发送输入。",
-                );
+                let prompt = tr(TEST_PROMPT);
                 let message = if success {
                     tf!(
                         "已收到 {transport} 的 list_sessions 请求，验证成功。",
@@ -477,11 +608,7 @@ impl Workspace {
                     .when(!success, |d| d.child(tr("在已配置的客户端中发送下方提示，收到新请求后此页自动更新。"))
                     .child(div().rounded(px(7.)).p(px(10.)).bg(theme::bg_base()).child(prompt))
                     .child(div().flex().child(control("copy-test",if copied {tr("已复制")} else {tr("复制验证提示")},true)
-                        .on_click(cx.listener(move |s,_,_,cx|{
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(prompt.to_owned()));
-                            if let Some(st)=&mut s.settings {st.guide=Some(Guide::Verify{since,copied:true});}
-                            cx.notify();
-                        }))))
+                        .on_click(cx.listener(|s,_,_,cx|s.mcp_command(McpCommand::CopyTest,cx)))))
                     .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(
                         if http {tr("若一直等待，请核对本次启动的 URL 和令牌。")} else {tr("若一直等待，请检查命令路径与 --mcp 参数并重新加载服务。")}
                     ))));
@@ -489,12 +616,18 @@ impl Workspace {
                     .child(guide_button(
                         "back-permissions",
                         tr("上一步"),
-                        Some(Guide::Permissions),
+                        McpCommand::Previous,
                         false,
                         cx,
                     ))
                     .when(success, |d| {
-                        d.child(guide_button("finish-guide", tr("完成配置"), None, true, cx))
+                        d.child(guide_button(
+                            "finish-guide",
+                            tr("完成配置"),
+                            McpCommand::Next,
+                            true,
+                            cx,
+                        ))
                     });
             }
         }
@@ -512,7 +645,13 @@ impl Workspace {
             !enabled,
         )
         .when(enabled, |d| d.text_color(theme::accent_amber()))
-        .on_click(cx.listener(|s, _, _, cx| {
+        .on_click(cx.listener(move |s, _, _, cx| {
+            if enabled {
+                return s.mcp_command(McpCommand::StopHttp, cx);
+            }
+            if s.mcp_http.is_some() {
+                return;
+            }
             s.error = s.toggle_mcp_http(cx).err().map(|e| format!("MCP · {e}"));
             if let Some(st) = &mut s.settings {
                 st.mcp_copied = None;
@@ -533,19 +672,7 @@ impl Workspace {
                 },
                 true,
             )
-            .on_click(cx.listener(move |s, _, _, cx| {
-                match kind.copy_text(s.mcp_http.as_ref()) {
-                    Ok(text) => {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                        if let Some(st) = &mut s.settings {
-                            st.mcp_copied = Some(kind);
-                        }
-                        s.error = None;
-                    }
-                    Err(e) => s.error = Some(e.to_string()),
-                }
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |s, _, _, cx| s.copy_client_config(kind, cx)))
         };
         let mut options = div().flex().items_center().gap(px(5.)).flex_wrap().when(
             selected != Config::Url,
@@ -569,14 +696,9 @@ impl Workspace {
                 control(label, label, kind == selected)
                     .role(gpui::Role::RadioButton)
                     .aria_toggled((kind == selected).into())
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(st) = &mut s.settings {
-                            st.setup = Setup::Idle;
-                            st.mcp_client = kind;
-                            st.mcp_copied = None;
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(
+                        cx.listener(move |s, _, _, cx| s.mcp_command(McpCommand::Select(kind), cx)),
+                    ),
             );
         }
         let http = selected == Config::Url;
@@ -589,14 +711,10 @@ impl Workspace {
         );
         if !http && !matches!(settings.setup, Setup::Idle | Setup::Error(_)) {
             if !matches!(settings.setup, Setup::Pending(_)) {
-                top = top.child(control("setup-manual", tr("手动配置"), false).on_click(
-                    cx.listener(|s, _, _, cx| {
-                        if let Some(st) = &mut s.settings {
-                            st.setup = Setup::Idle;
-                        }
-                        cx.notify();
-                    }),
-                ));
+                top = top
+                    .child(control("setup-manual", tr("手动配置"), false).on_click(
+                        cx.listener(|s, _, _, cx| s.mcp_command(McpCommand::Manual, cx)),
+                    ));
             }
             return card()
                 .child(top)
@@ -777,6 +895,16 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortcuts_never_copy_credentials_or_an_inactive_url() {
+        for running in [false, true] {
+            assert!(!copyable_config(Config::Token, running));
+            assert_eq!(copyable_config(Config::Url, running), running);
+            for kind in [Config::Json, Config::VsCode, Config::Toml, Config::Path] {
+                assert!(copyable_config(kind, running));
+            }
+        }
+    }
     #[test]
     fn guide_requires_a_new_list_call_and_live_grant() {
         let start = Instant::now();

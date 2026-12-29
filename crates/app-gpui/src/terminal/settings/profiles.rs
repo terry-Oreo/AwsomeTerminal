@@ -95,6 +95,17 @@ impl Workspace {
         }
     }
 
+    pub(super) fn confirm_profile_delete(&mut self, selected: usize, cx: &mut Context<Self>) {
+        self.commit_settings_field(cx);
+        if let Some(state) = self.settings.as_mut() {
+            state.profile_edit = Some(ProfileEdit::Confirm {
+                index: selected,
+                replacement: usize::from(selected == 0),
+            });
+            cx.notify();
+        }
+    }
+
     pub(super) fn delete_profile_button(
         &self,
         selected: usize,
@@ -102,14 +113,7 @@ impl Workspace {
     ) -> gpui::Stateful<gpui::Div> {
         colors::button("prof-del", tf!("删除…", "Delete…"), false).on_click(cx.listener(
             move |s, _, _, cx| {
-                s.commit_settings_field(cx);
-                if let Some(state) = s.settings.as_mut() {
-                    state.profile_edit = Some(ProfileEdit::Confirm {
-                        index: selected,
-                        replacement: usize::from(selected == 0),
-                    });
-                    cx.notify();
-                }
+                s.confirm_profile_delete(selected, cx);
             },
         ))
     }

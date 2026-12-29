@@ -100,6 +100,35 @@ fn send_selected<'a>(
         .count()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OperationCommand {
+    Previous,
+    Next,
+    ToggleTarget,
+    Save,
+    Open,
+    Delete,
+    Submit,
+    Cancel,
+}
+
+fn adjacent_row(current: Option<usize>, len: usize, previous: bool) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    Some(if previous {
+        current.map_or(last, |i| i.saturating_sub(1))
+    } else {
+        current.map_or(0, |i| (i + 1).min(last))
+    })
+}
+
+fn toggle_target(selected: &mut Vec<Target>, target: &Target) {
+    let on = selected.contains(target);
+    selected.retain(|t| t.session != target.session);
+    if !on {
+        selected.push(target.clone());
+    }
+}
+
 enum Mode {
     Named(Vec<(String, usize)>),
     Broadcast(Vec<Target>),
@@ -108,6 +137,9 @@ enum Mode {
 
 pub(super) struct Panel {
     mode: Mode,
+    // Keep the actual target: a closed pane can shift every index below it.
+    cursor: Option<Target>,
+    scroll: gpui::ScrollHandle,
     pub(super) input: Entity<TextInput>,
     message: String,
 }
@@ -129,10 +161,102 @@ impl Workspace {
         w.focus(&input.focus_handle(cx), cx);
         self.operations = Some(Panel {
             mode,
+            cursor: None,
+            scroll: Default::default(),
             input,
             message: String::new(),
         });
         cx.notify();
+    }
+
+    pub(super) fn operation_command(
+        &mut self,
+        cmd: OperationCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use OperationCommand::*;
+        let Some(panel) = &self.operations else {
+            return;
+        };
+        if panel.input.read(cx).composing() {
+            return;
+        }
+        match cmd {
+            Cancel => self.dismiss_operations(w, cx),
+            Submit => self.submit_operation(w, cx),
+            Save if matches!(panel.mode, Mode::Named(_)) => self.submit_operation(w, cx),
+            Open | Delete => {
+                let Mode::Named(rows) = &panel.mode else {
+                    return;
+                };
+                let name = panel.input.read(cx).value().trim();
+                if rows.iter().any(|(n, _)| n == name) {
+                    self.select_layout(name.to_owned(), cmd == Delete, w, cx);
+                } else {
+                    self.panel_message(
+                        tf!("请输入已有的工作区名称", "Enter an existing workspace name"),
+                        cx,
+                    );
+                }
+            }
+            Previous | Next => {
+                let previous = cmd == Previous;
+                match &panel.mode {
+                    Mode::Named(rows) => {
+                        let name = panel.input.read(cx).value().trim();
+                        let current = rows.iter().position(|(n, _)| n == name);
+                        let Some(i) = adjacent_row(current, rows.len(), previous) else {
+                            return;
+                        };
+                        panel.scroll.scroll_to_item(i);
+                        panel.input.update(cx, |input, cx| {
+                            input.focus_and_select(Some(&rows[i].0), w, cx)
+                        });
+                    }
+                    Mode::Broadcast(_) => {
+                        let targets = self.live_targets();
+                        let current = targets
+                            .iter()
+                            .position(|t| Some(t) == panel.cursor.as_ref());
+                        let Some(i) = adjacent_row(current, targets.len(), previous) else {
+                            return;
+                        };
+                        panel.scroll.scroll_to_item(i);
+                        if let Some(panel) = self.operations.as_mut() {
+                            panel.cursor = Some(targets[i].clone());
+                        }
+                    }
+                    Mode::Tmux(_) => return,
+                }
+                cx.notify();
+            }
+            ToggleTarget => {
+                let Some(target) = panel.cursor.clone() else {
+                    return;
+                };
+                self.toggle_broadcast_target(&target, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_broadcast_target(&mut self, target: &Target, cx: &mut Context<Self>) {
+        if !self.live_targets().contains(target) {
+            return;
+        }
+        if let Some(Panel {
+            mode: Mode::Broadcast(chosen),
+            cursor,
+            message,
+            ..
+        }) = &mut self.operations
+        {
+            toggle_target(chosen, target);
+            *cursor = Some(target.clone());
+            message.clear();
+            cx.notify();
+        }
     }
 
     pub(super) fn dismiss_operations(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -541,6 +665,7 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let mut list = div()
             .id("session-targets")
+            .track_scroll(&panel.scroll)
             .max_h(px(256.))
             .overflow_y_scroll()
             .flex()
@@ -554,6 +679,9 @@ impl Workspace {
                     list = list.child(
                         div()
                             .id(("layout-row", i))
+                            .when(name == panel.input.read(cx).value().trim(), |d| {
+                                d.bg(theme::bg_selected())
+                            })
                             .h(px(38.))
                             .px(px(8.))
                             .rounded(px(7.))
@@ -625,6 +753,12 @@ impl Workspace {
                     list = list.child(
                         div()
                             .id(("broadcast-target", i))
+                            .border_1()
+                            .border_color(if panel.cursor.as_ref() == Some(&target) {
+                                theme::accent_cyan()
+                            } else {
+                                gpui::rgba(0)
+                            })
                             .flex_none()
                             .flex()
                             .items_center()
@@ -661,19 +795,7 @@ impl Workspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |s, _, _, cx| {
-                                    if let Some(Panel {
-                                        mode: Mode::Broadcast(chosen),
-                                        message,
-                                        ..
-                                    }) = &mut s.operations
-                                    {
-                                        chosen.retain(|t| t.session != target.session);
-                                        if !on {
-                                            chosen.push(target.clone());
-                                        }
-                                        message.clear();
-                                        cx.notify();
-                                    }
+                                    s.toggle_broadcast_target(&target, cx);
                                 }),
                             ),
                     );
@@ -794,6 +916,31 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn operation_shortcuts_require_an_explicit_live_row() {
+        assert_eq!(adjacent_row(None, 0, false), None);
+        assert_eq!(adjacent_row(None, 3, true), Some(2));
+        assert_eq!(adjacent_row(None, 3, false), Some(0));
+        assert_eq!(adjacent_row(Some(0), 3, true), Some(0));
+        assert_eq!(adjacent_row(Some(1), 3, false), Some(2));
+        let target = Target {
+            session: Uuid::new_v4(),
+            label: "dev".into(),
+            shell_host: None,
+        };
+        let changed = Target {
+            label: "prod".into(),
+            ..target.clone()
+        };
+        let mut selected = vec![];
+        toggle_target(&mut selected, &target);
+        assert!(!validate_targets(&selected, std::slice::from_ref(&changed)));
+        toggle_target(&mut selected, &changed);
+        assert_eq!(selected, [changed.clone()]);
+        toggle_target(&mut selected, &changed);
+        assert!(selected.is_empty());
+    }
+
     #[test]
     fn broadcast_requires_stable_unique_live_targets_and_one_command() {
         let first = Target {

@@ -370,6 +370,44 @@ impl Workspace {
     }
 
     pub(super) fn key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let key = ks.key.as_str();
+        let m = ks.modifiers;
+        // Validate the original clipboard before TextInput strips control characters.
+        if self
+            .operations
+            .as_ref()
+            .is_some_and(|panel| !panel.input.read(cx).composing())
+            && editing_shortcut(ks)
+            && key == "v"
+            && self.reject_command_paste(cx)
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        let shortcut = self.prefs.shortcuts.action(ks, self.show_files);
+        if m.platform
+            && (!self.marked.is_empty()
+                || self
+                    .search
+                    .as_ref()
+                    .is_some_and(|s| s.input.read(cx).composing())
+                || (editing_shortcut(ks)
+                    && w.context_stack()
+                        .iter()
+                        .any(|c| c.contains("OreoTextInput"))))
+        {
+            return;
+        }
+        if let Some(action) = shortcut.as_ref().filter(|a| a.application_key()) {
+            if !event.is_held {
+                self.action(action.clone(), w, cx);
+            }
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         // An open tab menu takes precedence over the previously focused panel.
         if self.rename.is_some() || self.tab_menu.is_some() {
             if self.tab_key(&event.keystroke, w, cx) {
@@ -378,7 +416,7 @@ impl Workspace {
             }
             return;
         }
-        if self.resource_key(event, w, cx) {
+        if !matches!(shortcut, Some(Action::ResourceInfo)) && self.resource_key(event, w, cx) {
             return;
         }
         if self
@@ -390,18 +428,18 @@ impl Workspace {
             // Navigation can leave the panel open. Other keystrokes belong
             // to its selected task and must never leak through to the shell.
             if let Some(
-                action @ (Action::Progress
+                action @ (Action::Transfer(_)
+                | Action::Progress
                 | Action::Files
                 | Action::Sidebar
                 | Action::Tab
                 | Action::Select(_)
                 | Action::CycleTab(_)),
-            ) = self
-                .prefs
-                .shortcuts
-                .action(&event.keystroke, self.show_files)
+            ) = shortcut
             {
-                self.action(action, w, cx);
+                if !event.is_held {
+                    self.action(action, w, cx);
+                }
                 w.prevent_default();
                 cx.stop_propagation();
             }
@@ -410,19 +448,17 @@ impl Workspace {
         if self.sidebar_key(event, w, cx) {
             return;
         }
-        let ks = &event.keystroke;
-        let key = ks.key.as_str();
-        let m = ks.modifiers;
         if let Some(panel) = &self.operations {
             if panel.input.read(cx).composing() {
                 return;
             }
-            if (m.platform || m.control) && key == "v" && self.reject_command_paste(cx) {
+            if let Some(Action::Operation(cmd)) = shortcut {
+                if !event.is_held {
+                    self.operation_command(cmd, w, cx);
+                }
                 w.prevent_default();
                 cx.stop_propagation();
-                return;
-            }
-            if key == "escape" || (m.platform && key == "w") {
+            } else if key == "escape" || matches!(shortcut, Some(Action::Close)) {
                 self.dismiss_operations(w, cx);
                 w.prevent_default();
                 cx.stop_propagation();
@@ -440,11 +476,28 @@ impl Workspace {
                 }
                 cx.stop_propagation();
                 w.prevent_default();
-            } else if m.platform && m.alt && !m.shift && !m.control && key == "i" {
-                self.action(Action::DebugMode, w, cx);
+            } else if let Some(action @ Action::Debug(_)) = shortcut {
+                if !event.is_held {
+                    self.action(action, w, cx);
+                }
                 cx.stop_propagation();
                 w.prevent_default();
             }
+            return;
+        }
+        if (self.search.is_some() || self.tool.is_some())
+            && let Some(action) = self.prefs.shortcuts.panel_action(ks, self.tool)
+        {
+            if !event.is_held || action.repeatable() {
+                self.action(action, w, cx);
+            }
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if event.is_held && shortcut.as_ref().is_some_and(|a| !a.repeatable()) {
+            cx.stop_propagation();
+            w.prevent_default();
             return;
         }
         self.reset_blink(cx);
@@ -455,15 +508,9 @@ impl Workspace {
             }
             return;
         }
-        if self.show_files
-            && editing_shortcut(ks)
-            && w.context_stack()
-                .iter()
-                .any(|c| c.contains("OreoTextInput"))
-        {
+        if self.file_overlay(cx) && !matches!(shortcut, Some(Action::File(_) | Action::Bookmarks)) {
             return;
         }
-        let shortcut = self.prefs.shortcuts.action(ks, self.show_files);
         // Match before the editor's special handling of ⌘← / ⌘→, but never
         // inject input into the PTY underneath a search, editor or IME.
         if m.platform
@@ -514,14 +561,6 @@ impl Workspace {
                     w.focus(&self.focus, cx);
                 }
                 "enter" if !m.platform => self.find(m.shift, true),
-                "e" | "i" if plain_cmd && shortcut.is_none() => {
-                    if key == "e" {
-                        search.regex = !search.regex;
-                    } else {
-                        search.case_sensitive = !search.case_sensitive;
-                    }
-                    self.find(false, false);
-                }
                 _ => match shortcut {
                     Some(Action::Find) => search
                         .input
@@ -563,8 +602,6 @@ impl Workspace {
                 action
             } else {
                 match key {
-                    "," if plain_cmd => Action::Settings,
-                    "i" if m.alt && !m.shift && !m.control => Action::DebugMode,
                     "c" | "v" | "a" if plain_cmd && !self.show_files => {
                         let Some(pane) = self.current_mut() else {
                             return;

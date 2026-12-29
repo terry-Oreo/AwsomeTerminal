@@ -192,6 +192,19 @@ pub struct Workspace {
 
 #[derive(Clone)]
 enum Action {
+    System(fn() -> Box<dyn gpui::Action>),
+    Menu(fn() -> Box<dyn gpui::Action>),
+    Edit(&'static str),
+    Scroll(alacritty_terminal::grid::Scroll),
+    ResourceInfo,
+    ResourceValues,
+    File(crate::app::FileCommand),
+    Transfer(crate::activity::TransferCommand),
+    Host(sidebar::HostCommand),
+    Debug(crate::debug::DebugCommand),
+    Operation(operations::OperationCommand),
+    Options(settings::OptionCommand),
+    Panel(shortcuts::Panel),
     Ssh(
         Vec<String>,
         Arc<core_model::SftpProfile>,
@@ -212,6 +225,7 @@ enum Action {
     Blink,
     SolidAnsi,
     Strength(i8),
+    Transparency(i8),
     Image,
     RemoveImage,
     Fit,
@@ -223,6 +237,8 @@ enum Action {
     SidebarRight(bool),
     CopyMode,
     CycleTab(bool),
+    ReorderTab(bool),
+    TabMenu,
     CyclePane(bool),
     ClearScreen,
     EditPaste,
@@ -1085,6 +1101,9 @@ impl Workspace {
     }
 
     fn action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.run_context_action(&action, window, cx) {
+            return;
+        }
         if matches!(action, Action::Settings) {
             if window.window_handle() == self.main_window {
                 self.show_settings(cx);
@@ -1108,6 +1127,18 @@ impl Workspace {
                     s.action(action, w, cx)
                 });
             });
+            return;
+        }
+        if matches!(action, Action::DebugMode) {
+            let refocus = self.debug_search_focused(window, cx);
+            self.prefs.debug_mode = !self.prefs.debug_mode;
+            self.sync_debug_monitor(window, cx);
+            self.save(cx, None);
+            if refocus {
+                self.focus_page(window, cx);
+            }
+            tracing::info!(target: "app_gpui", enabled = self.prefs.debug_mode, "debug mode toggled");
+            cx.notify();
             return;
         }
         if matches!(action, Action::Sidebar) {
@@ -1181,13 +1212,13 @@ impl Workspace {
                 | Action::Blink
                 | Action::SolidAnsi
                 | Action::Strength(_)
+                | Action::Transparency(_)
                 | Action::RemoveImage
                 | Action::Mix(_)
                 | Action::Fit
                 | Action::SidebarRight(_)
                 | Action::Restore
                 | Action::ProtectUnknown
-                | Action::DebugMode
         );
         match action {
             Action::Profile(index) => {
@@ -1376,6 +1407,10 @@ impl Workspace {
                 self.prefs.blink = !self.prefs.blink;
             }
             Action::SolidAnsi => self.prefs.solid_ansi = !self.prefs.solid_ansi,
+            Action::Transparency(d) => {
+                self.prefs.transparency = self.prefs.percent().saturating_add_signed(d).min(100);
+                self.prefs.opaque = false;
+            }
             Action::Strength(d) => {
                 self.prefs.blur_strength =
                     self.prefs.blur_strength.saturating_add_signed(d).min(100);
@@ -1389,16 +1424,23 @@ impl Workspace {
             }
             Action::Restore => self.toggle_restore(),
             Action::ProtectUnknown => self.prefs.confirm_unknown = !self.prefs.confirm_unknown,
-            Action::DebugMode => {
-                self.prefs.debug_mode = !self.prefs.debug_mode;
-                self.sync_debug_monitor(window, cx);
-                tracing::info!(
-                    target: "app_gpui",
-                    enabled = self.prefs.debug_mode,
-                    "debug mode toggled"
+            Action::CycleTab(next) => return self.cycle_tab(next, window, cx),
+            Action::TabMenu => {
+                return self.open_tab_menu(
+                    self.visible_tab_selection().0,
+                    window.viewport_size().width / 2.,
+                    window,
+                    cx,
                 );
             }
-            Action::CycleTab(next) => return self.cycle_tab(next, window, cx),
+            Action::ReorderTab(right) => {
+                let (i, count) = self.visible_tab_selection();
+                let to = if right { i + 1 } else { i.saturating_sub(1) };
+                if to < count && i != to {
+                    self.reorder_tab(i, to, window, cx);
+                }
+                return;
+            }
             Action::CyclePane(next) => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     let count = tab.panes.len();
@@ -1482,7 +1524,23 @@ impl Workspace {
                     self.error = Some(tr("请先从 SFTP 标签打开或手动运行 SSH").into())
                 }
             }
-            Action::Sidebar | Action::Progress | Action::Settings => {
+            Action::DebugMode
+            | Action::System(_)
+            | Action::Menu(_)
+            | Action::Edit(_)
+            | Action::Options(_)
+            | Action::Panel(_)
+            | Action::Host(_)
+            | Action::Debug(_)
+            | Action::Operation(_)
+            | Action::Scroll(_)
+            | Action::ResourceInfo
+            | Action::ResourceValues
+            | Action::File(_)
+            | Action::Transfer(_)
+            | Action::Sidebar
+            | Action::Progress
+            | Action::Settings => {
                 unreachable!("handled before workspace actions")
             }
             Action::Files => {

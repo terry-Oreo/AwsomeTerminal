@@ -1,5 +1,8 @@
 mod client_setup;
 mod colors;
+mod commands;
+pub(super) use colors::Group as ColorGroup;
+pub(super) use commands::OptionCommand;
 mod finder;
 mod keys;
 mod mcp_panel;
@@ -12,6 +15,8 @@ use gpui::{
     App, Bounds, Context, Focusable, Keystroke, MouseButton, Window, canvas, div, prelude::*, px,
     rgb,
 };
+pub(super) use mcp_panel::McpCommand;
+pub(super) use status_panel::StatusCommand;
 
 gpui::actions!(
     oreoterm,
@@ -253,6 +258,9 @@ impl Render for SettingsWindow {
                 .on_action(cx.listener(|s, _: &super::menu::ShortcutHelp, _, cx| {
                     s.select_settings_page(Page::Shortcuts, cx)
                 }))
+                .on_action(
+                    cx.listener(|_, _: &super::menu::Fullscreen, w, _| w.toggle_fullscreen()),
+                )
                 .on_action(cx.listener(|_, _: &super::menu::Minimize, w, _| w.minimize_window()))
                 .on_action(cx.listener(|_, _: &super::menu::ZoomWindow, w, _| w.zoom_window()))
                 .on_action(cx.listener(|_, _: &ShowSettings, w, _| w.activate_window()))
@@ -325,12 +333,36 @@ impl SettingsWindow {
             w.prevent_default();
             return;
         }
-        if ks.modifiers.platform
-            && (ks.key == "q" || ks.key == "," || (ks.modifiers.alt && ks.key == "i"))
-        {
+        if !s.settings_marked.is_empty() {
             return;
         }
-        if !s.settings_marked.is_empty() {
+        if ks.modifiers.platform
+            && !(crate::text_input::editing_shortcut(ks)
+                && w.context_stack()
+                    .iter()
+                    .any(|c| c.contains("OreoTextInput")))
+            && let Some(action) = s.prefs.shortcuts.settings_action(ks)
+        {
+            let guarded = s.settings.as_ref().is_some_and(|st| {
+                st.keys.draft.is_some() || st.colors.editing() || st.finder.is_some()
+            });
+            let allowed = action.application_key()
+                || matches!(action, Action::Options(OptionCommand::Close))
+                || (!guarded
+                    || (s.settings.as_ref().is_some_and(|st| st.finder.is_some())
+                        && matches!(
+                            action,
+                            Action::Options(OptionCommand::Find | OptionCommand::Search)
+                        )));
+            if allowed && (!ev.is_held || action.repeatable()) {
+                if matches!(action, Action::Settings) {
+                    w.activate_window();
+                } else {
+                    s.action(action, w, cx);
+                }
+            }
+            cx.stop_propagation();
+            w.prevent_default();
             return;
         }
         if s.settings
@@ -368,20 +400,8 @@ impl SettingsWindow {
             match ks.key.as_str() {
                 "escape" => s.finish_mapping(false, cx),
                 "enter" if draft.input.focus_handle(cx).is_focused(w) => s.finish_mapping(true, cx),
-                "w" if modifiers.platform => s.action(Action::Settings, w, cx),
                 _ => return, // Leave text editing and IME input to the draft's field.
             }
-            cx.stop_propagation();
-            w.prevent_default();
-            return;
-        }
-        if modifiers.platform
-            && ks.key == "f"
-            && s.settings.as_ref().is_some_and(|state| {
-                modifiers.shift || (state.page != Page::Shortcuts && state.font.is_none())
-            })
-        {
-            s.open_finder(w, cx);
             cx.stop_propagation();
             w.prevent_default();
             return;
@@ -665,16 +685,7 @@ impl Workspace {
         let Some(settings) = self.settings.as_mut() else {
             return;
         };
-        if ks.modifiers.platform && ks.key == "w" {
-            self.action(Action::Settings, w, cx);
-            return;
-        }
         if settings.page == Page::Shortcuts && !settings.keys.mapping_page {
-            if ks.modifiers.platform && ks.key == "f" {
-                settings.keys.searching = true;
-                cx.notify();
-                return;
-            }
             if settings.keys.searching {
                 match ks.key.as_str() {
                     "escape" => {
@@ -1076,15 +1087,7 @@ impl Workspace {
                     self.setting_target("appearance", d)
                 })
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    if s.prefs.ui_appearance == choice {
-                        return;
-                    }
-                    s.commit_settings_field(cx);
-                    s.prefs.ui_appearance = choice;
-                    s.prefs.install_ui_appearance(cx);
-                    s.save(cx, None);
-                    cx.refresh_windows();
-                    cx.notify();
+                    s.set_interface(choice, cx);
                 })),
             );
         }
@@ -1104,17 +1107,7 @@ impl Workspace {
                         self.setting_target("language", d)
                     })
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        if s.prefs.language == lang {
-                            return;
-                        }
-                        s.commit_settings_field(cx);
-                        s.prefs.language = lang;
-                        lang.activate();
-                        s.save(cx, None);
-                        w.set_window_title(tr("OreoTerm 设置"));
-                        super::menu::update_menu(&s.prefs, cx);
-                        cx.refresh_windows();
-                        cx.notify();
+                        s.set_language(lang, w, cx);
                     })),
             );
         }
@@ -1540,13 +1533,15 @@ impl Workspace {
             Action::Restore,
             cx,
         ));
-        let debug = row(tr("调试模式")).child(caption("⌥⌘I")).child(
-            self.switch("debug-mode", p.debug_mode, Action::DebugMode, cx)
-                .tooltip(super::hint(tf!(
-                    "显示性能指标与实时日志",
-                    "Show performance metrics and live logs"
-                ))),
-        );
+        let debug = row(tr("调试模式"))
+            .child(caption(self.prefs.shortcuts.label("debug_mode")))
+            .child(
+                self.switch("debug-mode", p.debug_mode, Action::DebugMode, cx)
+                    .tooltip(super::hint(tf!(
+                        "显示性能指标与实时日志",
+                        "Show performance metrics and live logs"
+                    ))),
+            );
         sections()
             .child(section().child(panes).child(rule()).child(sidebar))
             .child(section().child(restore)
@@ -1793,8 +1788,10 @@ impl Workspace {
             let title = tf!("搜索所有设置", "Search all settings");
             navigation = navigation.child(
                 button_base(div().id("settings-search"), title.clone())
-                    .aria_keyshortcuts("⌘⇧F")
-                    .tooltip(super::hint(format!("{title}  ⌘⇧F")))
+                    .aria_keyshortcuts(self.prefs.shortcuts.label("settings_search"))
+                    .tooltip(super::hint(
+                        self.prefs.shortcuts.hint("settings_search", &title),
+                    ))
                     .rounded(px(7.))
                     .size(px(32.))
                     .flex()

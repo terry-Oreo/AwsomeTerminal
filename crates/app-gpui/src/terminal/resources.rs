@@ -614,7 +614,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_resource_values(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_resource_values(&mut self, cx: &mut Context<Self>) {
         self.prefs.status.expanded = !self.prefs.status.expanded;
         self.monitor.details = false;
         self.save(cx, None);

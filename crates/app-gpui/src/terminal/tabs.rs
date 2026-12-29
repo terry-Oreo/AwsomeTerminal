@@ -357,6 +357,27 @@ impl Workspace {
         identify_titles(tabs, !self.show_files)
     }
 
+    pub(super) fn reorder_tab(
+        &mut self,
+        from: usize,
+        to: usize,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_files {
+            reorder(&mut self.files, &mut self.file_index, from, to);
+        } else {
+            reorder(&mut self.tabs, &mut self.active, from, to);
+        }
+        self.tab_scroll
+            .scroll_to_item(self.visible_tab_selection().0);
+        self.global_search = None;
+        self.tool = None;
+        self.hits.clear();
+        self.checkpoint(w);
+        cx.notify();
+    }
+
     pub(super) fn open_tab_menu(
         &mut self,
         i: usize,
@@ -965,17 +986,7 @@ impl Workspace {
                     let Some(from) = (0..count).find(|&j| s.tab_id(j) == Some(drag.tab)) else {
                         return;
                     };
-                    if s.show_files {
-                        reorder(&mut s.files, &mut s.file_index, from, i);
-                    } else {
-                        reorder(&mut s.tabs, &mut s.active, from, i);
-                    }
-                    s.tab_scroll.scroll_to_item(s.visible_tab_selection().0);
-                    s.global_search = None;
-                    s.tool = None;
-                    s.hits.clear();
-                    s.checkpoint(w);
-                    cx.notify();
+                    s.reorder_tab(from, i, w, cx);
                 }));
             strip = strip.child(tab);
         }

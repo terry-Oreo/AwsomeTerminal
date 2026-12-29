@@ -29,7 +29,7 @@ pub(super) struct Editor {
     pub warning: Option<String>,
     pub query: String,
     pub searching: bool,
-    changed_only: bool,
+    pub(super) changed_only: bool,
     pub mapping_page: bool,
     pub draft: Option<mappings::Draft>,
 }
@@ -69,9 +69,11 @@ impl Editor {
         }
         let q = self.query.trim().to_lowercase();
         q.is_empty()
-            || tr(name).to_lowercase().contains(&q)
-            || tr(group).to_lowercase().contains(&q)
-            || key.is_some_and(|k| k.label().to_lowercase().contains(&q))
+            || [name, group].iter().any(|s| {
+                s.to_lowercase().contains(&q)
+                    || crate::i18n::english_label(s).to_lowercase().contains(&q)
+            })
+            || key.is_some_and(|k| k.label().to_lowercase().contains(&q) || k.matches_query(&q))
     }
 }
 
@@ -202,7 +204,7 @@ impl Workspace {
                     .role(gpui::Role::SearchInput)
                     .aria_label(tf!("搜索操作或快捷键", "Search actions or shortcuts"))
                     .aria_value(editor.query.clone())
-                    .aria_keyshortcuts("⌘F")
+                    .aria_keyshortcuts(self.prefs.shortcuts.label("settings_find"))
                     .tab_index(0)
                     .focus_visible(|d| d.border_color(theme::accent_cyan()))
                     .flex_1()

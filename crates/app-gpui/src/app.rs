@@ -403,7 +403,10 @@ impl MySftpApp {
     }
 
     pub fn has_overlay(&self) -> bool {
-        self.bookmarks_open || self.modal.is_some() || self.more_selection.is_some()
+        self.bookmarks_open
+            || self.modal.is_some()
+            || self.more_selection.is_some()
+            || self.context_menu.is_some()
     }
 
     pub fn tab_title(&self) -> String {
@@ -1604,12 +1607,17 @@ impl Render for MySftpApp {
                     cx.stop_propagation();
                     return;
                 }
-                if e.keystroke.key == "escape" && !s.has_overlay() {
-                    if s.context_menu.take().is_some() {
-                        cx.stop_propagation();
+                // Keep the selection behind a context menu stable until dismissal.
+                if s.context_menu.is_some() {
+                    if e.keystroke.key == "escape" {
+                        s.context_menu = None;
                         cx.notify();
-                        return;
                     }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if e.keystroke.key == "escape" && !s.has_overlay() {
                     let path = s.path_input.focus_handle(cx).is_focused(window);
                     let address = s.quick_connect_input.focus_handle(cx).is_focused(window);
                     if path || address {
