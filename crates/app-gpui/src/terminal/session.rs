@@ -239,31 +239,29 @@ impl Session {
         });
         std::thread::spawn(move || {
             let mut parser: Processor = Processor::new();
-            let Ok(data) = host::read_replay(&mut stream) else {
+            // Reuse one buffer and parser across the replay/live boundary, even
+            // when it splits a UTF-8 character or a terminal escape sequence.
+            let mut buf = [0; host::CHUNK];
+            let mut advance = |bytes: &[u8]| {
+                advance_and_track_scroll(
+                    &mut parser,
+                    &mut grid.lock(),
+                    bytes,
+                    &scroll_counter,
+                    &listener,
+                );
+            };
+            if host::read_replay(&mut stream, &mut buf, &mut advance).is_err() {
                 let _ = send.send((Event::Exit, None));
                 return;
-            };
-            advance_and_track_scroll(
-                &mut parser,
-                &mut grid.lock(),
-                &data,
-                &scroll_counter,
-                &listener,
-            );
+            }
             replaying.store(false, Ordering::Relaxed);
             let _ = send.send((Event::Wakeup, None));
-            let mut buf = [0; 32768];
             while let Ok(n) = stream.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                advance_and_track_scroll(
-                    &mut parser,
-                    &mut *grid.lock(),
-                    &buf[..n],
-                    &scroll_counter,
-                    &listener,
-                );
+                advance(&buf[..n]);
                 if send.send((Event::Wakeup, None)).is_err() {
                     break;
                 }
@@ -567,6 +565,33 @@ mod tests {
             );
             assert_eq!(shell.records.commands, ["ls"]);
         }
+    }
+
+    #[test]
+    fn replay_keeps_partial_utf8_and_only_replies_to_live_queries() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (session, mut events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
+        let mut bytes = vec![0; host::CHUNK - 1];
+        bytes.extend_from_slice("界\x1b[6n\r\n\x1b[".as_bytes());
+        peer.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
+        peer.write_all(&bytes).unwrap();
+        peer.write_all(b"6n").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut replies = Vec::new();
+        let mut live = false;
+        while let Some((event, _)) = events.blocking_recv() {
+            match event {
+                Event::Wakeup => live = true,
+                Event::PtyWrite(reply) => {
+                    assert!(live);
+                    replies.push(reply);
+                }
+                Event::Exit => break,
+                _ => {}
+            }
+        }
+        assert_eq!(replies, ["\x1b[2;1R"]);
+        assert_eq!(session.term.lock().grid()[Line(0)][Column(0)].c, '界');
     }
 
     #[test]

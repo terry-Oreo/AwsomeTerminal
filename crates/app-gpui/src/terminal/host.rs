@@ -39,6 +39,7 @@ pub const DEFAULT_SIZE: WindowSize = WindowSize {
     cell_height: 21,
 };
 const REPLAY: usize = 2 * 1024 * 1024;
+pub(super) const CHUNK: usize = 32 * 1024;
 const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(super) fn private_dir() -> io::Result<PathBuf> {
@@ -261,7 +262,7 @@ fn serve_session(
     let mut pending = VecDeque::<u8>::new();
     let mut keep = false;
     let mut detached = Instant::now();
-    let mut buf = [0u8; 32768];
+    let mut buf = [0u8; CHUNK];
     loop {
         let mut fds = [
             watch(listener.as_raw_fd(), libc::POLLIN),
@@ -348,13 +349,8 @@ fn serve_session(
                 let _ = c.write_all(&[0]);
                 continue;
             }
-            let data = history
-                .as_mut()
-                .map(VecDeque::make_contiguous)
-                .unwrap_or_default();
             if c.write_all(&[1])
-                .and_then(|_| c.write_all(&(data.len() as u32).to_be_bytes()))
-                .and_then(|_| c.write_all(data))
+                .and_then(|_| write_replay(&mut c, history.as_ref()))
                 .is_ok()
             {
                 client = Some(c);
@@ -394,17 +390,82 @@ fn serve_session(
     Ok(())
 }
 
-pub fn read_replay(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+// Keep the wire format compatible with already running PTY hosts. A wrapped
+// ring is already in chronological order across its two slices.
+fn write_replay(stream: &mut impl Write, history: Option<&VecDeque<u8>>) -> io::Result<()> {
+    let (head, tail) = history.map(VecDeque::as_slices).unwrap_or_default();
+    stream.write_all(&((head.len() + tail.len()) as u32).to_be_bytes())?;
+    stream.write_all(head)?;
+    stream.write_all(tail)
+}
+
+pub(super) fn read_replay(
+    stream: &mut impl Read,
+    buf: &mut [u8; CHUNK],
+    mut consume: impl FnMut(&[u8]),
+) -> io::Result<()> {
     let mut len = [0; 4];
     stream.read_exact(&mut len)?;
-    let mut data = vec![0; (u32::from_be_bytes(len) as usize).min(REPLAY)];
-    stream.read_exact(&mut data)?;
-    Ok(data)
+    let mut remaining = u32::from_be_bytes(len) as usize;
+    if remaining > REPLAY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized PTY replay",
+        ));
+    }
+    while remaining != 0 {
+        let n = remaining.min(buf.len());
+        // Do not consume live data: only replay suppresses PTY replies.
+        stream.read_exact(&mut buf[..n])?;
+        consume(&buf[..n]);
+        remaining -= n;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_streams_the_wrapped_ring_and_stops_before_live_data() {
+        let mut history = VecDeque::from(vec![1; REPLAY]);
+        history.drain(..CHUNK + 3);
+        history.extend(std::iter::repeat_n(2, CHUNK + 3));
+        assert!(!history.as_slices().1.is_empty());
+        let mut wire = Vec::new();
+        write_replay(&mut wire, Some(&history)).unwrap();
+        wire.extend_from_slice(b"live");
+        let mut input = wire.as_slice();
+        let mut count = 0;
+        let mut buf = [0; CHUNK];
+        read_replay(&mut input, &mut buf, |chunk| {
+            assert_eq!(chunk.len(), CHUNK);
+            for &byte in chunk {
+                assert_eq!(history[count], byte);
+                count += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(count, REPLAY);
+        assert_eq!(input, b"live");
+        let mut empty = Vec::new();
+        write_replay(&mut empty, None).unwrap();
+        assert_eq!(empty, [0; 4]);
+        read_replay(&mut empty.as_slice(), &mut buf, |_| panic!()).unwrap();
+    }
+
+    #[test]
+    fn rejects_truncated_or_oversized_history() {
+        let mut buf = [0; CHUNK];
+        for bytes in [&[0, 0][..], &[0, 0, 0, 2, 42]] {
+            let err = read_replay(&mut &bytes[..], &mut buf, |_| panic!()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+        let len = (REPLAY as u32 + 1).to_be_bytes();
+        let err = read_replay(&mut len.as_slice(), &mut buf, |_| panic!()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn client_messages_decode_and_reject_truncated_frames() {
