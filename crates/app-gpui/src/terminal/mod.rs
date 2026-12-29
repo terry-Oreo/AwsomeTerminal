@@ -27,6 +27,7 @@ mod hotkey;
 mod input;
 mod line_edit;
 mod menu;
+mod navigation;
 mod paint;
 mod resources;
 mod session;
@@ -169,6 +170,7 @@ pub struct Workspace {
     terminal_error: Option<String>,
     copied: Option<gpui::Task<()>>,
     sliding: bool,
+    navigation: navigation::Navigation,
     divider: Option<Divider>,
     maximized: bool,
     blink: blink::Blink,
@@ -311,6 +313,7 @@ impl Workspace {
             terminal_error: None,
             copied: None,
             sliding: false,
+            navigation: Default::default(),
             divider: None,
             maximized: false,
             blink: blink::Blink::default(),
@@ -1709,6 +1712,7 @@ impl Render for Workspace {
                 .text_color(theme::text_primary())
                 .capture_key_down(cx.listener(Self::key))
                 .on_mouse_move(cx.listener(|s, e: &gpui::MouseMoveEvent, _, cx| {
+                    s.move_navigation(e, cx);
                     if let Some(divider) = &s.divider {
                         if e.pressed_button == Some(MouseButton::Left) {
                             s.tabs[s.active].layout.resize(divider, e.position);
@@ -1720,11 +1724,16 @@ impl Render for Workspace {
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|s, _, w, _| {
+                    cx.listener(|s, _, w, cx| {
+                        s.end_navigation(cx);
                         if s.divider.take().is_some() {
                             s.checkpoint(w);
                         }
                     }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| s.end_navigation(cx)),
                 )
                 .child(self.toolbar(window, cx));
         let mut body = div().flex().flex_1().min_h_0().overflow_hidden();
@@ -2037,7 +2046,7 @@ impl Workspace {
                         )
                         .size_full(),
                     );
-                panes = panes.child(pane);
+                panes = panes.child(pane.children(self.history_controls(&tab.panes[i], b, cx)));
             }
             // The divider sits on terminal content, which may have the opposite
             // appearance from the rest of the window.

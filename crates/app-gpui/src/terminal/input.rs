@@ -718,7 +718,7 @@ impl Workspace {
     }
 
     pub(super) fn drag(&mut self, i: usize, e: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.sliding || self.divider.is_some() {
+        if self.sliding || self.divider.is_some() || self.navigating() {
             return;
         }
         if e.modifiers.platform && e.pressed_button.is_none() {

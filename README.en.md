@@ -126,6 +126,8 @@ Only the focused terminal pane is sampled every three seconds. When you switch t
 
 In SSH, ⌘ click a path to query its type in a new Files tab. A directory opens directly. A file is selected in its parent folder. If ⌘⇧O cannot determine the working directory, the file browser explains the fallback and shows the actual path.
 
+Each pane has its own scrollbar. Hover over the right edge to preview line density, click to jump or drag the highlighted viewport. The preview uses retained lines only and shows no text. Narrow panes keep just the scrollbar. Alternate screens hide both controls. Click ↓ to resume following output.
+
 Drag to select, double-click to select a word, or triple-click to select a line. Hold Shift while selecting/scrolling to override mouse reporting in Vim/tmux. Drag local files onto a local pane to insert shell-quoted paths, or onto an SSH pane to upload to the remote working directory. Inferred SSH sessions or an unknown directory require confirmation. Dropping onto the file browser uses its displayed directory.
 
 Local `zsh`, `bash` and `fish` shells emit OSC markers for the current directory, command history, exit status and SSH host detection. When a command runs for at least five seconds, OreoTerm sends a completion notification only if all its windows have lost focus. Launch `OreoTerm.app` and allow notifications in macOS. The notification shows the tab and pane numbers, duration and exit status, omitting the command text. Click the notification or **Show** to return to the original pane, even if you moved its tab to another window. Closed sessions are ignored.
