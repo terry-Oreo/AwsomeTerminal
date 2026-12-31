@@ -179,20 +179,23 @@ fn snapshot(pane: &Pane, lines: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::{layout::Layout, session::Session};
+    #[cfg(unix)]
     use crate::terminal::{
-        layout::Layout,
         mcp::{SOCKET, exchange},
         restore::Remote,
-        session::Session,
     };
-    use alacritty_terminal::{event::Event, tty};
+    use alacritty_terminal::event::Event;
+    #[cfg(unix)]
+    use alacritty_terminal::tty;
+    use std::{fs, io::Write, thread, time::Duration};
+    #[cfg(unix)]
     use std::{
-        fs,
-        io::{Read, Write},
+        io::Read,
         os::unix::net::{UnixListener, UnixStream},
-        thread,
-        time::Duration,
     };
+    #[cfg(windows)]
+    use uds_windows::UnixStream;
 
     fn pane(id: usize, session: Session) -> Pane {
         Pane {
@@ -249,7 +252,10 @@ mod tests {
             .env("OREOTERM_TEST_URL", endpoint.url())
             .env("OREOTERM_TEST_TOKEN", endpoint.token())
             .arg("scripts/test-mcp-sdk.cjs")
-            .arg(root.join("target/debug/app-gpui"))
+            .arg(root.join(format!(
+                "target/debug/app-gpui{}",
+                std::env::consts::EXE_SUFFIX
+            )))
             .spawn()
             .unwrap();
         let status = loop {
@@ -268,6 +274,7 @@ mod tests {
         assert!(status.success());
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_pty_and_ssh_grants_over_private_socket() {
         let dir = host::private_dir()

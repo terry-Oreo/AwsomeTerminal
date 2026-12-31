@@ -79,6 +79,18 @@ mod tests {
     }
 
     #[test]
+    fn windows_paths_round_trip_in_client_configs() {
+        let path = r"C:\Program Files\OreoTerm\OreoTerm.exe";
+        let toml = Config::Toml.stdio(path).parse::<toml::Table>().unwrap();
+        assert_eq!(
+            toml["mcp_servers"]["oreoterm"]["command"].as_str(),
+            Some(path)
+        );
+        let json: serde_json::Value = serde_json::from_str(&Config::Json.stdio(path)).unwrap();
+        assert_eq!(json["mcpServers"]["oreoterm"]["command"], path);
+    }
+
+    #[test]
     fn command_and_arguments_remain_separate() {
         let path = "/Applications/My Terminal/OreoTerm.app/Contents/MacOS/OreoTerm";
         for (config, key) in [(Config::Json, "mcpServers"), (Config::VsCode, "servers")] {

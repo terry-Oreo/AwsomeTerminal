@@ -106,16 +106,27 @@ impl Client {
                 .unwrap_or_else(|| self.path(&home)),
             Self::Antigravity => self.path(&home),
         };
-        let cli = [
+        #[cfg(not(windows))]
+        let dirs = [
             home.join(".local/bin"),
             home.join(".cargo/bin"),
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
         ]
-        .into_iter()
-        .map(|d| d.join(self.name()))
-        .find(|p| p.is_file())
-        .ok_or_else(fallback)?;
+        .into_iter();
+        #[cfg(windows)]
+        let dirs = [home.join(".local/bin"), home.join(".cargo/bin")]
+            .into_iter()
+            .chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .collect::<Vec<_>>(),
+            );
+        // Only use absolute native binaries. Do not pass a user path to cmd.exe.
+        let cli = dirs
+            .filter(|dir| dir.is_absolute())
+            .map(|d| d.join(format!("{}{}", self.name(), std::env::consts::EXE_SUFFIX)))
+            .find(|p| p.is_file())
+            .ok_or_else(fallback)?;
         self.plan(
             cli,
             target,
@@ -174,14 +185,29 @@ impl Plan {
         let codex = home.join(".codex");
         fs::create_dir_all(&codex).map_err(|_| fallback())?;
         let capture = tempfile::tempfile().map_err(|_| fallback())?;
-        let mut child = Command::new(&self.cli)
-            .args(args)
+        let mut cmd = Command::new(&self.cli);
+        cmd.args(args)
             .current_dir(home)
             .env_clear()
             .env("HOME", home)
             .env("CODEX_HOME", codex)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+            .env("XDG_CONFIG_HOME", home.join(".config"));
+        #[cfg(not(windows))]
+        cmd.env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(fallback)?);
+            cmd.creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .env("SystemRoot", &system)
+                .env("PATH", system.join("System32"))
+                .env("USERPROFILE", home)
+                .env("APPDATA", home.join("AppData/Roaming"))
+                .env("LOCALAPPDATA", home.join("AppData/Local"))
+                .env("TEMP", home)
+                .env("TMP", home);
+        }
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(capture.try_clone().map_err(|_| fallback())?)
             .stderr(capture.try_clone().map_err(|_| fallback())?)

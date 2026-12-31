@@ -13,12 +13,15 @@ use status::Activity;
 use super::host;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::{
     io::{self, BufRead, Read, Write},
     net::Shutdown,
-    os::unix::net::UnixStream,
     time::Duration,
 };
+#[cfg(windows)]
+use uds_windows::UnixStream;
 use uuid::Uuid;
 
 const MAX_REQUEST: u64 = 256 * 1024;
