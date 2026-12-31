@@ -112,13 +112,17 @@ fn serve_session(
     let mut keep = false;
     let started = Instant::now();
     let mut detached = started;
+    let mut drain_until: Option<Instant> = None;
     let mut buf = [0u8; CHUNK];
     // No source outlives its PTY. Always unregister before returning.
     unsafe { pty.register(&poller, Event::readable(0), PollMode::Oneshot)? };
     let result = (|| -> io::Result<()> {
         loop {
             events.clear();
-            let timeout = (client.is_none() || broker.is_some()).then_some(Duration::from_secs(1));
+            let timeout = match drain_until {
+                Some(end) => Some(end.saturating_duration_since(Instant::now())),
+                None => (client.is_none() || broker.is_some()).then_some(Duration::from_secs(1)),
+            };
             poller.wait(&mut events, timeout)?;
             if client.is_none()
                 && detached.elapsed() > if keep { IDLE } else { Duration::from_secs(10) }
@@ -227,7 +231,12 @@ fn serve_session(
                     }
                 }
             }
-            if pty.next_child_event().is_some() {
+            // ConPTY renders asynchronously. The process exit event can arrive
+            // before the final screen update, especially for short SSH commands.
+            if drain_until.is_none() && pty.next_child_event().is_some() {
+                drain_until = Some(Instant::now() + Duration::from_millis(200));
+            }
+            if drain_until.is_some_and(|end| Instant::now() >= end) {
                 return Ok(());
             }
             let interest = if pending.is_empty() {
