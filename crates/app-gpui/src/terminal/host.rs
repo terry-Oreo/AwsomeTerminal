@@ -84,7 +84,44 @@ pub(super) fn private_dir() -> io::Result<PathBuf> {
             "Invalid IPC directory",
         ));
     }
-    Ok(dir)
+    Ok(short_socket_dir(dir))
+}
+
+#[cfg(windows)]
+fn short_socket_dir(dir: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    // Winsock limits sun_path to 107 bytes plus NUL. Reserve the separator,
+    // 32-byte PTY ID and ".ask". Use the same private directory's 8.3 alias
+    // on long profiles, never a shared temp directory.
+    if dir.to_str().is_some_and(|s| s.len() + 1 + 32 + 4 <= 107) {
+        return dir;
+    }
+    let source: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut short = [0u16; 108];
+    // Both buffers live throughout the call. A larger return value indicates
+    // the required size when there is no usable alias.
+    let len = unsafe { GetShortPathNameW(source.as_ptr(), short.as_mut_ptr(), short.len() as u32) }
+        as usize;
+    if len > 0 && len < short.len() {
+        let alias = PathBuf::from(std::ffi::OsString::from_wide(&short[..len]));
+        if alias.as_os_str().len() < dir.as_os_str().len() {
+            return alias;
+        }
+    }
+    dir
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn short_paths_preserve_the_private_socket_directory() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    assert_eq!(short_socket_dir(dir.path().to_owned()), dir.path());
+    let long = dir.path().join("测试目录".repeat(8));
+    fs::create_dir(&long).unwrap();
+    let alias = short_socket_dir(long.clone());
+    assert_eq!(alias.canonicalize().unwrap(), long.canonicalize().unwrap());
 }
 
 #[cfg(unix)]
