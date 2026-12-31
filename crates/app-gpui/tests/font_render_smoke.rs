@@ -1,13 +1,15 @@
 use gpui::{Font, FontRun, RenderGlyphParams, px};
 
 fn main() {
-    let platform = gpui_platform::current_platform(true);
+    // Windows uses NoopTextSystem in headless mode. Initialize DirectWrite
+    // without opening an application window.
+    let platform = gpui_platform::current_platform(!cfg!(windows));
     let ts = platform.text_system();
 
     let font_names = ts.all_font_names();
     assert!(
         !font_names.is_empty(),
-        "expected AppleTextSystem font list to be non-empty (got NoopTextSystem?)"
+        "expected the native text system to enumerate fonts"
     );
 
     let font_id = ts.font_id(&Font::default()).expect("resolve .SystemUIFont");
