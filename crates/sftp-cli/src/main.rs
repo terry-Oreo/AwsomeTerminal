@@ -1401,12 +1401,5 @@ fn tempfile_dir() -> Result<PathBuf> {
 }
 
 fn default_credential_store() -> Box<dyn CredentialStore> {
-    #[cfg(target_os = "macos")]
-    {
-        Box::new(core_store::MacOsKeychainStore::default())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Box::new(core_store::MemoryCredentialStore::default())
-    }
+    Box::new(core_store::NativeCredentialStore::default())
 }

@@ -8,3 +8,13 @@ pub use keychain::{CredentialStore, MemoryCredentialStore, s3_account_key, sftp_
 
 #[cfg(target_os = "macos")]
 pub use keychain::MacOsKeychainStore;
+
+#[cfg(windows)]
+mod windows_credentials;
+
+#[cfg(target_os = "macos")]
+pub use keychain::MacOsKeychainStore as NativeCredentialStore;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub use keychain::MemoryCredentialStore as NativeCredentialStore;
+#[cfg(windows)]
+pub use windows_credentials::WindowsCredentialStore as NativeCredentialStore;
