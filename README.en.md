@@ -39,18 +39,18 @@ Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS setting
 - **Text & Cursor** includes font search, a monospace filter, non-ASCII font selection, font size, scrollback (1,000–200,000 lines), cursor style and blinking.
 - **Panes & Sessions** controls the main terminal's split layout and session restoration.
 - **Status Bar** controls the visible fields, resource metrics, charts and bar height.
-- **MCP** lets you [give local clients access to all terminals and app commands](#share-terminals-over-mcp).
+- **MCP** lets you [share all or selected tabs with local clients](#share-terminals-over-mcp).
 - **Shortcuts** lets you customize 290 actions and the global shortcut, or map a key combination to text or a key sequence.
 
 ### Tab profiles and colors
 
 In **Settings → Appearance**, select a **Tab profile** and a built-in scheme. Tabs using the same profile share edits. Check the tab count and defaults before editing. **Copy for This Tab** pins an independent copy without automatic matching rules. Choose a replacement before deleting a profile. You can undo the deletion immediately.
 
-New installations use **Starlit Night** for local tabs and **Deep Sea** for SSH connections. **Warm Night** offers a larger 19 pt font. Upgrades replace legacy preset names with their scheme names and preserve saved profiles and custom names.
+New installations use **Graphite** for local tabs and **Deep Sea** for SSH connections. **Warm Night** offers a larger 19 pt font. Upgrades replace legacy preset names with their scheme names and preserve saved profiles and custom names.
 
 - **New tabs**　Choose separate defaults for **New local tabs** and **New SSH connections**. Pressing ⌘T from an SSH session opens a local tab using the local rules. Splits keep the current tab’s profile. Restored tabs keep their saved profiles.
 - **Automatic matching**　Expand **Profile name and matching** to enter hosts such as `prod-*, *.internal` or directories such as `~/work, /srv/app`. Use an exact hostname or a pattern with `*`. OreoTerm checks hosts first, then paths including subdirectories. The first match in each pass wins. Leaving a matching directory restores the prior profile. Pin your choice to suspend matching and unpin it to evaluate rules again.
-- **Built-in schemes**　Dark schemes include Obsidian, Deep Sea, Warm Night, Starlit Night, Pine Moon, Wisteria Rain and Desert Dusk. Light schemes include Paper, Bamboo Dew, Apricot Linen, Cherry Mist and Alpine Snow.
+- **Built-in schemes**　Dark schemes include Graphite, Obsidian, Deep Sea, Warm Night, Starlit Night, Pine Moon, Wisteria Rain and Desert Dusk. Light schemes include Paper, Bamboo Dew, Apricot Linen, Cherry Mist and Alpine Snow.
 
 In **Settings → Colors**, click a swatch, enter `#RRGGBB` or drag the RGB sliders, then confirm the change. You can reset one color or choose **Reset Group** and confirm.
 
@@ -60,11 +60,11 @@ In **Settings → Colors**, click a swatch, enter `#RRGGBB` or drag the RGB slid
 | Terminal (9 colors) | Background, text, link underline, and separate background and text colors for the cursor, copy-mode cursor and selection |
 | ANSI (16 colors) | Eight standard and eight bright colors, with an option to use bright colors for bold text |
 
-Each profile saves edits separately for each scheme. Switching back to a scheme restores your edits. Interface colors are saved independently for **Light**, **Dark** and **Match terminal**. New installations follow macOS by default, so edits apply to the current light or dark appearance.
+Each profile saves edits separately for each scheme. Switching back to a scheme restores your edits. Interface colors are saved independently for **Light**, **Dark** and **Match terminal**. New installations use **Match terminal**. To try the new look on an existing profile, choose **Graphite** and **Match terminal** in **Settings → Appearance**.
 
 **Colors → ANSI** shows ratios against the opaque base and flags values below 4.5 to 1. **Enhance text contrast** adjusts displayed text and ANSI foregrounds on the default background. Saved color values stay intact.
 
-The default font is Hack Nerd Font Mono at 12 pt with a blinking block cursor. If the font is missing, OreoTerm uses an available monospace font. **Background transparency** ranges from 0% (opaque) to 100% (clear) and defaults to 5%. Text, the cursor and explicit ANSI background colors retain their opacity by default. You can also adjust the strength of macOS background blur. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
+New local and SSH profiles default to Hack Nerd Font Mono at 14 pt with a blinking block cursor. If the font is missing, OreoTerm uses an available monospace font. **Background transparency** ranges from 0% (opaque) to 100% (clear) and defaults to 0%. Text, the cursor and explicit ANSI background colors retain their opacity by default. You can also adjust the strength of macOS background blur. Settings are stored in `~/Library/Application Support/MySftp/terminal.json`.
 
 ### Customize shortcuts
 
@@ -114,11 +114,11 @@ Mappings apply only to terminal input. Save up to 128 mappings with up to 1,024 
 | ⌘J | Show or hide transfer progress on either page |
 | ⌘L | Edit the connection address or current folder on the File Transfer page |
 
-**Terminal and file tabs** support inline renaming. Click the window title for tab actions. With two or more tabs, the tabs replace the title in the toolbar. Shell tabs show the working directory. Matching folder names and connections to the same host include a distinguishing path suffix. Account and port details distinguish similar connections. Choose **Window → Show All Tabs** to filter panes, accounts, directories and profiles across windows. Move with ↑↓ and press Return to switch or Esc to restore focus. With three or more tabs, the arrow next to the tabs also opens the list.
+**Terminal and file tabs** support inline renaming. Click the window title for tab actions. With two or more tabs, the tabs replace the title in the toolbar. Local tabs show the last directory name and SSH tabs prioritize the host. Hover for the full path. Matching folder names and connections to the same host include a distinguishing path suffix. Account and port details distinguish similar connections. Choose **Window → Show All Tabs** to filter panes, accounts, directories and profiles across windows. Move with ↑↓ and press Return to switch or Esc to restore focus. With three or more tabs, the arrow next to the tabs also opens the list.
 
- Double-click a title, then press Return or click the checkmark to save. Escape cancels. Clear the name to restore the automatic title. Drag a tab onto another to reorder. The × button closes the entire tab after confirmation if it contains multiple panes. ⌘W closes just the active pane. Active jobs and SSH sessions prompt before closing. Use **Settings → Panes & Sessions** to choose whether to prompt for an unknown job state. Right-click and choose **Move to New Window** to move the live session or file connection. The same MCP switch applies in the new window.
+ Double-click a title, then press Return or click the checkmark to save. Escape cancels. Clear the name to restore the automatic title. Drag a tab onto another to reorder. The × button closes the entire tab after confirmation if it contains multiple panes. ⌘W closes just the active pane. Active jobs and SSH sessions prompt before closing. Use **Settings → Panes & Sessions** to choose whether to prompt for an unknown job state. Right-click and choose **Move to New Window** to move the live session or file connection. Moving or reordering a tab retains its MCP grants.
 
-The **SSH sidebar** starts collapsed. Click the sidebar icon at the upper left to open it. Move it to the right in Settings → Panes & Sessions. Both pages share SFTP bookmarks and `~/.ssh/config` aliases. Double-click a host to open an SSH tab on the terminal page or an SFTP tab on the file transfer page. Select a host to use the SSH, SFTP or tmux buttons at the bottom. Choose Manage to edit bookmarks. System OpenSSH may prompt for separate authentication.
+The **SSH sidebar** starts collapsed. Click the sidebar icon at the upper left to open it. Move it to the right in Settings → Panes & Sessions. Both pages share SSH and SFTP bookmarks under **Sessions** and `~/.ssh/config` aliases. Double-click a host to open an SSH tab on the terminal page or an SFTP tab on the file transfer page. Select a host to use the SSH, SFTP or tmux buttons at the bottom. Choose Manage to edit bookmarks. System OpenSSH may prompt for separate authentication.
 
 **Remember SSH passwords**　Enter an optional password when creating or editing an SSH / SFTP bookmark to store it in macOS Keychain or Windows Credential Manager. Leave the field blank to keep it or choose **Forget on save** to remove it. Only the bookmarked destination account can use this password. Verify the host fingerprint on first use. Jump hosts, key passphrases, interactive challenges and manually typed `ssh` commands still require separate authentication.
 
@@ -164,7 +164,12 @@ See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plu
 
 ## Share terminals over MCP
 
-In **Settings → MCP**, turn on **Terminal sharing**. The switch defaults to off and persists in `terminal.json` as `mcp_enabled`. It applies to all windows, including new and restored local and SSH panes. No per-tab setup is required. Turning it off stops tool access over both stdio and HTTP.
+Click **MCP** at the bottom right of Terminal or Files, choose a scope and turn on sharing. Expand a tab in the list to check its panes and grants. **Settings → MCP** still contains the sharing switch and client setup. Sharing starts off. Both the switch and scope persist across restarts. Turning it off stops tool access over stdio and HTTP.
+
+- **All tabs** retains the global behavior of 0.2.0. Clients can read and write existing, new and restored terminals across windows and invoke application commands.
+- **Selected tabs** grants access to the live panes of each checked tab. An empty selection exposes no sessions. Grant access again after adding a split, restarting a shell or switching to a detected SSH target. Reconnecting to the same live session can retain its grant. The only app commands available are scrolling actions on an authorized active pane.
+
+Tab selection limits the OreoTerm tools available to the client. It can still execute shell commands with the permissions of the account in a shared terminal.
 
 **Only enable this if you trust local programs.** Programs running as your system user can access MCP through a private socket. Local clients with the Bearer token can also use HTTP. They can read earlier scrollback, type into local and remote terminals, run shell commands and control the app. Host names and titles can come from terminal output. Verify the target and prompt before sending input.
 
@@ -174,18 +179,18 @@ In **Settings → MCP**, turn on **Terminal sharing**. The switch defaults to of
 | stdio with manual fields | Set the name to `oreoterm`. Use **Copy path** for the executable and enter `--mcp` as a separate argument. Keep the `.exe` extension on Windows. |
 | Streamable HTTP | Choose **HTTP**, then copy the URL and token. Use the Bearer Token field or the `Authorization: Bearer <token>` header. The server listens only on `127.0.0.1`. Copy the new port and token each time you re-enable MCP or restart the app. |
 
-Reload the client. In **Setup guide → Verify connection**, ask the client to call `list_sessions`. A new successful request over the chosen transport verifies the connection. The status bar shows app-wide activity. **Ready** means no successful tool call yet. **Active** lasts for 30 seconds after a successful call and then changes to **Idle**. Click the indicator to reopen MCP settings.
+Reload the client. In **Setup guide → Verify connection**, ask the client to call `list_sessions`. A new successful request over the chosen transport verifies the connection. The status bar shows app-wide activity. **Ready** means no successful tool call yet. **Active** lasts for 30 seconds after a successful call and then changes to **Idle**. Click the indicator for details and a link to MCP settings.
 
 | Tool | Usage |
 | --- | --- |
-| `list_sessions` | List all live panes with their `session_id`, window, tab and pane numbers, host hint and `active` flag. |
+| `list_sessions` | List authorized live panes with their `session_id`, window, tab and pane numbers, host hint and `active` flag. |
 | `read_terminal` | Read the active pane or supply a `session_id`. Set `lines` to 1–500 (default 80). Returns the session ID and up to 64 KiB of recent plain text without scrolling. |
 | `send_input` | Send `text` (up to 16 KiB) to the active pane or a specific `session_id`. Set `submit: true` to append Enter. Newlines and control characters act as keystrokes. Success means input was queued. Read the screen again to check the result. |
 | `focus_terminal` | Switch to the window and pane with the specified `session_id`. |
-| `list_commands` | Discover all registered OreoTerm commands by stable `id`, name and group. |
-| `run_command` | Dispatch an app command by `command_id`. Try `tab`, `split_right`, `split_down` or `close` in Terminal, or `files` and `settings`. Commands use the same focus, selection and confirmation rules as shortcuts. A `dispatched` response means the UI received the action. Some actions still need confirmation in the app. |
+| `list_commands` | Discover permitted OreoTerm commands by stable `id`, name and group. |
+| `run_command` | Dispatch an app command by `command_id`. In global mode try `tab`, `split_right`, `split_down` or `close` in Terminal, or `files` and `settings`. Commands use the same focus, selection and confirmation rules as shortcuts. A `dispatched` response means the UI received the action. Some actions still need confirmation in the app. |
 
-The default target is the current terminal pane of the most recently active workspace. If Files is showing or the pane exited, provide an ID or call `focus_terminal` first. Refresh IDs with `list_sessions` after a restart or a switch between local and SSH mode. Only one OreoTerm process can serve MCP at a time.
+The default target is the current terminal pane of the most recently active workspace. If Files is showing, the pane exited or the current pane lacks authorization, provide an ID or call `focus_terminal` first. Refresh IDs with `list_sessions` after a restart or a switch between local and SSH mode. Only one OreoTerm process can serve MCP at a time.
 
 <details>
 <summary>Verify MCP interoperability as a developer</summary>
@@ -202,7 +207,7 @@ cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignor
 
 ## File transfer tabs
 
-Switch between **Terminal** and **Files** at the upper left. New tabs focus the address field. Enter a hostname, SSH alias or URL and press Return. You can also open bookmarks or create one by protocol. Mounted folders and Cryptomator are available below the address field. File actions appear in the toolbar after connecting. Select a downloadable item to reveal the download button. Use **＋** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **Bookmarks** opens a categorized popup for saved **SFTP**, **FTP/FTPS** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Double-click a host or select it and press Return to connect in the current tab, or press Esc to dismiss the popup. In the bookmark editor, Tab and Shift-Tab move between fields, Return saves, and Esc cancels.
+Switch between **Terminal** and **Files** at the upper left. New tabs focus the address field. Enter a hostname, SSH alias or URL and press Return. You can also open bookmarks or create one by protocol. Mounted folders and Cryptomator are available below the address field. The start page shows up to three recent destinations. You can hide or clear the history. Choosing an unsaved entry fills the address field. File actions appear in the toolbar after connecting. Select a downloadable item to reveal the download button. Use **＋** or ⌘T on the file transfer page to open another connection. Each tab keeps its own login prompts, directory, filter and selection. **Bookmarks** opens a categorized popup for saved **Sessions** (SSH and SFTP), **FTP/FTPS** and **S3** connections, **`~/.ssh/config`** aliases, and active mounts, with per-protocol tabs, in-popup create/edit/delete, and one-click saving from SSH aliases. Double-click a host or select it and press Return to connect in the current tab, or press Esc to dismiss the popup. In the bookmark editor, Tab and Shift-Tab move between fields, Return saves, and Esc cancels.
 
 **Quick Connect**　Type to find bookmarks and recent connections. Press ↓ in an empty field to see recent connections. Use ↑↓ to select a row and Esc to dismiss. Return connects a selected bookmark. A Fill row only enters an address. For S3 or older records without protocol information, verify and complete the address first. Forget one history entry or choose Clear History without deleting bookmarks.
 
