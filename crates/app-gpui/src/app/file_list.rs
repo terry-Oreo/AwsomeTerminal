@@ -187,7 +187,29 @@ impl MySftpApp {
             )
     }
 
-    pub(super) fn file_status(&self) -> impl IntoElement + use<> {
+    pub(crate) fn file_status(&self) -> gpui::Div {
+        let bar = div()
+            .h(px(24.))
+            .flex_none()
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .bg(theme::bg_sidebar())
+            .border_t_1()
+            .border_color(theme::border())
+            .text_size(px(12.))
+            .text_color(theme::text_secondary());
+        let Some((_, protocol, _)) = self.connection_info() else {
+            return bar
+                .child(Icon::Server.view(14.))
+                .child(tr(if self.connecting {
+                    "连接中…"
+                } else {
+                    "未连接"
+                }))
+                .child(div().flex_1());
+        };
         let total = self.browser.visible_indices.len();
         let selected = self.browser.selected.len();
         let count = if selected > 0 {
@@ -217,35 +239,24 @@ impl MySftpApp {
         } else {
             count
         };
-        let (_, protocol, _) = self.connection_info().unwrap_or_default();
         let label = if self.connecting {
             tr("连接中…").to_owned()
         } else {
             tf!("{protocol} · 已连接", "{protocol} · Connected")
         };
-        div()
-            .h(px(24.))
-            .flex_none()
-            .px(px(14.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .bg(theme::bg_surface())
-            .text_size(px(12.))
-            .text_color(theme::text_secondary())
-            .child(div().flex_1().min_w_0().truncate().child(summary))
-            .child(
-                theme::dot(true)
-                    .flex_none()
-                    .when(self.connecting, |d| d.bg(theme::accent_amber())),
-            )
-            .child(
-                div()
-                    .id("transfer-connection")
-                    .flex_none()
-                    .tooltip(crate::terminal::hint(self.address.clone()))
-                    .child(label),
-            )
+        bar.child(
+            theme::dot(true)
+                .flex_none()
+                .when(self.connecting, |d| d.bg(theme::accent_amber())),
+        )
+        .child(
+            div()
+                .id("transfer-connection")
+                .flex_none()
+                .tooltip(crate::terminal::hint(self.address.clone()))
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(summary))
     }
 
     pub(super) fn reveal_cursor(&self) {

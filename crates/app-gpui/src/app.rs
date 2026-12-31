@@ -1825,7 +1825,6 @@ impl Render for MySftpApp {
                         ),
                 ),
             )
-            .when(connected, |d| d.child(self.file_status()))
             .when(
                 self.bookmarks_open && !matches!(self.modal, Some(ModalState::SaveBookmark(_))),
                 |el| el.child(self.render_bookmarks(window, cx)),

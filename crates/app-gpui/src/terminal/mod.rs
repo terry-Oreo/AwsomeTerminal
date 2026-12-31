@@ -1808,13 +1808,17 @@ impl Render for Workspace {
                 .child(self.host_list(hosts, window, cx));
         }
         body = if self.show_files {
+            let file = &self.files[self.file_index].file;
+            let footer = file.read(cx).file_status().children(self.mcp_badge(cx));
             body.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .relative()
-                    .child(self.files[self.file_index].file.clone()),
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().relative().child(file.clone()))
+                    .child(footer),
             )
         } else {
             body.child(self.terminal_view(window, cx))
