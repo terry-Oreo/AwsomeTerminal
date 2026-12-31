@@ -1,5 +1,15 @@
 use super::*;
 
+// This category also holds the saved SSH connections used by the terminal.
+// Individual rows and the connection form still identify the wire protocol.
+fn sessions_label() -> &'static str {
+    if crate::i18n::english() {
+        "Sessions"
+    } else {
+        "会话"
+    }
+}
+
 // Keep the original positions so selecting a filtered SSH alias still connects
 // to and bookmarks that exact host, including when names overlap.
 struct Matches {
@@ -12,6 +22,9 @@ struct Matches {
 pub(super) fn profile_matches(p: &SftpProfile, needle: &str) -> bool {
     let contains = |s: &str| s.to_lowercase().contains(needle);
     needle.is_empty()
+        || needle == p.protocol.scheme()
+        || (needle == "ssh" && p.protocol == ProtocolKind::Sftp)
+        || (needle == "ftps" && p.protocol == ProtocolKind::FtpsImplicit)
         || contains(&p.nickname)
         || contains(&p.host)
         || (!p.is_s3() && p.username.as_deref().is_some_and(contains))
@@ -304,15 +317,7 @@ impl MySftpApp {
         } else {
             bm.nickname.clone()
         };
-        let tag = if bm.protocol == ProtocolKind::Ftp {
-            "FTP"
-        } else if bm.protocol.is_ftp() {
-            "FTPS"
-        } else if bm.is_s3() {
-            "S3"
-        } else {
-            "SFTP"
-        };
+        let tag = bm.protocol.scheme().to_ascii_uppercase();
         let active = current_id == Some(bm.id);
         let sub = if bm.is_s3() {
             let s3 = bm.s3_options();
@@ -344,8 +349,8 @@ impl MySftpApp {
             .aria_selected(self.selected_bookmark == Some(target))
             .w_full()
             .px(px(10.))
-            .h(px(46.))
-            .rounded(px(8.))
+            .h(px(42.))
+            .rounded(px(6.))
             .flex_none()
             .relative()
             .cursor_pointer()
@@ -482,7 +487,7 @@ impl MySftpApp {
             .aria_label(format!("{} · {sub}", h.alias))
             .aria_selected(self.selected_bookmark == Some(target))
             .px(px(10.))
-            .h(px(46.))
+            .h(px(42.))
             .flex_none()
             .relative()
             .rounded(px(8.))
@@ -603,7 +608,7 @@ impl MySftpApp {
                     tr("未在 ~/.ssh/config 中发现可用主机别名。").to_owned()
                 }
                 BookmarkCategory::Ftp => tf!("暂无 FTP 或 FTPS 书签", "No FTP or FTPS bookmarks"),
-                BookmarkCategory::Sftp => tf!("暂无 SFTP 书签", "No SFTP bookmarks"),
+                BookmarkCategory::Sftp => tf!("暂无已保存的会话", "No saved sessions"),
                 BookmarkCategory::S3 => tf!("暂无 S3 书签", "No S3 bookmarks"),
                 BookmarkCategory::All => tf!("还没有书签", "No bookmarks yet"),
             };
@@ -647,7 +652,7 @@ impl MySftpApp {
                                 (BookmarkCategory::Sftp, None) => this
                                     .render_protocol_header(
                                         "add-sftp-bm",
-                                        tr("SFTP 书签"),
+                                        sessions_label(),
                                         count,
                                         Icon::Server,
                                         Some(ProtocolKind::Sftp),
@@ -713,7 +718,7 @@ impl MySftpApp {
                             Some(
                                 div()
                                     .w_full()
-                                    .h(px(48.))
+                                    .h(px(44.))
                                     .px(px(10.))
                                     .flex()
                                     .flex_col()
@@ -737,7 +742,7 @@ impl MySftpApp {
             .w(px(640.))
             .max_w(gpui::relative(0.94))
             .h(popup_height)
-            .rounded(px(16.))
+            .rounded(px(11.))
             .bg(theme::bg_base())
             .border_1()
             .border_color(theme::border())
@@ -753,7 +758,7 @@ impl MySftpApp {
                     .gap(px(10.))
                     .pl(px(19.))
                     .pr(px(14.))
-                    .h(px(56.))
+                    .h(px(50.))
                     .flex_none()
                     .child(
                         div()
@@ -814,7 +819,7 @@ impl MySftpApp {
                             (
                                 "bm-cat-sftp",
                                 BookmarkCategory::Sftp,
-                                "SFTP".into(),
+                                sessions_label().into(),
                                 sftp_count,
                             ),
                             ("bm-cat-ftp", BookmarkCategory::Ftp, "FTP".into(), ftp_count),
@@ -1193,6 +1198,27 @@ mod tests {
                 (SshConfig, Some(0))
             ]
         );
+    }
+
+    #[test]
+    fn saved_sessions_keep_their_protocol_and_search_index() {
+        let session = SftpProfile::new("atlas.example");
+        let id = session.id;
+        let mut ftp = SftpProfile::new("storage.example");
+        ftp.protocol = ProtocolKind::FtpsImplicit;
+        let bookmarks = BookmarkGroups::from(vec![ftp, session]);
+        for needle in ["sftp", "ssh"] {
+            let matches = Matches::new(&bookmarks, &[], needle);
+            assert_eq!(matches.sftp, [0]);
+            assert!(matches.ftp.is_empty());
+            assert!(
+                matches.target(&bookmarks, BookmarkCategory::Sftp, 0)
+                    == Some(BookmarkTarget::Saved(id))
+            );
+        }
+        assert_eq!(Matches::new(&bookmarks, &[], "ftps").ftp, [0]);
+        assert_eq!(Matches::new(&bookmarks, &[], "ftps-implicit").ftp, [0]);
+        assert!(Matches::new(&bookmarks, &[], "ftp").sftp.is_empty());
     }
 
     #[test]
