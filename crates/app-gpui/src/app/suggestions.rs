@@ -65,14 +65,17 @@ fn bookmark_label(p: &SftpProfile) -> Option<String> {
 }
 
 fn safe_nickname(p: &SftpProfile) -> Option<&str> {
+    let repeats = |value: &str| !value.is_empty() && p.nickname.contains(value);
     (p.nickname != p.host
         && !p.nickname.is_empty()
         && !p.nickname.chars().any(char::is_control)
-        && !p.nickname.contains([':', '/', '?', '#', '@'])
+        && !p.nickname.contains([':', '/', '?', '#', '@', '='])
+        && !(p.is_s3() && p.username.as_deref().is_some_and(repeats))
         && !p
-            .username
-            .as_deref()
-            .is_some_and(|u| p.is_s3() && !u.is_empty() && p.nickname.contains(u)))
+            .s3
+            .as_ref()
+            .and_then(|s| s.session_token.as_deref())
+            .is_some_and(repeats))
     .then_some(p.nickname.as_str())
 }
 
@@ -133,12 +136,16 @@ impl Suggestions {
         !self.rows.is_empty()
     }
 
-    fn load(bridge: &BackendBridge, query: &str) -> Self {
-        let history = bridge.store.recent_history(80).unwrap_or_default();
+    fn load(store: &core_store::AppStore, query: &str, hidden: bool) -> Self {
+        let history = if hidden {
+            Vec::new()
+        } else {
+            store.recent_history(80).unwrap_or_default()
+        };
         let needle = query.trim().to_lowercase();
         let mut rows = Vec::new();
         if !needle.is_empty() {
-            for p in bridge.list_bookmarks() {
+            for p in store.list_bookmarks().unwrap_or_default() {
                 let Some(label) = bookmark_label(&p) else {
                     continue;
                 };
@@ -203,7 +210,7 @@ impl MySftpApp {
         {
             Suggestions::default()
         } else {
-            Suggestions::load(&self.bridge, query)
+            Suggestions::load(&self.bridge.store, query, recent::hidden(cx))
         };
         cx.notify();
     }
@@ -228,8 +235,11 @@ impl MySftpApp {
             }
             "up" | "down" => {
                 if self.suggestions.rows.is_empty() {
-                    self.suggestions =
-                        Suggestions::load(&self.bridge, self.quick_connect_input.read(cx).value());
+                    self.suggestions = Suggestions::load(
+                        &self.bridge.store,
+                        self.quick_connect_input.read(cx).value(),
+                        recent::hidden(cx),
+                    );
                 }
                 if self.suggestions.rows.is_empty() {
                     return false;
@@ -417,10 +427,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hiding_visits_preserves_bookmarks_and_clear_only_removes_history() {
+        let store = core_store::AppStore::open_in_memory().unwrap();
+        let saved = SftpProfile::new("saved.example");
+        store.upsert_bookmark(&saved).unwrap();
+        store
+            .record_profile_history(&SftpProfile::new("recent.example"), &RemotePath::root())
+            .unwrap();
+        assert_eq!(Suggestions::load(&store, "example", false).rows.len(), 2);
+        assert!(Suggestions::load(&store, "", true).rows.is_empty());
+        let hidden = Suggestions::load(&store, "example", true);
+        assert_eq!(hidden.rows.len(), 1);
+        assert_eq!(hidden.rows[0].bookmark, Some(saved.id));
+        assert!(!store.recent_history(1).unwrap().is_empty());
+        store.clear_history().unwrap();
+        let cleared = Suggestions::load(&store, "example", false);
+        assert_eq!(cleared.rows.len(), 1);
+        assert!(!cleared.has_history);
+        assert_eq!(cleared.rows[0].bookmark, Some(saved.id));
+    }
+
+    #[test]
     fn history_never_fills_access_keys_tokens_or_old_directories() {
         let mut profile = SftpProfile::new_s3("store.example");
         profile.username = Some("private-key".into());
         profile.s3.as_mut().unwrap().session_token = Some("private-token".into());
+        profile.nickname = "assets private-token".to_owned();
         let label = bookmark_label(&profile).unwrap();
         assert!(!label.contains("private"));
         let mut h = core_store::HistoryEntry {

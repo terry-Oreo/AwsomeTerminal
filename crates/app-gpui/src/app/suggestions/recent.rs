@@ -115,6 +115,10 @@ pub(super) fn has_history(cx: &App) -> bool {
     cx.global::<Recents>().has_history
 }
 
+pub(super) fn hidden(cx: &App) -> bool {
+    cx.global::<Recents>().hidden
+}
+
 impl MySftpApp {
     fn choose_recent(&mut self, row: &Recent, w: &mut Window, cx: &mut Context<Self>) {
         if self.connecting || self.connected_label.is_some() || self.has_overlay() {
