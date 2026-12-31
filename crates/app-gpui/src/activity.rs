@@ -552,10 +552,13 @@ impl Activity {
             .aria_label(format!("{title} · {detail}"))
             .aria_selected(selected)
             .flex_none()
-            .py(px(9.))
+            .py(px(6.))
             .px(px(6.))
-            .rounded(px(8.))
+            .rounded(px(6.))
             .when(selected && focused, |d| d.bg(theme::bg_selected()))
+            .when(!selected || !focused, |d| {
+                d.hover(|s| s.bg(theme::bg_hover()))
+            })
             .flex()
             .items_center()
             .gap(px(7.))
@@ -568,14 +571,14 @@ impl Activity {
                     cx.notify();
                 }),
             )
-            .child(icon.view(17.).text_color(color))
+            .child(icon.view(16.).flex_none().text_color(color))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .child(
                         div()
                             .flex()
@@ -603,7 +606,7 @@ impl Activity {
                                 .aria_min_numeric_value(0.)
                                 .aria_max_numeric_value(100.)
                                 .aria_numeric_value(value * 100.)
-                                .h(px(5.))
+                                .h(px(4.))
                                 .rounded_full()
                                 .bg(theme::border())
                                 .child(
@@ -788,6 +791,13 @@ fn counted(label: String, count: usize) -> String {
     }
 }
 
+// Leave room for the title bar, status bar, panel header and optional rows
+// so the collapse and hide buttons remain reachable in short windows.
+fn list_height(viewport: gpui::Pixels, message: bool, rate: bool) -> gpui::Pixels {
+    let reserved = 128. + if message { 66. } else { 0. } + if rate { 28. } else { 0. };
+    (viewport - px(reserved)).clamp(px(42.), px(256.))
+}
+
 impl Render for Activity {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.rows.iter().filter(|(_, r, _)| active(r.state)).count();
@@ -801,6 +811,10 @@ impl Render for Activity {
         };
         // Keep both tabs at the same horizontal position when switching views.
         let compact = self.collapsed || (mounts_empty && self.rows.is_empty());
+        let rate = self.history.last().copied().unwrap_or_default();
+        let show_rate = running > 0 && !self.mounts_view;
+        let message = self.retry_message.clone().filter(|_| !self.mounts_view);
+        let height = list_height(window.viewport_size().height, message.is_some(), show_rate);
         let title = tr("传输进度");
         let mut tabs = div()
             .id("activity-tabs")
@@ -877,7 +891,7 @@ impl Render for Activity {
             .occlude()
             .w(px(if compact { 304. } else { 372. }))
             .max_w(gpui::relative(0.94))
-            .rounded(px(12.))
+            .rounded(px(9.))
             .border_1()
             .border_color(theme::border())
             .shadow_md()
@@ -894,9 +908,10 @@ impl Render for Activity {
             )
             .child(
                 div()
-                    .h(px(42.))
+                    .h(px(38.))
                     .flex_none()
                     .px(px(8.))
+                    .bg(theme::bg_sidebar())
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -905,12 +920,24 @@ impl Render for Activity {
                         d.child(
                             div()
                                 .pl(px(6.))
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(13.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(counted(title.to_string(), running)),
                         )
                     })
                     .child(div().flex_1())
+                    .when(self.collapsed && show_rate && rate > 0., |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(theme::text_secondary())
+                                .font_family(theme::mono_font())
+                                .text_size(px(12.))
+                                .child(theme::format_speed(rate)),
+                        )
+                    })
                     .child(
                         div()
                             .id("collapse")
@@ -954,24 +981,21 @@ impl Render for Activity {
             return panel;
         }
         panel
-            .when_some(
-                self.retry_message.clone().filter(|_| !self.mounts_view),
-                |d, message| {
-                    d.child(
-                        div()
-                            .id("retry-message")
-                            .mx(px(14.))
-                            .mb(px(6.))
-                            .role(gpui::Role::Status)
-                            .aria_label(message.clone())
-                            .max_h(px(60.))
-                            .overflow_y_scroll()
-                            .text_size(px(12.))
-                            .text_color(theme::text_secondary())
-                            .child(message),
-                    )
-                },
-            )
+            .when_some(message, |d, message| {
+                d.child(
+                    div()
+                        .id("retry-message")
+                        .mx(px(14.))
+                        .mb(px(6.))
+                        .role(gpui::Role::Status)
+                        .aria_label(message.clone())
+                        .max_h(px(60.))
+                        .overflow_y_scroll()
+                        .text_size(px(12.))
+                        .text_color(theme::text_secondary())
+                        .child(message),
+                )
+            })
             .child(
                 div()
                     .id(if self.mounts_view {
@@ -984,7 +1008,7 @@ impl Render for Activity {
                     } else {
                         gpui::Role::ListBox
                     })
-                    .max_h(px(256.))
+                    .max_h(height)
                     .min_h(px(if empty { 42. } else { 36. }))
                     .overflow_y_scroll()
                     .track_scroll(if self.mounts_view {
@@ -1023,12 +1047,14 @@ impl Render for Activity {
                         el.p(px(6.)).child(Self::mount_activity(mounts))
                     }),
             )
-            .when(running > 0 && !self.mounts_view, |d| {
+            .when(show_rate, |d| {
                 d.child(
                     div()
                         .id("activity-rate")
                         .tooltip(crate::terminal::hint(pause_hint))
-                        .h(px(30.))
+                        .h(px(28.))
+                        .border_t_1()
+                        .border_color(theme::border())
                         .flex_none()
                         .px(px(14.))
                         .flex()
@@ -1039,7 +1065,7 @@ impl Render for Activity {
                         .child(div().font_family(theme::mono_font()).child(tf!(
                             "总速率   {}",
                             "Total   {}",
-                            theme::format_speed(*self.history.last().unwrap())
+                            theme::format_speed(rate)
                         )))
                         .child(speed_sparkline(self.history.clone())),
                 )
@@ -1050,6 +1076,15 @@ impl Render for Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn panel_scrolls_instead_of_losing_its_controls_in_short_windows() {
+        assert_eq!(list_height(px(820.), true, true), px(256.));
+        let normal = list_height(px(350.), false, false);
+        let with_rate = list_height(px(350.), false, true);
+        let with_message = list_height(px(350.), true, true);
+        assert!(normal > with_rate && with_rate > with_message);
+        assert_eq!(list_height(px(190.), true, true), px(42.));
+    }
     #[test]
     fn transfer_commands_require_compatible_job_state_and_direction() {
         use TransferCommand::*;
