@@ -2,13 +2,27 @@
 
 [简体中文](README.md) | **English**
 
-OreoTerm is a Rust terminal for macOS with an integrated SFTP and S3 browser. The desktop app opens a local login shell in a PTY. Each tab or split owns its own process and scrollback. The file browser and its backend are initialized when you open **Files**.
+OreoTerm is a Rust terminal for macOS and Windows with an integrated SFTP and S3 browser. The desktop app opens a local shell in a PTY. Each tab or split owns its own process and scrollback. The file browser and its backend are initialized when you open **Files**.
 
 The app starts in Simplified Chinese. Open **OreoTerm → 设置… (⌘,) → 配置与外观 → 语言** and choose **English**. Switch back in **Settings → Appearance → Language**. The language applies to all windows and persists across restarts. Terminal output, server responses, file names and custom labels keep their original text.
 
 [iTerm2 comparison](docs/iterm2-gap-analysis.en.md) · [Cyberduck comparison](docs/cyberduck-gap-analysis.en.md) · [Plugin proposal](docs/plugin-system.en.md) · [Design reference](ui-design/README.en.md) · [Project rules](AGENTS.en.md) · [MIT license](LICENSE)
 
-## Run on macOS
+## Download and run
+
+Choose the package for your platform on [GitHub Releases](https://github.com/terry-Oreo/AwsomeTerminal/releases/latest). The release includes `SHA256SUMS.txt` for verification. The macOS builds target Apple Silicon only.
+
+### Windows x64
+
+Extract the entire ZIP and start `OreoTerm.exe`. Keep `rclone.exe` beside it. Use Windows 10 version 1809 or later, preferably an up-to-date Windows 11 installation. OreoTerm looks for PowerShell 7 in the standard installation directory and falls back to Windows PowerShell. SSH terminals use the OpenSSH Client optional feature.
+
+- Open Settings using the toolbar or Ctrl+Comma. For the macOS shortcuts below, use Ctrl+Shift for ⌘, Ctrl+Alt+Shift for ⇧⌘ and Ctrl+Alt for ⌥⌘. Use Ctrl+Shift+T for a new tab, Ctrl+Shift+D to split, Ctrl+Shift+C to copy and Ctrl+V to paste. Ctrl+C and Ctrl+D remain shell controls.
+- Ctrl-click a local terminal path to reveal it in Explorer. Press Space in Files for a text preview. Settings and bookmarks live in `%LOCALAPPDATA%\MySftp`. Saved passwords use Windows Credential Manager.
+- Windows supports local folders and mounted volumes. Finder drag-out, Quick Look, on-demand NFS folder mounts, the global hotkey and SSH control-socket resource sampling are macOS features.
+
+For development, install stable Rust MSVC, the Visual Studio C++ desktop build tools and a Windows SDK with `fxc.exe`. Run `cargo run --locked -p app-gpui`. To build the portable ZIP with rclone in `target/release-dist`, run `./scripts/package-windows-release.ps1` in PowerShell 7.
+
+### macOS
 
 ```sh
 cargo run --locked -p app-gpui
@@ -106,7 +120,7 @@ Mappings apply only to terminal input. Save up to 128 mappings with up to 1,024 
 
 The **SSH sidebar** starts collapsed. Click the sidebar icon at the upper left to open it. Move it to the right in Settings → Panes & Sessions. Both pages share SFTP bookmarks and `~/.ssh/config` aliases. Double-click a host to open an SSH tab on the terminal page or an SFTP tab on the file transfer page. Select a host to use the SSH, SFTP or tmux buttons at the bottom. Choose Manage to edit bookmarks. System OpenSSH may prompt for separate authentication.
 
-**Remember SSH passwords**　Enter an optional password when creating or editing an SSH / SFTP bookmark to store it in macOS Keychain. Leave the field blank to keep it or choose **Forget on save** to remove it. Only the bookmarked destination account can use this password. Verify the host fingerprint on first use. Jump hosts, key passphrases, interactive challenges and manually typed `ssh` commands still require separate authentication.
+**Remember SSH passwords**　Enter an optional password when creating or editing an SSH / SFTP bookmark to store it in macOS Keychain or Windows Credential Manager. Leave the field blank to keep it or choose **Forget on save** to remove it. Only the bookmarked destination account can use this password. Verify the host fingerprint on first use. Jump hosts, key passphrases, interactive challenges and manually typed `ssh` commands still require separate authentication.
 
 **SSH keys and certificates**　Select **Key / certificate only** under **SSH auth**. For an existing `~/.ssh/config` entry, enter the `Host` alias and leave the username and port blank to inherit them. OreoTerm uses the local SSH configuration (including `IdentityFile` and `CertificateFile`) or SSH agent. If the destination rejects the key, authentication stops without trying an account password. Unlocking a key, verifying a host fingerprint or authenticating to a jump host may still require interaction. Select **Auto** for additional authentication. Saving a switch to key-only mode removes any password saved for that bookmark.
 
@@ -255,7 +269,7 @@ cargo test -p proto-sftp --lib --locked rclone:: -- --include-ignored
 - `crates/proto-sftp`: Full Cyberduck-grade SFTP engine on `russh` + `russh-sftp` (SSH Agent, OpenSSH/PEM/PPK keys & certificates, Keyboard-Interactive MFA, partial-auth chains, `~/.ssh/config`, multi-hop `ProxyJump`, `ProxyCommand`, `known_hosts` TOFU/MITM checks, pipelined concurrent I/O, OpenSSH extensions, remote exec helpers).
 - `crates/core-pool`: Connection pool, multi-channel SFTP multiplexing, auto-reconnect, and idle session reaper.
 - `crates/core-transfer`: Bounded concurrent transfer queue, `.part` atomic resume, rate limiting, directory tree sync (`plan_sync`/`execute_sync`), and external editor file watcher (`ExternalEditorSession`).
-- `crates/core-store`: SQLite WAL persistence (bookmarks, transfer journal, history), Cyberduck `.duck` XML plist import/export, and macOS Keychain credential storage.
+- `crates/core-store`: SQLite WAL persistence (bookmarks, transfer journal, history), Cyberduck `.duck` XML plist import/export, and macOS Keychain or Windows Credential Manager credential storage.
 - `crates/sftp-cli`: SFTP and S3 CLI client.
 
 ## SFTP Features
@@ -271,7 +285,7 @@ cargo test -p proto-sftp --lib --locked rclone:: -- --include-ignored
 | Quota (`statvfs@openssh.com` + `df` fallback), server-side `cp`, `tar`/`zip` compress & uncompress, checksums, `find`, remote `exec`, terminal launch args | `proto-sftp::remote_ops` |
 | Connection pool & SFTP channel multiplexing | `core-pool` |
 | Interrupted transfer `.part` resume, conflict policies, directory sync, bandwidth throttling, external editor auto-upload | `core-transfer` |
-| `.duck` bookmark import/export, SQLite WAL journal, macOS Keychain | `core-store` |
+| `.duck` bookmark import/export, SQLite WAL journal, macOS Keychain or Windows Credential Manager | `core-store` |
 
 ## Quick Start
 

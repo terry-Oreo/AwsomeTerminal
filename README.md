@@ -2,13 +2,27 @@
 
 **简体中文** | [English](README.en.md)
 
-OreoTerm 是一款用 Rust 编写的 macOS 终端，内置 SFTP 和 S3 文件浏览器。启动后进入本地登录 Shell，每个标签和分屏都有独立的 PTY 进程及回滚区。文件浏览器按需加载。左上角切换「终端」和「文件」，两个工作区分别保留上次选中的标签。
+OreoTerm 是一款用 Rust 编写的 macOS 和 Windows 终端，内置 SFTP 和 S3 文件浏览器。启动后进入本地 Shell，每个标签和分屏都有独立的 PTY 进程及回滚区。文件浏览器按需加载。左上角切换「终端」和「文件」，两个工作区分别保留上次选中的标签。
 
 **切换语言**　默认使用简体中文。打开 **OreoTerm → 设置…（⌘,）→ 配置与外观 → 语言**，选择 **English**。切回中文请打开 **Settings → Appearance → Language → 简体中文**。语言对所有窗口生效，重启后保留。终端输出、服务器响应、文件名和用户自定义名称保留原文。
 
 [iTerm2 功能对照](docs/iterm2-gap-analysis.md) · [Cyberduck 功能对照](docs/cyberduck-gap-analysis.md) · [插件方案](docs/plugin-system.md) · [设计文档](ui-design/README.md) · [项目规则](AGENTS.md) · [MIT 许可证](LICENSE) · [中文参考译文](LICENSE.zh-CN.md)
 
-## 在 macOS 上运行
+## 下载与运行
+
+从 [GitHub Releases](https://github.com/terry-Oreo/AwsomeTerminal/releases/latest) 下载对应平台的包，可用同页的 `SHA256SUMS.txt` 校验。macOS 包仅适用于 Apple Silicon。
+
+### Windows x64
+
+在 Windows 10 1809 或更新版本上完整解压 ZIP，保留 `OreoTerm.exe` 与 `rclone.exe` 在同一目录，双击 `OreoTerm.exe`。建议使用最新 Windows 11。程序优先启动安装在标准位置的 PowerShell 7，也可使用系统自带的 Windows PowerShell。SSH 终端使用系统的 OpenSSH 客户端，未安装时可在 Windows 可选功能中添加。
+
+- 右上角的设置按钮或 Ctrl+, 打开设置。下文快捷键以 macOS 为例，Windows 中 ⌘ 对应 Ctrl+Shift，⇧⌘ 对应 Ctrl+Alt+Shift，⌥⌘ 对应 Ctrl+Alt。新标签用 Ctrl+Shift+T，左右分屏用 Ctrl+Shift+D，复制用 Ctrl+Shift+C，粘贴用 Ctrl+V。Ctrl+C 和 Ctrl+D 仍发送给终端程序。
+- 按 Ctrl 单击终端中的本地文件路径可在资源管理器中定位。文件页按空格预览文本。配置和书签保存在 `%LOCALAPPDATA%\MySftp`，已保存密码交给 Windows 凭据管理器。
+- Windows 版支持本地目录与已挂载卷。macOS 的 Finder 拖出、Quick Look、按需 NFS 目录挂载、全局呼出键和基于 SSH 控制套接字的远端资源采样仅在 macOS 提供。
+
+从源码构建需要稳定版 Rust MSVC、Visual Studio C++ 桌面构建工具和带 `fxc.exe` 的 Windows SDK。运行 `cargo run --locked -p app-gpui` 可启动开发版。在 PowerShell 7 中运行 `./scripts/package-windows-release.ps1` 生成含 rclone 的便携包，输出到 `target/release-dist`。
+
+### macOS
 
 ```sh
 cargo run --locked -p app-gpui
@@ -106,7 +120,7 @@ cargo run --locked -p app-gpui
 
 **SSH 侧栏**通过左上角的侧栏图标开关，默认收起，打开时显示在左侧。可在「设置 → 分屏与会话」切换到右侧。两页共用 SFTP 书签和 `~/.ssh/config` 别名。双击主机时，终端页新建 SSH 标签，文件传输页新建 SFTP 标签。也可选中主机后点侧栏底部的 SSH 或 SFTP 按钮指定连接方式，点「管理连接」可编辑书签。SSH 使用系统 OpenSSH，可能提示单独认证。
 
-**记住 SSH 密码**　在新建或编辑 SSH / SFTP 书签时填写可选密码，保存后由 macOS 钥匙串保管。编辑时留空保留原密码，选择「保存时忘记」可移除。密码只供该书签的目标主机和用户使用。首次连接仍须核对主机指纹。跳板机、私钥口令、交互式验证及手动执行的 `ssh` 命令需单独认证。
+**记住 SSH 密码**　在新建或编辑 SSH / SFTP 书签时填写可选密码，保存后由 macOS 钥匙串或 Windows 凭据管理器保管。编辑时留空保留原密码，选择「保存时忘记」可移除。密码只供该书签的目标主机和用户使用。首次连接仍须核对主机指纹。跳板机、私钥口令、交互式验证及手动执行的 `ssh` 命令需单独认证。
 
 **使用 SSH 密钥或证书**　在「SSH 认证」选择「仅密钥 / 证书」。如果已有 `~/.ssh/config` 配置，在主机栏填 `Host` 别名，用户名和端口可留空。连接时使用本机 SSH 配置（包括 `IdentityFile` 和 `CertificateFile`）或 SSH Agent。目标主机拒绝密钥时不会继续尝试账号密码。私钥解锁、主机指纹确认和跳板机认证仍可能需要交互。需要额外验证时选择「自动」。已有密码的书签改为仅密钥模式后，保存时会移除已记住的密码。
 
@@ -262,7 +276,7 @@ cargo test -p proto-sftp --lib --locked rclone:: -- --include-ignored
 | `proto-sftp` | 基于 russh 和 russh-sftp 的认证、远程操作及传输 |
 | `core-pool` | 连接池、SFTP 多通道复用、自动重连、回收空闲会话 |
 | `core-transfer` | 有界并发、临时文件续传、限速、目录同步、外部编辑监听 |
-| `core-store` | SQLite WAL 书签、传输日志、历史、Cyberduck .duck 交换和 macOS 钥匙串 |
+| `core-store` | SQLite WAL 书签、传输日志、历史、Cyberduck .duck 交换和 macOS 钥匙串或 Windows 凭据管理器 |
 | `sftp-cli` | SFTP 与 S3 命令行客户端 |
 
 ## SFTP 能力
@@ -277,7 +291,7 @@ cargo test -p proto-sftp --lib --locked rclone:: -- --include-ignored
 | statvfs 或 df 查询配额、服务端复制、tar/zip 压缩解压、校验、查找、执行命令和启动终端 | `proto-sftp::remote_ops` |
 | 连接池与 SFTP 通道复用 | `core-pool` |
 | 断点续传、冲突处理、目录同步、限速和自动回传 | `core-transfer` |
-| .duck 导入导出、SQLite WAL 和 macOS 钥匙串 | `core-store` |
+| .duck 导入导出、SQLite WAL 和 macOS 钥匙串或 Windows 凭据管理器 | `core-store` |
 
 ## 快速测试
 
