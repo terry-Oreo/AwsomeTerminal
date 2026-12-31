@@ -194,7 +194,17 @@ async fn try_publickey(
     // 1. Try SSH Agent (IdentityAgent / SSH_AUTH_SOCK)
     if cfg.use_ssh_agent {
         if let Some(sock) = &cfg.identity_agent {
-            if let Ok(mut agent) = AgentClient::connect_uds(sock).await {
+            #[cfg(unix)]
+            let connected = AgentClient::connect_uds(sock).await.ok();
+            // russh retries busy named pipes indefinitely. Bound the wait so
+            // authentication can still fall back to a key file or password.
+            #[cfg(windows)]
+            let connected =
+                tokio::time::timeout(cfg.connect_timeout, AgentClient::connect_named_pipe(sock))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+            if let Some(mut agent) = connected {
                 if let Some(binding) = handle.agent_session_binding() {
                     let _ = agent.bind_session(binding, false).await;
                 }

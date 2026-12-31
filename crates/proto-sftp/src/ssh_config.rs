@@ -72,7 +72,8 @@ impl JumpHop {
 pub fn terminal_args(p: &SftpProfile, directory: Option<&str>) -> Vec<String> {
     let mut args = vec!["-t".to_string()];
     if !p.use_ssh_config {
-        args.extend(["-F".into(), "/dev/null".into()]);
+        let empty = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        args.extend(["-F".into(), empty.into()]);
     } else if let Some(path) = &p.ssh_config_path {
         args.extend(["-F".into(), path.to_string_lossy().into_owned()]);
     }
@@ -218,7 +219,8 @@ impl ResolvedSftpConfig {
             .as_ref()
             .and_then(|p| p.identity_agent.clone())
             .map(|s| expand_tilde_str(&s))
-            .or_else(|| std::env::var("SSH_AUTH_SOCK").ok());
+            .or_else(|| std::env::var("SSH_AUTH_SOCK").ok())
+            .or_else(|| cfg!(windows).then(|| r"\\.\pipe\openssh-ssh-agent".into()));
 
         let use_ssh_agent = profile.use_ssh_agent
             && !matches!(identity_agent.as_deref(), Some("none") | Some("NONE"));
@@ -426,7 +428,10 @@ pub fn expand_tilde_str(s: &str) -> String {
         if let Some(home) = dirs::home_dir() {
             return home.to_string_lossy().into_owned();
         }
-    } else if let Some(rest) = s.strip_prefix("~/") {
+    } else if let Some(rest) = s
+        .strip_prefix('~')
+        .and_then(|s| s.strip_prefix(std::path::is_separator))
+    {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest).to_string_lossy().into_owned();
         }
@@ -446,6 +451,19 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_openssh_paths() {
+        let mut profile = SftpProfile::new("server");
+        profile.use_ssh_config = false;
+        let args = terminal_args(&profile, None);
+        assert!(args.windows(2).any(|args| args == ["-F", "NUL"]));
+        assert_eq!(
+            expand_tilde(Path::new(r"~\.ssh\id_ed25519")),
+            dirs::home_dir().unwrap().join(r".ssh\id_ed25519")
+        );
+    }
 
     #[test]
     #[cfg(unix)]

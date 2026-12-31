@@ -258,15 +258,12 @@ async fn connect_direct_or_proxy_cmd(
     interaction: &Arc<dyn InteractionHandler>,
 ) -> CoreResult<SshConnection> {
     if let Some(cmd_tpl) = cfg.proxy_command.clone() {
-        let expanded = expand_proxy_command(&cmd_tpl, &cfg.hostname, cfg.port, &cfg.username);
-        let mut child = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&expanded)
+        let mut child = proxy_command(&cmd_tpl, &cfg.hostname, cfg.port, &cfg.username)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| CoreError::Config(format!("spawn ProxyCommand `{expanded}`: {e}")))?;
+            .map_err(|e| CoreError::Config(format!("spawn ProxyCommand: {e}")))?;
 
         let stdin = child
             .stdin
@@ -353,6 +350,78 @@ where
         config: cfg,
         _jump_chain: jump_chain,
     })
+}
+
+#[cfg(not(windows))]
+fn proxy_command(template: &str, host: &str, port: u16, user: &str) -> CoreResult<Command> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(expand_proxy_command(template, host, port, user));
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+fn proxy_command(template: &str, host: &str, port: u16, user: &str) -> CoreResult<Command> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    // Split first so substitutions stay in a single argument, even when they
+    // contain whitespace. Spawn the proxy executable directly without cmd.exe.
+    let template = template.trim();
+    if template.is_empty() || template.contains('\0') {
+        return Err(CoreError::Config("invalid ProxyCommand".into()));
+    }
+    let wide: Vec<_> = template.encode_utf16().chain([0]).collect();
+    let mut argc = 0;
+    // SAFETY: input is NUL-terminated. The API allocates argc pointers and
+    // their NUL-terminated strings in one block released with LocalFree.
+    let args = unsafe {
+        let argv = CommandLineToArgvW(wide.as_ptr(), &mut argc);
+        if argv.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let args: Vec<_> = std::slice::from_raw_parts(argv, argc as usize)
+            .iter()
+            .map(|&ptr| {
+                let mut len = 0;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+            })
+            .collect();
+        LocalFree(argv.cast());
+        args
+    };
+    let Some((program, args)) = args.split_first().filter(|(s, _)| !s.is_empty()) else {
+        return Err(CoreError::Config("missing ProxyCommand program".into()));
+    };
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .args(
+            args.iter()
+                .map(|arg| expand_proxy_command(arg, host, port, user)),
+        );
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_proxy_uses_native_quoting_and_keeps_substitutions_in_one_argument() {
+    let command = proxy_command(
+        r#""C:\Program Files\proxy.exe" -W "%h:%p" %r"#,
+        "host",
+        22,
+        "test user & other",
+    )
+    .unwrap();
+    let cmd = command.as_std();
+    assert_eq!(cmd.get_program(), r"C:\Program Files\proxy.exe");
+    assert_eq!(
+        cmd.get_args().collect::<Vec<_>>(),
+        ["-W", "host:22", "test user & other"]
+    );
+    assert!(proxy_command("", "host", 22, "user").is_err());
 }
 
 fn expand_proxy_command(template: &str, host: &str, port: u16, user: &str) -> String {
