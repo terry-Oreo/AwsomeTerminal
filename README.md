@@ -235,6 +235,8 @@ cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignor
 
 **FTP 与 FTPS**　在「文件传输 → 新建书签…」中选择 FTP，保存主机、端口、用户名和目录，再从 FTP 分类双击书签。也可输入 `ftps://user@host/path`（默认显式 TLS，21）、`ftps-implicit://user@host/path`（隐式 TLS，990）或 `ftp://user@host/path`（明文，21）。两种 FTPS 都校验证书，失败不会退回明文。FTP 会明文发送密码和文件。请在连接时输入密码，书签和地址都不保存密码。需要下述 rclone 辅助程序，无需预先配置命名远端。
 
+**Windows FTPS 兼容性**　部分服务器在 TLS 1.3 数据连接上发送会话票据时，随包的 rclone 1.76.1 可能中断上传，远端文件可能不完整。遇到连接重置或文件损坏提示时，请保留本地原件。如果服务器支持 SFTP，建议改用 SFTP 重新上传并核对文件。
+
 WebDAV、FTP、FTPS、SMB 和其他云存储也可通过 [rclone](https://rclone.org/overview/) 连接。先在终端运行 `rclone config` 配置远端。如果应用内置了辅助程序，也可在仓库根目录运行 `target/OreoTerm.app/Contents/Helpers/rclone config`。例如，远端命名为 `work` 后，在快速连接栏输入 `rclone://work/reports`。地址只填写配置名和路径。认证由 rclone 管理，连接时需能无交互读取配置。各后端的续传、权限和重命名能力可能不同。
 
 在未连接的标签点「挂载卷…」可选择已有挂载目录。「Cryptomator…」可启动官方应用，创建或解锁保险库后，返回 OreoTerm 选择已解锁目录。导出和临时预览可能在保险库外留下明文。传输完成后请断开连接，并在 Cryptomator 中锁定保险库。
