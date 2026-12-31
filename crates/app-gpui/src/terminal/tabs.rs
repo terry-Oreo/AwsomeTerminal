@@ -247,7 +247,7 @@ fn directory_titles(tabs: Vec<(String, Option<String>)>, include_single: bool) -
     let mut titles = tabs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
     for (host, ids) in groups
         .into_iter()
-        .filter(|(_, ids)| include_single || ids.len() > 1)
+        .filter(|(host, ids)| (include_single && host.is_empty()) || ids.len() > 1)
     {
         let paths: Vec<_> = ids
             .iter()
@@ -266,8 +266,12 @@ fn directory_titles(tabs: Vec<(String, Option<String>)>, include_single: bool) -
                     break;
                 }
             }
-            titles[index] = if host.is_empty() {
+            titles[index] = if host.is_empty() && path.len() == 2 && path.ends_with(':') {
+                format!("{path}/")
+            } else if host.is_empty() {
                 suffix.to_owned()
+            } else if host == suffix {
+                host.to_owned()
             } else {
                 format!("{host} · {suffix}")
             };
@@ -278,6 +282,66 @@ fn directory_titles(tabs: Vec<(String, Option<String>)>, include_single: bool) -
         }
     }
     titles
+}
+
+// Shell integration can return native Windows paths. Remote shells always
+// return POSIX paths, where a backslash may be part of a file name.
+fn display_path(path: &std::path::Path, local: bool) -> String {
+    let path = path.to_string_lossy();
+    if local && cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    }
+}
+
+fn pane_caption(pane: &Pane) -> String {
+    if pane.exited {
+        return tr("已退出").into();
+    }
+    if let Some(remote) = pane.active_remote() {
+        return remote.host.clone();
+    }
+    if let Some(dir) = pane.active_remote_cwd() {
+        let path = display_path(dir, true);
+        return path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&path)
+            .to_owned();
+    }
+    pane.title.clone()
+}
+
+fn split_caption(labels: impl Iterator<Item = String>) -> String {
+    let mut names = Vec::new();
+    for name in labels {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut label = names[..names.len().min(2)].join(" / ");
+    if names.len() > 2 {
+        label.push_str(&format!(" +{}", names.len() - 2));
+    }
+    label
+}
+
+fn pane_detail(pane: &Pane) -> String {
+    let mut label = pane
+        .active_remote()
+        .map(Remote::endpoint)
+        .unwrap_or_else(|| pane.title.clone());
+    if let Some(dir) = pane.active_remote_cwd() {
+        let path = dir.to_string_lossy();
+        if !label.contains(path.as_ref()) {
+            label.push_str(" · ");
+            label.push_str(&path);
+        }
+    }
+    label
 }
 
 impl Workspace {
@@ -314,35 +378,38 @@ impl Workspace {
                 .iter()
                 .map(|tab| {
                     let file = tab.file.read(cx);
-                    let (title, path) = match &tab.name {
-                        Some(custom) => (custom.clone(), None),
-                        None => (
-                            file.tab_title(),
-                            file.connection_info().map(|(_, _, path)| path),
-                        ),
-                    };
-                    (title, path, file.ssh_identity())
+                    if let Some(custom) = &tab.name {
+                        return (custom.clone(), None, None);
+                    }
+                    (
+                        file.tab_title(),
+                        file.connection_info().map(|(_, _, path)| path),
+                        file.ssh_identity(),
+                    )
                 })
                 .collect()
         } else {
             self.tabs
                 .iter()
                 .map(|tab| {
-                    let pane = &tab.panes[tab.active];
-                    if pane.exited {
+                    if let Some(custom) = &tab.name {
+                        return (custom.clone(), None, None);
+                    }
+                    if tab.panes.len() > 1 {
                         return (
-                            tab.name.clone().unwrap_or_else(|| tr("已退出").into()),
+                            split_caption(tab.panes.iter().map(pane_caption)),
                             None,
                             None,
                         );
                     }
-                    let remote = pane.active_remote().cloned();
-                    if let Some(custom) = &tab.name {
-                        return (custom.clone(), None, remote);
+                    let pane = &tab.panes[tab.active];
+                    if pane.exited {
+                        return (tr("已退出").into(), None, None);
                     }
+                    let remote = pane.active_remote().cloned();
                     let path = pane
                         .active_remote_cwd()
-                        .map(|dir| dir.to_string_lossy().into_owned());
+                        .map(|dir| display_path(dir, remote.is_none()));
                     let title = remote.as_ref().map(|r| r.host.clone()).unwrap_or_else(|| {
                         if path.is_some() {
                             String::new()
@@ -355,6 +422,35 @@ impl Workspace {
                 .collect()
         };
         identify_titles(tabs, !self.show_files)
+    }
+
+    pub(super) fn tab_help(&self, i: usize, title: &str, cx: &gpui::App) -> String {
+        let mut help = self
+            .prefs
+            .shortcuts
+            .hint(&format!("select_tab_{}", i + 1), title);
+        let mut append = |line: String| {
+            if !line.is_empty() && line != title {
+                help.push('\n');
+                help.push_str(&line);
+            }
+        };
+        if self.show_files {
+            if let Some(tab) = self.files.get(i) {
+                let file = tab.file.read(cx);
+                if let Some((host, protocol, path)) = file.connection_info() {
+                    let endpoint = file.ssh_identity().map(|r| r.endpoint()).unwrap_or(host);
+                    append(format!("{protocol} · {endpoint} · {path}"));
+                }
+            }
+        } else if let Some(tab) = self.tabs.get(i) {
+            for pane in &tab.panes {
+                append(pane_detail(pane));
+            }
+        }
+        help.push('\n');
+        help.push_str(tr("双击改名，右键查看更多操作"));
+        help
     }
 
     pub(super) fn reorder_tab(
@@ -852,10 +948,7 @@ impl Workspace {
                     Some(Icon::Terminal)
                 }
             };
-            let help = self
-                .prefs
-                .shortcuts
-                .hint(&format!("select_tab_{}", i + 1), &title);
+            let help = self.tab_help(i, &title, cx);
             let tab = div()
                 .id(("tab", i))
                 .role(gpui::Role::Tab)
@@ -875,11 +968,7 @@ impl Workspace {
                 .border_color(gpui::transparent_black())
                 .when(active, |d| d.bg(theme::control_surface()).shadow_sm())
                 .when(!active, |d| d.hover(|d| d.bg(theme::bg_hover())))
-                .tooltip(hint(format!(
-                    "{}\n{}",
-                    help,
-                    tr("双击改名，右键查看更多操作")
-                )))
+                .tooltip(hint(help))
                 .child(
                     div()
                         .id(("close-tab", i))
@@ -1021,6 +1110,7 @@ impl Workspace {
                     .when_some(entry, |d, c| {
                         d.aria_description(c.detail.clone())
                             .aria_selected(state.highlighted == row)
+                            .tooltip(hint(format!("{}\n{}", c.label, c.detail)))
                     })
                     .flex()
                     .items_center()
@@ -1104,6 +1194,44 @@ mod tests {
     }
 
     #[test]
+    fn split_captions_keep_pane_order_and_avoid_repeating_names() {
+        let caption = |names: &[&str]| split_caption(names.iter().map(|s| s.to_string()));
+        assert_eq!(caption(&["web", "worker"]), "web / worker");
+        assert_eq!(caption(&["web", "web"]), "web");
+        assert_eq!(
+            caption(&["web", "worker", "web", "shell"]),
+            "web / worker +1"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_paths_use_the_shortest_unique_trailing_components() {
+        let local = |p: &str| {
+            (
+                String::new(),
+                Some(display_path(std::path::Path::new(p), true)),
+            )
+        };
+        assert_eq!(
+            directory_titles(
+                vec![
+                    local(r"C:\Users\me\workspace\atlas"),
+                    local(r"D:\project\发布\"),
+                    local(r"D:\project\atlas"),
+                    local(r"C:\"),
+                ],
+                true
+            ),
+            ["workspace/atlas", "发布", "project/atlas", "C:/"]
+        );
+        assert_eq!(
+            display_path(std::path::Path::new(r"/srv/a\b"), false),
+            r"/srv/a\b"
+        );
+    }
+
+    #[test]
     fn tab_picker_stays_in_window_and_wraps_at_both_ends() {
         let mut menu = TabMenu::new(None, px(950.), px(960.), 4);
         assert_eq!(menu.x + menu.width(), px(952.));
@@ -1134,7 +1262,7 @@ mod tests {
                 "tmp/atlas (1)",
                 "tmp/atlas (2)",
                 "/",
-                "prod · site",
+                "prod",
                 "custom"
             ]
         );

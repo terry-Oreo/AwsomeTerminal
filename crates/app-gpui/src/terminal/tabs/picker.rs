@@ -42,30 +42,18 @@ impl Workspace {
         };
         for (i, tab) in self.tabs.iter().enumerate() {
             for (j, pane) in tab.panes.iter().enumerate() {
-                let host = pane
-                    .active_remote()
-                    .map(Remote::endpoint)
-                    .unwrap_or_else(|| tr("本地终端").to_owned());
-                let dir = pane
-                    .active_remote_cwd()
-                    .map(|path| format!(" · {}", path.display()))
-                    .unwrap_or_default();
                 let profile = &self.prefs.profiles[pane.profile_route.current()].name;
-                let label = tab
-                    .name
-                    .as_deref()
-                    .filter(|name| **name != host)
-                    .map(|name| format!("{host} · {name}"))
-                    .unwrap_or(host);
+                let label = tab.name.clone().unwrap_or_else(|| pane_caption(pane));
+                let detail = pane_detail(pane);
                 choices.push(Choice {
                     owner: self.main_window,
                     id: TabId::Terminal(pane.session.id),
-                    label: if pane.exited {
+                    label: if pane.exited && tab.name.is_some() {
                         format!("{} · {label}", tr("已退出"))
                     } else {
                         label
                     },
-                    detail: format!("{window_name} · {}.{} · {profile}{dir}", i + 1, j + 1),
+                    detail: format!("{window_name} · {}.{} · {profile} · {detail}", i + 1, j + 1),
                     current: local && !self.show_files && i == self.active && j == tab.active,
                 });
             }
@@ -82,14 +70,10 @@ impl Workspace {
             let file = tab.file.read(cx);
             let label = tab.name.clone().unwrap_or_else(|| file.tab_title());
             let mut detail = format!("{window_name} · {} {}", tr("文件"), i + 1);
-            if let Some((_, protocol, path)) = file.connection_info() {
-                detail.push_str(&format!(" · {protocol} · {path}"));
+            if let Some((host, protocol, path)) = file.connection_info() {
+                let endpoint = file.ssh_identity().map(|r| r.endpoint()).unwrap_or(host);
+                detail.push_str(&format!(" · {protocol} · {endpoint} · {path}"));
             }
-            let label = match file.ssh_identity() {
-                Some(r) if label == r.host => r.endpoint(),
-                Some(r) => format!("{} · {label}", r.endpoint()),
-                _ => label,
-            };
             choices.push(Choice {
                 owner: self.main_window,
                 id: TabId::File(tab.file.entity_id()),

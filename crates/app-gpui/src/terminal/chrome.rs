@@ -241,11 +241,7 @@ impl Workspace {
             .rounded(px(9.))
             .cursor_pointer()
             .hover(|d| d.bg(theme::bg_hover()))
-            .tooltip(hint(format!(
-                "{}\n{}",
-                title,
-                tr("双击改名，右键查看更多操作")
-            )))
+            .tooltip(hint(self.tab_help(i, &title, cx)))
             .child(
                 div()
                     .min_w_0()
