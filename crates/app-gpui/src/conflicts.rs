@@ -1,11 +1,16 @@
 //! One decision scope per user action, including all files in a directory.
+#[cfg(not(target_os = "macos"))]
+use crate::i18n::tr;
 use crate::theme;
 use core_proto::{ConflictContext, ConflictResolution as Decision};
 use gpui::{AnyWindowHandle, AsyncApp};
+#[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::Cell;
+#[cfg(target_os = "macos")]
 use std::ffi::{CString, c_char, c_void};
 use std::future::Future;
+#[cfg(target_os = "macos")]
 use tokio::sync::oneshot;
 
 tokio::task_local! {
@@ -75,8 +80,10 @@ fn choice(index: isize) -> Decision {
     }
 }
 
+#[cfg(target_os = "macos")]
 type Reply = oneshot::Sender<(Decision, bool)>;
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn oreo_conflict_sheet(
         view: *mut c_void,
@@ -88,6 +95,7 @@ unsafe extern "C" {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn oreo_conflict_reply(raw: *mut Reply, button: isize, apply: bool) {
     // OreoConflictReply owns this sender and consumes it exactly once.
@@ -96,12 +104,14 @@ unsafe extern "C" fn oreo_conflict_reply(raw: *mut Reply, button: isize, apply: 
     let _ = reply.send((decision, apply && decision != Decision::Cancel));
 }
 
+#[cfg(target_os = "macos")]
 fn strings<const N: usize>(values: [String; N]) -> [CString; N] {
     values.map(|s| {
         CString::new(s.replace(char::is_control, "�")).expect("control characters removed")
     })
 }
 
+#[cfg(target_os = "macos")]
 pub async fn ask(
     window: AnyWindowHandle,
     host: &str,
@@ -184,6 +194,82 @@ pub async fn ask(
         return (Decision::Cancel, false);
     };
     answer.await.unwrap_or((Decision::Cancel, false))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn ask(
+    window: AnyWindowHandle,
+    host: &str,
+    upload: bool,
+    ctx: ConflictContext,
+    cx: &mut AsyncApp,
+) -> (Decision, bool) {
+    use gpui::{PromptButton, PromptLevel};
+    let rows = comparison(host, upload, &ctx);
+    let detail = rows.map(|row| row.join("\n")).join("\n\n");
+    let cancelled = (Decision::Cancel, false);
+    let Ok(answer) = window.update(cx, |_, w, cx| {
+        w.prompt(
+            PromptLevel::Warning,
+            &tf!("已存在同名文件", "A file with this name already exists"),
+            Some(&detail),
+            &[
+                PromptButton::cancel(tr("取消")),
+                PromptButton::new(tf!("保留两份", "Keep Both")),
+                PromptButton::new(tf!("跳过", "Skip")),
+                PromptButton::new(tf!("续传", "Resume")),
+                PromptButton::new(tf!("覆盖…", "Replace…")),
+            ],
+            cx,
+        )
+    }) else {
+        return cancelled;
+    };
+    let index = answer.await.unwrap_or(0);
+    let decision = choice(index as isize);
+    if decision == Decision::Cancel {
+        return cancelled;
+    }
+    let Ok(answer) = window.update(cx, |_, w, cx| {
+        let replace = decision == Decision::Overwrite;
+        let warning = tf!(
+            "将替换目标文件，无法撤销。",
+            "Replacing destination files cannot be undone."
+        );
+        w.prompt(
+            if replace {
+                PromptLevel::Warning
+            } else {
+                PromptLevel::Info
+            },
+            &tf!(
+                "将操作应用到哪些文件？",
+                "Which files should this apply to?"
+            ),
+            replace.then_some(warning.as_str()),
+            &[
+                PromptButton::cancel(tr("取消")),
+                PromptButton::new(if replace {
+                    tf!("覆盖此文件", "Replace This File")
+                } else {
+                    tf!("仅此文件", "This File Only")
+                }),
+                PromptButton::new(if replace {
+                    tf!("全部覆盖", "Replace All")
+                } else {
+                    tf!("本批剩余冲突", "Remaining Conflicts")
+                }),
+            ],
+            cx,
+        )
+    }) else {
+        return cancelled;
+    };
+    match answer.await {
+        Ok(1) => (decision, false),
+        Ok(2) => (decision, true),
+        _ => cancelled,
+    }
 }
 
 #[cfg(test)]
