@@ -1978,7 +1978,7 @@ fn section() -> gpui::Div {
         .border_color(theme::border())
 }
 
-fn switch_control(
+pub(super) fn switch_control(
     id: &'static str,
     label: impl Into<gpui::SharedString>,
     enabled: bool,
@@ -2099,6 +2099,7 @@ mod tests {
     #[test]
     fn slider_changes_apply_only_to_the_active_profile_and_effect() {
         let mut prefs = Preferences::default();
+        prefs.profiles[1].transparency = 5;
         prefs.opaque = true;
         prefs.blur = false;
         prefs.blur_strength = 70;

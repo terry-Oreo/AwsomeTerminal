@@ -717,9 +717,7 @@ impl Workspace {
                         }
                     })),
             ))
-            .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(tr(
-                "所有窗口共用此开关，重启后保留。开启后自动共享当前和新建的所有本地及 SSH 分屏。",
-            )))
+            .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(self.mcp_access_summary(cx)))
             .child(div().text_size(px(12.)).text_color(theme::accent_amber()).child(tr(
                 "同一用户的本机程序和持有 HTTP 令牌的应用可读取历史输出、输入命令和操作应用。请仅在信任这些程序时开启。",
             )))
