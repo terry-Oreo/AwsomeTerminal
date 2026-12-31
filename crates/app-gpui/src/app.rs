@@ -307,6 +307,7 @@ impl MySftpApp {
         });
         let focus_handle = cx.focus_handle();
         window.focus(&quick_connect_input.focus_handle(cx), cx);
+        suggestions::recent::init(&bridge.store, cx);
 
         Self {
             bridge,
@@ -932,6 +933,7 @@ impl MySftpApp {
                 app.connecting = false;
                 match result {
                     Ok(Ok((dir, entries, reveal))) => {
+                        suggestions::recent::refresh(&app.bridge.store, cx);
                         app.reset_navigation(cx);
                         app.address = address.clone();
                         if protocol == ProtocolKind::S3 && app.browser.sort_col == SortColumn::Permissions {
@@ -1543,9 +1545,9 @@ impl MySftpApp {
             .flex()
             .items_center()
             .justify_center()
-            .h(px(if connected { 24. } else { 34. }))
-            .px(px(if connected { 10. } else { 19. }))
-            .rounded(px(if connected { 6. } else { 8. }))
+            .h(px(if connected { 24. } else { 32. }))
+            .px(px(if connected { 10. } else { 17. }))
+            .rounded(px(5.))
             .text_size(px(13.))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(theme::on_accent())
@@ -1557,7 +1559,7 @@ impl MySftpApp {
                     .active(|s| s.opacity(0.75))
                     .on_click(cx.listener(|s, _, w, cx| {
                         let val = s.quick_connect_input.read(cx).value().to_owned();
-                        s.connect_from_uri(&val, w, cx);
+                        s.submit_address(&val, w, cx);
                     }))
             })
             .child(label)

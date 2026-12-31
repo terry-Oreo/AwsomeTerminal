@@ -1,6 +1,8 @@
 //! Quick Connect shows suggestions only when the user types or requests them.
 use super::*;
 
+pub(super) mod recent;
+
 #[derive(Default)]
 pub(super) struct Suggestions {
     rows: Vec<Destination>,
@@ -56,17 +58,30 @@ fn bookmark_label(p: &SftpProfile) -> Option<String> {
         target = format!("{user}@{target}");
     }
     let mut label = format!("{}   {target}", p.protocol.scheme().to_uppercase());
-    if p.nickname != p.host
+    if let Some(name) = safe_nickname(p) {
+        label.push_str(&format!("  ·  {name}"));
+    }
+    Some(label)
+}
+
+fn safe_nickname(p: &SftpProfile) -> Option<&str> {
+    (p.nickname != p.host
         && !p.nickname.is_empty()
+        && !p.nickname.chars().any(char::is_control)
         && !p.nickname.contains([':', '/', '?', '#', '@'])
         && !p
             .username
             .as_deref()
-            .is_some_and(|u| p.is_s3() && !u.is_empty() && p.nickname.contains(u))
-    {
-        label.push_str(&format!("  ·  {}", p.nickname));
-    }
-    Some(label)
+            .is_some_and(|u| p.is_s3() && !u.is_empty() && p.nickname.contains(u)))
+    .then_some(p.nickname.as_str())
+}
+
+fn saved_visit(h: &core_store::HistoryEntry, p: &SftpProfile) -> bool {
+    h.bookmark_id == Some(p.id)
+        && h.protocol == Some(p.protocol)
+        && h.host == p.host
+        && h.port == p.effective_port()
+        && (p.is_s3() || h.username == p.username.as_deref().unwrap_or_default())
 }
 
 impl Destination {
@@ -132,13 +147,7 @@ impl Suggestions {
                 {
                     continue;
                 }
-                let recent = history.iter().find(|h| {
-                    h.bookmark_id == Some(p.id)
-                        && h.protocol == Some(p.protocol)
-                        && h.host == p.host
-                        && h.port == p.effective_port()
-                        && (p.is_s3() || h.username == p.username.as_deref().unwrap_or_default())
-                });
+                let recent = history.iter().find(|h| saved_visit(h, &p));
                 rows.push(Destination {
                     label,
                     history: recent.map(|h| h.id),
@@ -270,7 +279,7 @@ impl MySftpApp {
     }
 
     pub(super) fn clear_history(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.suggestions.has_history {
+        if !self.suggestions.has_history && !recent::has_history(cx) {
             return;
         }
         let answer = w.prompt(
@@ -301,8 +310,7 @@ impl MySftpApp {
         };
         match result {
             Ok(_) => {
-                self.suggestions =
-                    Suggestions::load(&self.bridge, self.quick_connect_input.read(cx).value())
+                recent::refresh(&self.bridge.store, cx);
             }
             Err(e) => self.set_status(e.to_string(), true, cx),
         }
@@ -314,7 +322,7 @@ impl MySftpApp {
             "↑↓ 选择   回车使用   Esc 关闭",
             "↑↓ Select   Return Use   Esc Dismiss"
         );
-        div().w_full().max_w(px(548.)).relative().h(px(0.)).child(
+        div().w_full().relative().h(px(0.)).child(
             div()
                 .absolute()
                 .top(px(7.))

@@ -53,9 +53,8 @@ impl MySftpApp {
             && self.suggestions.visible();
         let address = div()
             .w_full()
-            .max_w(px(554.))
-            .mt(px(20.))
-            .rounded(px(15.))
+            .mt(px(11.))
+            .rounded(px(11.))
             .p(px(3.))
             .when(focused, |d| d.bg(theme::tint(theme::accent_cyan(), 0.13)))
             .child(
@@ -63,12 +62,12 @@ impl MySftpApp {
                     .id("quick-address")
                     .flex()
                     .items_center()
-                    .h(px(48.))
+                    .h(px(46.))
                     .w_full()
-                    .pl(px(15.))
+                    .pl(px(14.))
                     .pr(px(6.))
                     .gap(px(12.))
-                    .rounded(px(12.))
+                    .rounded(px(8.))
                     .bg(theme::bg_surface())
                     .border_1()
                     .border_color(if focused {
@@ -76,7 +75,12 @@ impl MySftpApp {
                     } else {
                         theme::border_strong()
                     })
-                    .shadow_sm()
+                    .child(
+                        Icon::Server
+                            .view(16.)
+                            .flex_none()
+                            .text_color(theme::text_muted()),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -91,19 +95,16 @@ impl MySftpApp {
                     )
                     .child(self.connect_button(false, cx)),
             );
-        div()
-            .size_full()
+        let content = div()
+            .w_full()
+            .max_w(px(642.))
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .px(px(24.))
-            .pb(px(42.))
-            .child(Icon::Remote.view(44.).text_color(theme::accent_cyan()))
             .child(
                 div()
-                    .mt(px(13.))
-                    .text_size(px(21.))
+                    .ml(px(3.))
+                    .text_size(px(22.))
+                    .text_color(theme::text_primary())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(tr("连接到服务器")),
             )
@@ -135,8 +136,9 @@ impl MySftpApp {
                 d.child(
                     div()
                         .when(suggestions, |d| d.invisible())
-                        .mt(px(11.))
+                        .mt(px(9.))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.))
                         .child(file_link(
@@ -178,13 +180,41 @@ impl MySftpApp {
                         div()
                             .w_full()
                             .mt(px(12.))
-                            .max_w(px(548.))
                             .rounded(px(8.))
                             .overflow_hidden()
                             .child(self.operation_notice(cx)),
                     )
                 },
             )
+            .when(!self.connecting, |d| {
+                d.child(
+                    self.recent_connections(cx)
+                        .when(suggestions, |e| e.invisible()),
+                )
+            });
+        div().size_full().child(
+            div()
+                .id("connection-start")
+                .size_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .min_h(gpui::relative(1.))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .px(px(24.))
+                        .pt(px(16.))
+                        .pb(px(if window.viewport_size().height > px(600.) {
+                            90.
+                        } else {
+                            16.
+                        }))
+                        .child(content),
+                ),
+        )
     }
 
     pub(crate) fn file_status(&self) -> gpui::Div {
