@@ -7,7 +7,7 @@ use proto_sftp::ResolvedSftpConfig;
 use uuid::Uuid;
 
 pub fn keychain() -> impl CredentialStore {
-    core_store::MacOsKeychainStore::default()
+    core_store::NativeCredentialStore::default()
 }
 
 fn account(p: &SftpProfile) -> Option<String> {

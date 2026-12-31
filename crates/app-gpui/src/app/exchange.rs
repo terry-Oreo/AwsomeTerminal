@@ -693,7 +693,9 @@ fn import_buttons(secrets: usize) -> Vec<gpui::PromptButton> {
 mod tests {
     use super::*;
     use core_store::MemoryCredentialStore;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn csv_and_json_roundtrip_passwords_groups_and_protocols() {
@@ -720,6 +722,7 @@ mod tests {
                 let target = AppStore::open_in_memory().unwrap();
                 let path = dir.path().join(format!("bookmarks-{include}.{ext}"));
                 export(&source, &keys, &list, include, &path).unwrap();
+                #[cfg(unix)]
                 assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
                 let text = fs::read_to_string(&path).unwrap();
                 assert!(!text.contains("NOT_FOR_EXPORT"));

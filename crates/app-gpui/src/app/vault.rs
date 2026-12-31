@@ -111,15 +111,18 @@ fn vault_picker_rejects_encrypted_roots_descendants_and_aliases() {
     let cipher = tmp.path().join("vault");
     let child = cipher.join("d");
     let mount = tmp.path().join("mount");
+    #[cfg(unix)]
     let alias = tmp.path().join("link");
     std::fs::create_dir_all(&child).unwrap();
     std::fs::create_dir(&mount).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&child, &alias).unwrap();
     for marker in ["vault.cryptomator", "masterkey.cryptomator"] {
         let file = cipher.join(marker);
         std::fs::write(&file, b"fixture").unwrap();
         assert!(unlocked_folder(cipher.clone()).is_err());
         assert!(unlocked_folder(child.clone()).is_err());
+        #[cfg(unix)]
         assert!(unlocked_folder(alias.clone()).is_err());
         assert!(unlocked_folder(file.clone()).is_err());
         assert_eq!(

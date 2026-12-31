@@ -22,7 +22,6 @@ use core_vfs::{
 use proto_s3::{ResolvedS3Config, S3Credentials, connect_s3};
 use proto_sftp::{AuthCredentials, connect_sftp};
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -281,33 +280,23 @@ enum ExternalTarget {
     Remote(String),
     Mounted {
         root: PathBuf,
-        device: u64,
-        inode: u64,
+        identity: same_file::Handle,
     },
 }
 
 impl ExternalTarget {
     fn mounted(path: PathBuf) -> CoreResult<Self> {
         let root = path.canonicalize()?;
-        let meta = root.metadata()?;
-        Ok(Self::Mounted {
-            root,
-            device: meta.dev(),
-            inode: meta.ino(),
-        })
+        // Keep the handle open so the filesystem cannot recycle its ID.
+        let identity = same_file::Handle::from_path(&root)?;
+        Ok(Self::Mounted { root, identity })
     }
 
     fn mounted_path(&self) -> CoreResult<Option<&PathBuf>> {
-        let Self::Mounted {
-            root,
-            device,
-            inode,
-        } = self
-        else {
+        let Self::Mounted { root, identity } = self else {
             return Ok(None);
         };
-        let meta = root.metadata()?;
-        if (meta.dev(), meta.ino()) != (*device, *inode) {
+        if same_file::Handle::from_path(root)? != *identity {
             return Err(CoreError::Disconnected(tf!(
                 "挂载目录已改变，请重新选择。",
                 "Mounted folder changed. Select it again."
@@ -551,10 +540,7 @@ impl BackendBridge {
         if secret.trim().is_empty() {
             return Ok(());
         }
-        #[cfg(target_os = "macos")]
-        let cred_store = core_store::MacOsKeychainStore::default();
-        #[cfg(not(target_os = "macos"))]
-        let cred_store = core_store::MemoryCredentialStore::default();
+        let cred_store = crate::passwords::keychain();
 
         let key = s3_account_key(
             &profile.host,
@@ -878,10 +864,7 @@ impl BackendBridge {
         entry: &'a FileEntry,
         dest: PathBuf,
     ) -> impl Future<Output = CoreResult<PathBuf>> + 'a {
-        let valid = std::path::Path::new(&entry.name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            == Some(&entry.name);
+        let valid = core_transfer::valid_local_name(&entry.name);
         let cancel = CancellationToken::new();
         let job = valid.then(|| {
             if entry.is_dir_or_link_to_dir() {
@@ -1131,10 +1114,7 @@ fn resolve_keychain_creds(profile: &SftpProfile) -> AuthCredentials {
     if profile.ssh_key_only() {
         return AuthCredentials::default();
     }
-    #[cfg(target_os = "macos")]
-    let cred_store = core_store::MacOsKeychainStore::default();
-    #[cfg(not(target_os = "macos"))]
-    let cred_store = core_store::MemoryCredentialStore::default();
+    let cred_store = crate::passwords::keychain();
 
     let key = sftp_account_key(
         &profile.host,
@@ -1161,10 +1141,7 @@ fn resolve_s3_keychain_creds(
         creds.access_key_id = profile.username.clone();
     }
     if creds.secret_access_key.is_none() {
-        #[cfg(target_os = "macos")]
-        let cred_store = core_store::MacOsKeychainStore::default();
-        #[cfg(not(target_os = "macos"))]
-        let cred_store = core_store::MemoryCredentialStore::default();
+        let cred_store = crate::passwords::keychain();
 
         let key = s3_account_key(
             &profile.host,
@@ -1202,8 +1179,12 @@ mod tests {
     fn mounted_transfers_reject_overlapping_trees_and_aliases() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
+        #[cfg(unix)]
         let alias = dir.path().join("alias");
+        #[cfg(windows)]
+        let alias = source.join(".");
         std::fs::create_dir(&source).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&source, &alias).unwrap();
         assert!(check_separate_paths(&source, &source).is_err());
         assert!(check_separate_paths(&source, &alias.join("new")).is_err());
