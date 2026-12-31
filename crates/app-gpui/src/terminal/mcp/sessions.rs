@@ -34,7 +34,7 @@ impl Scope {
         !pane.exited
             && self.0.as_ref().is_none_or(|tabs| {
                 tabs.get(&tab.mcp_id)
-                    .is_some_and(|sessions| sessions.contains(&pane.session.id))
+                    .is_some_and(|sessions| sessions.contains(&pane.mcp_id))
             })
     }
 
@@ -502,9 +502,7 @@ mod tests {
         let mut additional = fixture(3);
         tabs[1].panes.push(additional.panes.pop().unwrap());
         let new_split = tabs[1].panes[1].mcp_id;
-        let scope = Scope(Some(
-            [(tabs[1].mcp_id, vec![tabs[1].panes[0].session.id])].into(),
-        ));
+        let scope = Scope(Some([(tabs[1].mcp_id, vec![granted])].into()));
         let views = [(&private[..], Some(0)), (&tabs[..], None)];
         let list = execute(&scope, views, Tool::ListSessions {}).unwrap();
         let shown = list["sessions"].as_array().unwrap();
@@ -571,7 +569,10 @@ mod tests {
             execute(&scope, [(&tabs[..], Some(0))], read()).unwrap()["session_id"],
             granted.to_string()
         );
-        tabs[0].panes[0].session.id = Uuid::new_v4();
+        // The same PTY can switch between local and SSH contexts. Each
+        // change rotates its MCP identity and invalidates the old grant.
+        tabs[0].panes[0].mcp_id = Uuid::new_v4();
+        assert!(authorized_pane(&scope, &tabs, granted).is_none());
         assert!(!active_permitted(&scope, &tabs, 0));
         let views = [(&tabs[..], Some(0))];
         for denied in [&scope, &Scope(Some(BTreeMap::new()))] {

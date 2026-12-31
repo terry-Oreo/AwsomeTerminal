@@ -58,10 +58,19 @@ impl SavedTab {
 #[derive(Serialize, Deserialize)]
 pub(super) struct SavedPane {
     #[serde(default)]
+    mcp_id: Option<Uuid>,
+    #[serde(default)]
     pub profile_route: Option<appearance::ProfileRoute>,
     pub id: Uuid,
     pub cwd: Option<PathBuf>,
     pub remote: Option<Remote>,
+}
+
+impl SavedPane {
+    fn restored_mcp_id(&self, attached: Uuid) -> Option<Uuid> {
+        self.mcp_id
+            .filter(|id| !id.is_nil() && !attached.is_nil() && self.id == attached)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -152,6 +161,7 @@ impl Snapshot {
             tab.mcp_id = Uuid::nil();
             for pane in &mut tab.panes {
                 pane.id = Uuid::nil();
+                pane.mcp_id = None;
             }
         }
     }
@@ -231,6 +241,9 @@ impl Workspace {
                         .panes
                         .iter()
                         .map(|p| SavedPane {
+                            // A manually inferred SSH destination cannot be
+                            // authenticated before the prompt replay completes.
+                            mcp_id: (p.inferred_remote.is_none() && !p.exited).then_some(p.mcp_id),
                             profile_route: Some(p.profile_route),
                             id: p.session.id,
                             cwd: if p.remote.is_some() {
@@ -264,7 +277,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> std::io::Result<Pane> {
         if !named {
-            return self.open_pane(&Action::Tab, Some(pane), profile_index, cx);
+            let mut live = self.open_pane(&Action::Tab, Some(pane), profile_index, cx)?;
+            if let Some(id) = pane.restored_mcp_id(live.session.id) {
+                live.mcp_id = id;
+            }
+            return Ok(live);
         }
         let action = if let Some(remote) = &pane.remote {
             let bridge = self
@@ -394,6 +411,7 @@ mod tests {
             profile_name: Some(prefs.name.clone()),
             active: 0,
             panes: vec![SavedPane {
+                mcp_id: None,
                 profile_route: None,
                 id: Uuid::new_v4(),
                 remote: None,
@@ -422,6 +440,11 @@ mod tests {
         let mut file: LayoutFile<Snapshot> = serde_json::from_value(legacy.clone()).unwrap();
         assert!(file.first.valid() && file.windows.is_empty());
         assert!(file.first.tabs[0].name.is_none());
+        let pane = &mut file.first.tabs[0].panes[0];
+        assert_eq!(pane.restored_mcp_id(pane.id), None);
+        pane.mcp_id = Some(Uuid::new_v4());
+        assert_eq!(pane.restored_mcp_id(pane.id), pane.mcp_id);
+        assert_eq!(pane.restored_mcp_id(Uuid::new_v4()), None);
         let mut second: Snapshot = serde_json::from_value(legacy).unwrap();
         second.tabs[0].name = Some("工作台".into());
         second.tabs[0].panes[0].id = Uuid::new_v4();
@@ -441,6 +464,7 @@ mod tests {
         file.first.as_template();
         assert!(file.first.tabs[0].mcp_id.is_nil());
         assert!(file.first.tabs[0].panes[0].id.is_nil());
+        assert!(file.first.tabs[0].panes[0].mcp_id.is_none());
         assert_eq!(loaded.windows[0].x, 34.);
         assert_eq!(loaded.windows[0].tabs[0].name.as_deref(), Some("工作台"));
         assert_ne!(
