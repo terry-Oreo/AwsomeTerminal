@@ -4,7 +4,7 @@ use crate::{ResolvedS3Config, signer::sha256_hex};
 use core_model::{CoreError, CoreResult};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub struct Checkpoint {
@@ -39,13 +39,15 @@ impl Checkpoint {
         std::fs::create_dir_all(root)?;
         let path = root.join(sha256_hex(&identity));
         let mut options = File::options();
-        options.create(true).read(true).append(true);
+        // Append-only Windows handles cannot truncate a stale checkpoint.
+        // Lock before truncating and position the cursor ourselves.
+        options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(&path)?;
+        let mut file = options.open(&path)?;
         file.try_lock()
             .map_err(|e| CoreError::Other(format!("S3 checkpoint busy: {e}")))?;
         let mut lines = BufReader::new(&file).lines();
@@ -63,6 +65,7 @@ impl Checkpoint {
             file.set_len(0)?;
             parts.clear();
         }
+        file.seek(SeekFrom::End(0))?;
         Ok(Self {
             upload,
             parts,
