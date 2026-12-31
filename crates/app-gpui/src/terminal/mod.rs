@@ -455,7 +455,7 @@ impl Workspace {
             .unwrap_or_else(|| {
                 launch
                     .program
-                    .rsplit('/')
+                    .rsplit(['/', '\\'])
                     .next()
                     .unwrap_or("shell")
                     .to_owned()
@@ -970,7 +970,7 @@ impl Workspace {
         } else {
             let mut joined = paths
                 .iter()
-                .map(|p| core_model::shell_quote_str(&p.to_string_lossy()))
+                .map(|p| shell::quote_local(&p.to_string_lossy()))
                 .collect::<Vec<_>>()
                 .join(" ");
             joined.push(' ');
