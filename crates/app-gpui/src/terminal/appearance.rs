@@ -608,16 +608,11 @@ fn wild_match(pattern: &str, text: &str) -> bool {
 }
 
 pub(super) fn write_json(path: PathBuf, value: &impl Serialize) -> anyhow::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(&serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(tmp, path)?;
+    let parent = path.parent().unwrap();
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), value)?;
+    tmp.persist(path)?;
     Ok(())
 }
 #[cfg(test)]
@@ -1059,5 +1054,17 @@ mod tests {
         p.debug_mode = true;
         let decoded = Preferences::decode(&serde_json::to_vec(&p).unwrap()).unwrap();
         assert!(decoded.debug_mode);
+    }
+
+    #[test]
+    fn replacing_saved_preferences_leaves_one_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        for enabled in [true, false] {
+            write_json(path.clone(), &enabled).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(serde_json::from_slice::<bool>(&bytes).unwrap(), enabled);
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }
