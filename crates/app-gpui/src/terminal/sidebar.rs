@@ -59,14 +59,15 @@ impl Hosts {
             p
         });
         let mut hosts = Self::default();
+        let sessions = tf!("会话", "Sessions");
         for (id, name) in catalog.names {
             if let Some(items) = saved.remove(&Some(id)) {
-                hosts.extend(&format!("SFTP  /  {name}"), items.into_iter());
+                hosts.extend(&format!("{sessions}  /  {name}"), items.into_iter());
             }
         }
         if hosts.rows.is_empty() || saved.contains_key(&None) {
             let label = if hosts.rows.is_empty() {
-                "SFTP"
+                sessions.as_str()
             } else {
                 tr("未分组")
             };
@@ -431,7 +432,7 @@ impl Workspace {
         // Keep section and host rows the same height for the virtual list.
         let line = div()
             .id(("ssh-row", index))
-            .h(px(30.))
+            .h(px(40.))
             .w_full()
             .flex()
             .px(px(8.));
@@ -439,7 +440,7 @@ impl Workspace {
             Row::Section(label) => line
                 .role(gpui::Role::Heading)
                 .items_end()
-                .pb(px(4.))
+                .pb(px(7.))
                 .text_size(px(11.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::text_secondary())
@@ -477,25 +478,34 @@ impl Workspace {
                             s.launch_host(index, e.click_count, None, w, cx)
                         }),
                     )
-                    .child(Icon::Server.view(15.).text_color(theme::accent_cyan()))
+                    .child(Icon::Server.view(15.).text_color(if selected {
+                        theme::accent_cyan()
+                    } else {
+                        theme::text_muted()
+                    }))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .when(selected, |s| s.font_weight(gpui::FontWeight::MEDIUM))
-                            .child(title.clone()),
+                            .flex()
+                            .flex_col()
+                            .line_height(px(16.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .when(selected, |s| s.font_weight(gpui::FontWeight::MEDIUM))
+                                    .child(title.clone()),
+                            )
+                            .when(title != address, |d| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(theme::text_secondary())
+                                        .child(address.clone()),
+                                )
+                            }),
                     )
-                    .when(title != address, |d| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(theme::text_secondary())
-                                .child(address.clone()),
-                        )
-                    })
             }
         }
     }
@@ -585,6 +595,9 @@ impl Workspace {
             .flex()
             .flex_col()
             .bg(theme::bg_sidebar())
+            .when(self.prefs.ssh_sidebar_right, |d| d.border_l_1())
+            .when(!self.prefs.ssh_sidebar_right, |d| d.border_r_1())
+            .border_color(theme::border())
             .text_size(px(13.))
             .child(header);
         if hosts.is_empty() {
@@ -629,6 +642,8 @@ impl Workspace {
                         .items_center()
                         .px(px(8.))
                         .py(px(5.))
+                        .border_t_1()
+                        .border_color(theme::border())
                         .text_size(px(12.))
                         .children(
                             [
