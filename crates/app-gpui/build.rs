@@ -48,9 +48,4 @@ fn windows_resources() {
         .expect("run Windows SDK resource compiler");
     assert!(status.success(), "compile OreoTerm resources");
     println!("cargo:rustc-link-arg-bin=app-gpui={}", resource.display());
-    // Native prompts use TaskDialogIndirect from Common Controls v6.
-    println!("cargo:rustc-link-arg-bin=app-gpui=/MANIFEST:EMBED");
-    println!(
-        "cargo:rustc-link-arg-bin=app-gpui=/MANIFESTDEPENDENCY:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\""
-    );
 }
