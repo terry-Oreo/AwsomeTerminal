@@ -6,8 +6,19 @@ use core_model::{CoreError, CoreResult};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
+const EMPTY_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+fn helper(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd.kill_on_drop(true);
+    cmd
+}
+
 pub fn remote_name(name: &str) -> CoreResult<String> {
     if name.is_empty()
+        || (cfg!(windows) && name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic())
         || name.starts_with('-')
         || name.trim() != name
         || !name
@@ -24,6 +35,9 @@ fn executable() -> CoreResult<PathBuf> {
         .map(PathBuf::from)
         .into_iter()
         .chain(std::env::current_exe().ok().and_then(|exe| {
+            if cfg!(windows) {
+                return Some(exe.with_file_name("rclone.exe"));
+            }
             let contents = exe.parent()?.parent()?;
             (contents.file_name()? == "Contents").then(|| contents.join("Helpers/rclone"))
         }))
@@ -45,7 +59,7 @@ pub async fn mounted(path: &Path) -> CoreResult<SftpSessionHandle> {
         &executable()?,
         path.to_str()
             .ok_or_else(|| CoreError::InvalidPath(path.display().to_string()))?,
-        Some(Path::new("/dev/null")),
+        Some(Path::new(EMPTY_CONFIG)),
     )
     .await
 }
@@ -55,7 +69,7 @@ async fn start(bin: &Path, target: &str, config: Option<&Path>) -> CoreResult<Sf
 }
 
 fn command(bin: &Path, target: &str, config: Option<&Path>) -> Command {
-    let mut cmd = Command::new(bin);
+    let mut cmd = helper(bin);
     cmd.args([
         "serve",
         "sftp",
@@ -81,6 +95,8 @@ fn command(bin: &Path, target: &str, config: Option<&Path>) -> Command {
 #[test]
 fn reject_flags_inline_credentials_and_local_paths() {
     assert_eq!(remote_name("Cloud 1").unwrap(), "Cloud 1:");
+    #[cfg(windows)]
+    assert!(remote_name("C").is_err());
     for bad in [
         "--config",
         ":smb,host=bad:",
@@ -234,12 +250,12 @@ async fn loopback_roundtrip(ftp_mode: Option<core_model::ProtocolKind>) {
         .unwrap();
     let cfg = tmp.path().join("test.conf");
     let bin = executable().unwrap();
-    let mut serve = Command::new(&bin);
+    let mut serve = helper(&bin);
     serve.args([
         "serve",
         protocol,
         "--config",
-        "/dev/null",
+        EMPTY_CONFIG,
         "--addr",
         &addr.to_string(),
     ]);

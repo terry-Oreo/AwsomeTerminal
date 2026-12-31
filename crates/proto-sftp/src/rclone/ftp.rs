@@ -35,10 +35,9 @@ pub(super) async fn client(
         return Err(CoreError::Config("Invalid FTP password".into()));
     }
     // rclone expects an obscured password. Pass it through stdin, never argv or a config file.
-    let mut child = Command::new(bin)
+    let mut child = helper(bin)
         .env_clear()
-        .args(["obscure", "-", "--config", "/dev/null"])
-        .kill_on_drop(true)
+        .args(["obscure", "-", "--config", EMPTY_CONFIG])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -57,9 +56,14 @@ pub(super) async fn client(
         ));
     }
     // Neither named remotes nor inherited RCLONE_* overrides may alter TLS policy.
-    let mut cmd = command(bin, "oreoftp:", Some(Path::new("/dev/null")));
-    cmd.env_clear()
-        .env("RCLONE_CONFIG_OREOFTP_TYPE", "ftp")
+    let mut cmd = command(bin, "oreoftp:", Some(Path::new(EMPTY_CONFIG)));
+    cmd.env_clear();
+    // Windows socket providers resolve their DLLs relative to SystemRoot.
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+    cmd.env("RCLONE_CONFIG_OREOFTP_TYPE", "ftp")
         .env("RCLONE_CONFIG_OREOFTP_HOST", &profile.host)
         .env(
             "RCLONE_CONFIG_OREOFTP_PORT",
