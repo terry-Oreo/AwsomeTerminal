@@ -25,7 +25,7 @@ Choose **OreoTerm → Settings…** (⌘,) to open the independent macOS setting
 - **Text & Cursor** includes font search, a monospace filter, non-ASCII font selection, font size, scrollback (1,000–200,000 lines), cursor style and blinking.
 - **Panes & Sessions** controls the main terminal's split layout and session restoration.
 - **Status Bar** controls the visible fields, resource metrics, charts and bar height.
-- **MCP** lets you [share open local and SSH panes with AI](#share-terminals-over-mcp).
+- **MCP** lets you [give local clients access to all terminals and app commands](#share-terminals-over-mcp).
 - **Shortcuts** lets you customize 290 actions and the global shortcut, or map a key combination to text or a key sequence.
 
 ### Tab profiles and colors
@@ -63,7 +63,7 @@ Search the 22 groups by English or Chinese name, group, or shortcut. Try `Termin
 
 - **Focus** determines which command runs. For example, ⌘Return maximizes a pane in the terminal and confirms a paste in the paste editor. These bindings are independent. File actions depend on the active connection, protocol and selection. Transfer commands require focus in the progress panel.
 - **Editing** keeps the standard macOS shortcuts. Add an extra binding for Cut, Copy, Paste, Select All, Undo or Redo. Typing, Ctrl and Option combinations without Command remain available to input methods, editors and terminal applications.
-- **Commands with parameters or confirmations** open the corresponding editor or guide, or act on the current selection. Confirm deletion, grant MCP access and approve client configuration changes in the interface.
+- **Commands with parameters or confirmations** open the corresponding editor or guide, or act on the current selection. Confirm deletion, enable MCP and approve client configuration changes in the interface.
 
 ### Input mappings
 
@@ -102,7 +102,7 @@ Mappings apply only to terminal input. Save up to 128 mappings with up to 1,024 
 
 **Terminal and file tabs** support inline renaming. Click the window title for tab actions. With two or more tabs, the tabs replace the title in the toolbar. Shell tabs show the working directory. Matching folder names and connections to the same host include a distinguishing path suffix. Account and port details distinguish similar connections. Choose **Window → Show All Tabs** to filter panes, accounts, directories and profiles across windows. Move with ↑↓ and press Return to switch or Esc to restore focus. With three or more tabs, the arrow next to the tabs also opens the list.
 
- Double-click a title, then press Return or click the checkmark to save. Escape cancels. Clear the name to restore the automatic title. Drag a tab onto another to reorder. The × button closes the entire tab after confirmation if it contains multiple panes. ⌘W closes just the active pane. Active jobs and SSH sessions prompt before closing. Use **Settings → Panes & Sessions** to choose whether to prompt for an unknown job state. Right-click and choose **Move to New Window** to move the live session or file connection. Re-enable any MCP grants in the new window if needed.
+ Double-click a title, then press Return or click the checkmark to save. Escape cancels. Clear the name to restore the automatic title. Drag a tab onto another to reorder. The × button closes the entire tab after confirmation if it contains multiple panes. ⌘W closes just the active pane. Active jobs and SSH sessions prompt before closing. Use **Settings → Panes & Sessions** to choose whether to prompt for an unknown job state. Right-click and choose **Move to New Window** to move the live session or file connection. The same MCP switch applies in the new window.
 
 The **SSH sidebar** starts collapsed. Click the sidebar icon at the upper left to open it. Move it to the right in Settings → Panes & Sessions. Both pages share SFTP bookmarks and `~/.ssh/config` aliases. Double-click a host to open an SSH tab on the terminal page or an SFTP tab on the file transfer page. Select a host to use the SSH, SFTP or tmux buttons at the bottom. Choose Manage to edit bookmarks. System OpenSSH may prompt for separate authentication.
 
@@ -142,7 +142,7 @@ See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plu
 
 ### Session menu
 
-- **Named Workspaces…** Save terminal window bounds, tabs, panes, profiles, working directories and app-launched SSH targets in `named-workspaces.json` beside `terminal.json`. Review the listed hosts before opening new windows. Current sessions stay open. Templates exclude passwords, output, MCP grants, manually typed commands and file tabs. Session restoration remains separate and can reattach a live local PTY.
+- **Named Workspaces…** Save terminal window bounds, tabs, panes, profiles, working directories and app-launched SSH targets in `named-workspaces.json` beside `terminal.json`. Review the listed hosts before opening new windows. Current sessions stay open. Templates exclude passwords, output, manually typed commands and file tabs. Session restoration remains separate and can reattach a live local PTY.
 - **Broadcast Command…** Select panes in this window. Review one line and the target list before sending the command and Return once. Check each actual host and foreground program first. Never send passwords. A changed target requires a new selection. Check each pane after submission. Esc closes the panel.
 - **SSH and tmux…** Use an app-launched SSH pane or select a host in the SSH sidebar and choose tmux at the bottom. Choose the same user, host and session name to reattach after a disconnect. The remote SSH command environment must have `tmux` on PATH. A missing session starts fresh. Existing plain SSH sessions stay independent.
 - In **Settings → Shortcuts**, click **Off** next to **Show or hide OreoTerm**. Record ⌘ with ⌃ or ⌥ or both and a key, for example ⌃⌥⌘T. Shift is optional. Function keys are unavailable for global shortcuts. If registration fails, the previous binding stays active. It activates the last workspace or hides OreoTerm and attempts to restore the prior app.
@@ -150,36 +150,33 @@ See the [iTerm2 feature comparison](docs/iterm2-gap-analysis.en.md) and the [plu
 
 ## Share terminals over MCP
 
-Open **OreoTerm → Settings… (⌘,) → MCP**. Once you share a pane or enable HTTP, you can also click **MCP** in the terminal status bar. Select **Setup guide** to configure a client, share a pane and verify the connection. Start with read-only access to a pane free of sensitive data. Send the verification prompt in your local client. Verification requires a new successful `list_sessions` call over your chosen transport while at least one pane is shared.
+In **Settings → MCP**, turn on **Terminal sharing**. The switch defaults to off and persists in `terminal.json` as `mcp_enabled`. It applies to all windows, including new and restored local and SSH panes. No per-tab setup is required. Turning it off stops tool access over both stdio and HTTP.
 
-The status bar reports activity for the current window. The MCP indicator is hidden when no pane is shared and HTTP is stopped. **Ready** means the service is awaiting its first successful tool call. **Active** indicates a successful tool call within 30 seconds, then changes to **Idle**. These request-based transports cannot confirm continuous client presence.
+**Only enable this if you trust local programs.** Programs running as your system user can access MCP through a private socket. Local clients with the Bearer token can also use HTTP. They can read earlier scrollback, type into local and remote terminals, run shell commands and control the app. Host names and titles can come from terminal output. Verify the target and prompt before sending input.
 
-Pick a transport supported by your local MCP client. Both work with existing local and SSH panes and retain their login, environment, working directory and foreground program.
-
-| Client setup | Configuration |
+| Transport | Client setup |
 | --- | --- |
-| stdio with a config file | Click **Generic JSON** (root key `mcpServers`), **VS Code** (`servers`) or **Codex TOML** (`mcp_servers`). Preview the snippet and select **Copy config**. Merge the snippet into the client configuration. Copy it again if you move the app. |
-| stdio with manual fields | Set the name to `oreoterm`. Use **Copy path** for the executable and enter `--mcp` as a separate argument. Leave HTTP off. |
-| Streamable HTTP | Click **Start local server** and copy the URL into the client. Use **Copy token** for the Bearer Token field or set the header `Authorization: Bearer <token>`. Keep the token out of URLs and source control. |
+| stdio with a config file | Choose **Generic JSON**, **VS Code** or **Codex TOML**. Click **Copy config** and merge the snippet into your client configuration. It survives restarts. Update the executable path if you move the app. |
+| stdio with manual fields | Set the name to `oreoterm`. Use **Copy path** for the executable and enter `--mcp` as a separate argument. Keep the `.exe` extension on Windows. |
+| Streamable HTTP | Choose **HTTP**, then copy the URL and token. Use the Bearer Token field or the `Authorization: Bearer <token>` header. The server listens only on `127.0.0.1`. Copy the new port and token each time you re-enable MCP or restart the app. |
 
-HTTP is off by default and listens only on `127.0.0.1`. Each start allocates a temporary port and a new token. Stopping the server or quitting OreoTerm invalidates the token. Copy the new URL and token after restarting. Agents running in the cloud or on another computer cannot reach this loopback address directly.
-
-Find a pane by its tab and pane numbers, such as `2.1`. Choose **Read only** to share screen text and scrollback, or **Read & write** to allow keystrokes and commands. The tab badge shows the highest permission in that tab, `MCP R` or `MCP RW`. Reload the client's MCP server and try “List shared OreoTerm sessions and read the last 20 lines of tab 2, pane 1. Don't type anything yet.”
+Reload the client. In **Setup guide → Verify connection**, ask the client to call `list_sessions`. A new successful request over the chosen transport verifies the connection. The status bar shows app-wide activity. **Ready** means no successful tool call yet. **Active** lasts for 30 seconds after a successful call and then changes to **Idle**. Click the indicator to reopen MCP settings.
 
 | Tool | Usage |
 | --- | --- |
-| `list_sessions` | List live shared panes with their `session_id`, tab and pane numbers, host hint and write permission. |
-| `read_terminal` | Provide `session_id` and optional `lines` (1–500, default 80). Returns up to 64 KiB of recent plain text without scrolling the pane. |
-| `send_input` | Provide `session_id` and `text` (up to 16 KiB). Set `submit: true` to append Enter. Newlines and control characters act as keystrokes even with the default `false`. Success means input was queued. Read the screen again to check the result. |
+| `list_sessions` | List all live panes with their `session_id`, window, tab and pane numbers, host hint and `active` flag. |
+| `read_terminal` | Read the active pane or supply a `session_id`. Set `lines` to 1–500 (default 80). Returns the session ID and up to 64 KiB of recent plain text without scrolling. |
+| `send_input` | Send `text` (up to 16 KiB) to the active pane or a specific `session_id`. Set `submit: true` to append Enter. Newlines and control characters act as keystrokes. Success means input was queued. Read the screen again to check the result. |
+| `focus_terminal` | Switch to the window and pane with the specified `session_id`. |
+| `list_commands` | Discover all registered OreoTerm commands by stable `id`, name and group. |
+| `run_command` | Dispatch an app command by `command_id`. Try `tab`, `split_right`, `split_down` or `close` in Terminal, or `files` and `settings`. Commands use the same focus, selection and confirmation rules as shortcuts. A `dispatched` response means the UI received the action. Some actions still need confirmation in the app. |
 
-**Access scope**　Sharing is off by default. Other local processes running as the same macOS user can access shared panes through a private Unix socket. Check earlier scrollback for sensitive content before sharing. Host names and titles can come from terminal output. Verify the prompt before typing. Access follows the pane, so nested SSH sessions or tmux can change the input target.
-
-Choose **Off** to revoke access. Closing a pane, ending its shell, quitting the app or detecting a switch between local and SSH also revokes access. Share restored panes again and request fresh IDs. When the last share ends, the Unix socket used by stdio closes. If HTTP is enabled, clients can still discover tools and will see an empty session list. **Stop server** stops HTTP only. Choose **Off** on each shared pane to revoke all access. Only one OreoTerm instance can share panes at a time.
+The default target is the current terminal pane of the most recently active workspace. If Files is showing or the pane exited, provide an ID or call `focus_terminal` first. Refresh IDs with `list_sessions` after a restart or a switch between local and SSH mode. Only one OreoTerm process can serve MCP at a time.
 
 <details>
 <summary>Verify MCP interoperability as a developer</summary>
 
-OreoTerm supports both the legacy `initialize` handshake and modern `server/discover`. This test uses the official TypeScript SDK to check stdio and Streamable HTTP, including access control on a temporary read-only pane. It requires Node.js and npm. The SDK stays under `target`.
+OreoTerm supports both the legacy `initialize` handshake and modern `server/discover`. This test uses the official TypeScript SDK to check stdio and Streamable HTTP, including default read and write targets and command discovery with an isolated fixture. It requires Node.js and npm. The SDK stays under `target`.
 
 ```sh
 npm install --prefix target/mcp-interop --ignore-scripts @modelcontextprotocol/sdk@1.32.3
