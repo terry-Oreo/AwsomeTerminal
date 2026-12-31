@@ -9,6 +9,10 @@ on:
         description: Existing version tag
         required: true
         type: string
+      mac_runner:
+        description: macOS build host (output is always Apple Silicon)
+        type: choice
+        options: [macos-26-intel, macos-26]
 
 permissions:
   contents: read
@@ -25,7 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26
+          # Avoid the ARM runner queue. Both hosts build aarch64-apple-darwin.
+          - os: ${{ inputs.mac_runner || 'macos-26-intel' }}
             platform: macos-arm64
           - os: windows-2025
             platform: windows-x64
@@ -51,7 +56,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
+          rustup target add aarch64-apple-darwin
           dist=rclone-v1.76.1-osx-arm64
           (
             cd "$RUNNER_TEMP"
