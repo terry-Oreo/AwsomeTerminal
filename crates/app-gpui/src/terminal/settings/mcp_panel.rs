@@ -708,10 +708,9 @@ impl Workspace {
         };
         card()
             .child(heading(Icon::Lock, tr("终端共享")).child(
-                control("mcp-toggle", label, enabled)
-                    .role(gpui::Role::Switch)
-                    .aria_toggled(enabled.into())
+                switch_control("mcp-toggle", label, enabled)
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.stop_propagation();
                         s.set_mcp_enabled(!enabled, cx);
                         if let Some(st) = &mut s.settings {
                             st.mcp_copied = None;
