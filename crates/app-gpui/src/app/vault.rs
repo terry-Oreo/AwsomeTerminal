@@ -43,6 +43,13 @@ impl MySftpApp {
             match choice.await {
                 Ok(1) => {
                     let result = rt.spawn_blocking(|| {
+                        #[cfg(windows)]
+                        {
+                            let Some(root) = std::env::var_os("ProgramFiles") else { return false };
+                            std::process::Command::new(PathBuf::from(root).join(r"Cryptomator\Cryptomator.exe"))
+                                .spawn().is_ok()
+                        }
+                        #[cfg(not(windows))]
                         std::process::Command::new("/usr/bin/open")
                             .args(["-a", "Cryptomator"])
                             .output()
