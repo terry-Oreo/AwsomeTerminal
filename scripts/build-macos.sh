@@ -2,9 +2,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 profile=${1:-debug}
+target=${CARGO_TARGET_DIR:-target}
+output="$target/$profile"
 case "$profile" in
     debug) cargo build --locked -p app-gpui ;;
-    release) cargo build --locked --release -p app-gpui ;;
+    release)
+        # The release architecture must not depend on which Mac built it.
+        triple=aarch64-apple-darwin
+        cargo build --locked --release --target "$triple" -p app-gpui
+        output="$target/$triple/release"
+        test "$(lipo -archs "$output/app-gpui")" = arm64
+        ;;
     *) echo 'Usage: scripts/build-macos.sh [debug|release]' >&2; exit 2 ;;
 esac
 version=${APP_VERSION:-$(awk -F'"' '/^\[workspace\.package\]/{in_pkg=1;next} /^\[/{in_pkg=0} in_pkg && /^version = /{print $2; exit}' Cargo.toml)}
@@ -13,11 +21,10 @@ if [ -z "$version" ]; then
     echo "Failed to determine app version" >&2
     exit 1
 fi
-target=${CARGO_TARGET_DIR:-target}
 bundle="$target/OreoTerm.app"
 rm -rf "$target/MySftp.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-cp "$target/$profile/app-gpui" "$bundle/Contents/MacOS/OreoTerm.new"
+cp "$output/app-gpui" "$bundle/Contents/MacOS/OreoTerm.new"
 mv "$bundle/Contents/MacOS/OreoTerm.new" "$bundle/Contents/MacOS/OreoTerm"
 if [ ! -f "ui-design/icon/AppIcon.icns" ]; then
     echo "Missing required app icon: ui-design/icon/AppIcon.icns" >&2

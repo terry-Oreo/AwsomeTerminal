@@ -10,11 +10,7 @@ if [ -z "$version" ]; then
     exit 2
 fi
 
-arch=$(uname -m)
-case "$arch" in
-    arm64|x86_64) ;;
-    *) echo "Unsupported macOS architecture: $arch" >&2; exit 1 ;;
-esac
+arch=arm64
 
 target=${CARGO_TARGET_DIR:-target}
 bundle="$target/OreoTerm.app"
@@ -25,6 +21,7 @@ dmg_path="$dist/$dmg_name"
 zip_path="$dist/$zip_name"
 
 APP_VERSION="$version" sh scripts/build-macos.sh release
+test "$(lipo -archs "$bundle/Contents/MacOS/OreoTerm")" = "$arch"
 
 rm -rf "$dist"
 mkdir -p "$dist"
