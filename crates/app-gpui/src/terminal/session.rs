@@ -39,6 +39,16 @@ impl EventListener for Listener {
         {
             return;
         }
+        #[cfg(windows)]
+        if let Event::Title(title) = &event
+            && let Some(markers) = super::shell::prompt_markers(title)
+        {
+            self.pending
+                .lock()
+                .unwrap()
+                .extend(markers.map(Event::Title));
+            return;
+        }
         if let Event::Title(title) = &event
             && (title.starts_with("OreoTerm/") || title.starts_with("MySftp/"))
         {

@@ -1,18 +1,23 @@
 //! Shell hooks use OSC titles for notifications, never to start a process or select a server.
 use super::host::Launch;
+#[cfg(unix)]
+use std::fs;
 use std::{
     collections::HashMap,
-    fs, io,
+    io,
     path::PathBuf,
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
 const EDIT_HOOK: &str = include_str!("line-edit.sh");
+#[cfg(unix)]
 const SSH_HOOK: &str = include_str!("ssh-hook.sh");
 const COMMON: &str = r#"_ms_emit() { local x; x=$(printf '%s' "$2" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;OreoTerm/%s/%s\007' "$1" "$x"; }"#;
 const ZSH: &str = r#"_ms_before() { [[ "$1" == ' '* ]] || _ms_emit cmd "$1"; }; _ms_prompt() { local rc=$?; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; autoload -Uz add-zsh-hook; add-zsh-hook preexec _ms_before; add-zsh-hook precmd _ms_prompt"#;
 const BASH: &str = r#"_ms_prompt() { local rc=$? line; line=$(HISTTIMEFORMAT= builtin history 1); if [[ -n "${_ms_last+x}" && "$line" != "$_ms_last" ]]; then _ms_emit cmd-post "$(builtin fc -ln -1 | sed 's/^[[:space:]]*//')"; fi; _ms_last=$line; _ms_emit host "${USER:-$(id -un)}@$(hostname -s 2>/dev/null || hostname)"; _ms_emit "$rc" "$PWD"; }; PROMPT_COMMAND="_ms_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}""#;
+#[cfg(unix)]
 const FISH: &str = r#"function _ms_emit; set -l x (printf '%s' "$argv[2]" | od -An -v -tx1 | tr -d ' \n'); printf '\033]2;OreoTerm/%s/%s\007' "$argv[1]" "$x"; end; function _ms_preexec --on-event fish_preexec; _ms_emit cmd "$argv[1]"; end; function _ms_postexec --on-event fish_postexec; set -l rc $status; _ms_emit host "$USER@"(hostname -s 2>/dev/null || hostname); _ms_emit $rc "$PWD"; end"#;
 
 pub fn integration() -> String {
@@ -23,6 +28,13 @@ pub fn integration() -> String {
 
 pub fn local_hostname() -> &'static str {
     static HOST: OnceLock<String> = OnceLock::new();
+    #[cfg(windows)]
+    return HOST.get_or_init(|| {
+        std::env::var("COMPUTERNAME")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    });
+    #[cfg(unix)]
     HOST.get_or_init(|| {
         let mut buf = [0u8; 256];
         let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
@@ -35,16 +47,56 @@ pub fn local_hostname() -> &'static str {
         }
     })
 }
+
+pub(super) fn quote_local(path: &str) -> String {
+    #[cfg(unix)]
+    return core_model::shell_quote_str(path);
+    #[cfg(windows)]
+    {
+        // PowerShell recognizes typographic single quotes as string delimiters.
+        let mut quoted = String::from("'");
+        for ch in path.chars() {
+            if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+                quoted.push('\'');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('\'');
+        quoted
+    }
+}
+
+#[cfg(windows)]
+fn system32() -> io::Result<PathBuf> {
+    std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32"))
+        .ok_or_else(|| io::Error::other("Missing SystemRoot"))
+}
+
 pub fn launch(ssh: Option<&[String]>, cwd: Option<PathBuf>) -> io::Result<Launch> {
     if let Some(args) = ssh {
         return Ok(Launch {
             login: None,
+            #[cfg(unix)]
             program: "/usr/bin/ssh".into(),
+            #[cfg(windows)]
+            program: system32()?
+                .join(r"OpenSSH\ssh.exe")
+                .to_string_lossy()
+                .into_owned(),
             args: args.to_vec(),
             cwd: dirs::home_dir(),
             env: terminal_env(),
         });
     }
+    #[cfg(windows)]
+    let program = std::env::var_os("ProgramFiles")
+        .map(|dir| PathBuf::from(dir).join(r"PowerShell\7\pwsh.exe"))
+        .filter(|exe| exe.is_file())
+        .unwrap_or(system32()?.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(unix)]
     let program = std::env::var("SHELL")
         .ok()
         .filter(|s| s.starts_with('/'))
@@ -60,6 +112,41 @@ fn terminal_env() -> HashMap<String, String> {
     ])
 }
 
+#[cfg(windows)]
+pub(super) fn prompt_markers(title: &str) -> Option<[String; 3]> {
+    let mut fields = title.strip_prefix("OreoTerm/ps/")?.split('/');
+    let _sequence: u64 = fields.next()?.parse().ok()?;
+    let status: i32 = fields.next()?.parse().ok()?;
+    let host = fields.next()?;
+    let cwd = fields.next()?;
+    let command = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    Some([
+        format!("OreoTerm/cmd-post/{command}"),
+        format!("OreoTerm/host/{host}"),
+        format!("OreoTerm/{status}/{cwd}"),
+    ])
+}
+
+#[cfg(windows)]
+pub(super) fn local_launch(program: String, cwd: Option<PathBuf>) -> io::Result<Launch> {
+    Ok(Launch {
+        login: None,
+        program,
+        args: vec![
+            "-NoLogo".into(),
+            "-NoExit".into(),
+            "-Command".into(),
+            include_str!("prompt.ps1").into(),
+        ],
+        cwd: cwd.or_else(dirs::home_dir),
+        env: terminal_env(),
+    })
+}
+
+#[cfg(unix)]
 pub(super) fn local_launch(program: String, cwd: Option<PathBuf>) -> io::Result<Launch> {
     let mut env = terminal_env();
     let mut args = vec!["-l".into()];
@@ -187,7 +274,7 @@ pub fn parse_ssh_command(cmd: &str) -> Option<ParsedSsh> {
         break;
     }
     let bin = words.get(i)?.rsplit('/').next()?;
-    if bin != "ssh" {
+    if bin != "ssh" && !(cfg!(windows) && bin.eq_ignore_ascii_case("ssh.exe")) {
         return None;
     }
     i += 1;
@@ -352,7 +439,7 @@ impl ShellState {
             }
             return None;
         } else if let Ok(code) = kind.parse()
-            && text.starts_with('/')
+            && (text.starts_with('/') || std::path::Path::new(&text).is_absolute())
         {
             let cwd = PathBuf::from(&text);
             self.busy = false;
@@ -475,6 +562,34 @@ impl ShellState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reports_native_paths_and_quotes_arguments() {
+        let path = r"C:\work\a'b $PATH [项目]";
+        let title = format!("OreoTerm/ps/4/1/754068/{}/646972", hex::encode(path));
+        let [cmd, host, cwd] = prompt_markers(&title).unwrap();
+        let mut shell = ShellState::default();
+        assert_eq!(
+            shell.observe(&cmd),
+            Some(ShellEvent::Cmd("dir".into(), true))
+        );
+        assert_eq!(
+            shell.observe(&host),
+            Some(ShellEvent::Host {
+                user: "u".into(),
+                host: "h".into()
+            })
+        );
+        assert_eq!(
+            shell.observe(&cwd),
+            Some(ShellEvent::Prompt {
+                status: 1,
+                cwd: path.into()
+            })
+        );
+        assert_eq!(quote_local(path), r"'C:\work\a''b $PATH [项目]'");
+        assert!(prompt_markers("OreoTerm/ps/4/1/").is_none());
+    }
     #[test]
     fn only_long_commands_produce_a_single_completion() {
         let mut shell = ShellState::default();

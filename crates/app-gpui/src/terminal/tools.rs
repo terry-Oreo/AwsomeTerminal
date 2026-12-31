@@ -285,10 +285,15 @@ impl Workspace {
                 .map(|d| d.to_string_lossy().into_owned())
                 .filter(|d| self.tool_query.is_empty() || d.to_lowercase().contains(&query))
                 .map(|d| {
-                    let quoted = core_model::shell_quote_str(&d);
+                    let quoted = shell::quote_local(&d);
+                    let cmd = if cfg!(windows) {
+                        "Set-Location -LiteralPath"
+                    } else {
+                        "cd"
+                    };
                     Hit {
                         label: d,
-                        value: Some(format!("cd {quoted}")),
+                        value: Some(format!("{cmd} {quoted}")),
                         target: None,
                     }
                 })
