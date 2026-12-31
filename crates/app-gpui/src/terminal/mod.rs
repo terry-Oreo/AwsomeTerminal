@@ -28,6 +28,8 @@ mod input;
 mod line_edit;
 mod menu;
 mod navigation;
+// Canvas coordinates and scrollbar drags share this inset.
+const PANE_INSET_Y: f32 = 12.;
 mod paint;
 mod resources;
 mod session;
@@ -1982,6 +1984,17 @@ impl Workspace {
                 tab.layout
                     .arrange(area, &mut Vec::new(), &mut rects, &mut bars);
             }
+            let colors = self.prefs.colors();
+            let split = rects.len() > 1;
+            let high_contrast = self.prefs.minimum_contrast() || theme::increase_contrast();
+            let base = gpui::rgb(colors.base);
+            let shade = if theme::contrast(base, gpui::rgb(0xffffff))
+                > theme::contrast(base, gpui::rgb(0))
+            {
+                theme::tint(gpui::rgb(0), 0.16)
+            } else {
+                theme::tint(gpui::rgb(0xffffff), 0.14)
+            };
             for (i, b) in rects {
                 let view = cx.entity();
                 let focused = i == tab.active;
@@ -2016,7 +2029,8 @@ impl Workspace {
                     .w(b.size.width)
                     .h(b.size.height)
                     .overflow_hidden()
-                    .p(px(10.))
+                    .px(px(if b.size.width < px(480.) { 10. } else { 16. }))
+                    .py(px(PANE_INSET_Y))
                     .cursor_text()
                     .when(
                         self.hovered_link
@@ -2031,7 +2045,7 @@ impl Workspace {
                     .on_drop(cx.listener(move |s, paths: &gpui::ExternalPaths, w, cx| {
                         s.drop_files_on_pane(i, paths.paths(), w, cx);
                     }))
-                    .when(focused && tab.panes.len() > 1 && !self.maximized, |d| {
+                    .when(focused && split && high_contrast, |d| {
                         // Overlay the focus marker without shifting the PTY grid on a focus change.
                         d.child(
                             div()
@@ -2040,7 +2054,7 @@ impl Workspace {
                                 .left_0()
                                 .w_full()
                                 .h(px(2.))
-                                .bg(theme::accent_cyan()),
+                                .bg(gpui::rgb(colors.foreground)),
                         )
                     })
                     .on_mouse_down(
@@ -2117,12 +2131,18 @@ impl Workspace {
                             },
                         )
                         .size_full(),
-                    );
+                    )
+                    .when(!focused && split && !high_contrast, |d| {
+                        d.child(div().absolute().inset_0().bg(shade))
+                    });
                 panes = panes.child(pane.children(self.history_controls(&tab.panes[i], b, cx)));
             }
             // The divider sits on terminal content, which may have the opposite
             // appearance from the rest of the window.
-            let divider_color = theme::tint(gpui::rgb(self.prefs.colors().foreground), 0.25);
+            let divider_color = theme::tint(
+                gpui::rgb(colors.foreground),
+                if high_contrast { 0.6 } else { 0.19 },
+            );
             for (n, divider) in bars.into_iter().enumerate() {
                 let b = divider.bar;
                 panes = panes.child(

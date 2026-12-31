@@ -119,10 +119,13 @@ impl Workspace {
                 .and_then(|tab| tab.panes.iter().find(|pane| pane.session.id == id))
         {
             let mut term = pane.session.term.lock();
-            if let Some(rail) = Rail::new(&term, f32::from(pane.bounds.size.height) + 20.) {
+            if let Some(rail) = Rail::new(
+                &term,
+                f32::from(pane.bounds.size.height) + 2. * PANE_INSET_Y,
+            ) {
                 rail.seek(
                     &mut term,
-                    f32::from(event.position.y - pane.bounds.top()) + 10. - TOP,
+                    f32::from(event.position.y - pane.bounds.top()) + PANE_INSET_Y - TOP,
                     grip,
                 );
                 cx.notify();
@@ -240,12 +243,19 @@ impl Workspace {
                     .top(px(rail.start()))
                     .right(px(3.))
                     .h(px(rail.thumb))
-                    .w(px(4.))
+                    .w(px(if expanded { 4. } else { 3. }))
                     .rounded(px(2.))
                     .bg(if expanded {
                         accent
                     } else {
-                        theme::tint(ink, 0.45)
+                        theme::tint(
+                            ink,
+                            if theme::increase_contrast() {
+                                0.7
+                            } else {
+                                0.36
+                            },
+                        )
                     }),
             );
         Some(

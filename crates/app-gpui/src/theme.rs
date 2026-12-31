@@ -516,6 +516,10 @@ pub fn refresh_display_preferences() {
     }
 }
 
+pub fn increase_contrast() -> bool {
+    DISPLAY.get().increase_contrast
+}
+
 pub fn reduce_transparency() -> bool {
     DISPLAY.get().reduce_transparency
 }
