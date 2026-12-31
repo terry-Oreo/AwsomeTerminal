@@ -1,14 +1,23 @@
 //! OpenSSH calls this binary as SSH_ASKPASS. The environment only contains
 //! a private socket path. The password travels over local IPC, never PTY input.
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::{
+    fd::AsRawFd,
+    unix::net::{UnixListener, UnixStream},
+};
 use std::{
     env, fs,
     io::{self, Read, Write},
-    os::fd::AsRawFd,
-    os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     time::Duration,
 };
+#[cfg(windows)]
+use uds_windows::{UnixListener, UnixStream};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::direct_child;
 
 const CHANNEL: &str = "OREOTERM_ASKPASS_SOCKET";
 
@@ -77,6 +86,7 @@ impl Broker {
     }
 }
 
+#[cfg(unix)]
 fn direct_child(stream: &UnixStream, ssh_pid: u32) -> bool {
     let mut pid: libc::pid_t = 0;
     let mut len = std::mem::size_of_val(&pid) as libc::socklen_t;
@@ -139,6 +149,15 @@ pub(crate) fn run_if_requested() -> io::Result<()> {
     }
     // Keep unknown-host confirmation, MFA, passphrases and wrong-password
     // retries interactive. OpenSSH captures stdout, so use the controlling tty.
+    #[cfg(windows)]
+    windows::interactive(&prompt, &mode)?;
+    #[cfg(unix)]
+    interactive(&prompt, &mode)?;
+    std::process::exit(0)
+}
+
+#[cfg(unix)]
+fn interactive(prompt: &str, mode: &str) -> io::Result<()> {
     if mode == "none" {
         writeln!(
             fs::OpenOptions::new().write(true).open("/dev/tty")?,
@@ -169,13 +188,41 @@ pub(crate) fn run_if_requested() -> io::Result<()> {
         std::process::exit(1)
     }
     let bytes = unsafe { std::ffi::CStr::from_ptr(answer) }.to_bytes();
-    io::stdout().write_all(bytes)?;
-    std::process::exit(0)
+    io::stdout().write_all(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn broker_authenticates_only_the_expected_child() {
+        const FIXTURE: &str = "OREOTERM_TEST_ASKPASS_SOCKET";
+        if let Some(path) = env::var_os(FIXTURE) {
+            let answer = request(path.into(), "demo@host's password: ").unwrap();
+            assert_eq!(answer, "dummy");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ask");
+        let mut launch = super::super::shell::launch(None, None).unwrap();
+        launch.login = Some(Login {
+            user: "demo".into(),
+            host: "host".into(),
+            password: "dummy".into(),
+        });
+        let broker = Broker::prepare(&mut launch, path.clone()).unwrap().unwrap();
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert!(!direct_child(&a, std::process::id()));
+        let mut child = std::process::Command::new(env::current_exe().unwrap())
+            .arg("broker_authenticates_only_the_expected_child")
+            .env(FIXTURE, path)
+            .spawn()
+            .unwrap();
+        assert!(broker.respond(std::process::id()).unwrap());
+        assert!(child.wait().unwrap().success());
+    }
+
     #[test]
     fn rejects_other_prompts() {
         let login = Login {
