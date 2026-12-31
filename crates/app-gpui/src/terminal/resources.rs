@@ -810,29 +810,34 @@ impl Workspace {
             if let Some(age) = &age {
                 label.push_str(&format!(" · {age}"));
             }
-            return div().flex_none().child(
-                div()
-                    .id("status-resources")
-                    .role(gpui::Role::Button)
-                    .aria_label(label.clone())
-                    .aria_expanded(self.monitor.details)
-                    .tooltip(tabs::hint(label))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_details(cx)))
-                    .w(px(28.))
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .text_color(theme::text_secondary())
-                    .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                    .when(self.monitor.details, |d| {
-                        d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
-                    })
-                    .when(age.is_some(), |d| d.text_color(theme::accent_amber()))
-                    .child(Icon::Activity.view(16.)),
-            );
+            return div()
+                .flex_none()
+                .pr(px(8.))
+                .border_r_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .id("status-resources")
+                        .role(gpui::Role::Button)
+                        .aria_label(label.clone())
+                        .aria_expanded(self.monitor.details)
+                        .tooltip(tabs::hint(label))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|s, _, _, cx| s.toggle_resource_details(cx)))
+                        .w(px(28.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .text_color(theme::text_secondary())
+                        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                        .when(self.monitor.details, |d| {
+                            d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
+                        })
+                        .when(age.is_some(), |d| d.text_color(theme::accent_amber()))
+                        .child(Icon::Activity.view(16.)),
+                );
         }
         let mut bar = div()
             .flex_none()

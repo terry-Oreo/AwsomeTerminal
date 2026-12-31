@@ -28,8 +28,6 @@ mod input;
 mod line_edit;
 mod menu;
 mod navigation;
-// Canvas coordinates and scrollbar drags share this inset.
-const PANE_INSET_Y: f32 = 12.;
 mod paint;
 mod resources;
 mod session;
@@ -59,6 +57,9 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use session::Session;
 use std::{path::PathBuf, sync::Arc};
+
+// Canvas coordinates and scrollbar drags share this inset.
+const PANE_INSET_Y: f32 = 12.;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -2188,7 +2189,7 @@ impl Workspace {
             )
             .h(px(options.height()))
             .flex_none()
-            .px(px(12.))
+            .px(px(14.))
             .flex()
             .gap(px(8.))
             .items_center()
@@ -2260,8 +2261,21 @@ impl Workspace {
                             |d, (path, label)| {
                                 d.tooltip(tabs::hint(path.display().to_string()))
                                     .when(options.shows(Item::Host), |d| {
-                                        d.child(div().text_color(theme::text_muted()).child("·"))
+                                        d.child(
+                                            div()
+                                                .w(px(1.))
+                                                .h(px(12.))
+                                                .mx(px(4.))
+                                                .flex_none()
+                                                .bg(theme::border()),
+                                        )
                                     })
+                                    .child(
+                                        Icon::Folder
+                                            .view(13.)
+                                            .flex_none()
+                                            .text_color(theme::text_muted()),
+                                    )
                                     .child(
                                         div()
                                             .min_w_0()
@@ -2300,7 +2314,7 @@ impl Workspace {
             }
         }
         let mcp_badge = self.mcp_badge(cx);
-        let mut reserved = if mcp_badge.is_some() { 100. } else { 0. };
+        let mut reserved = if mcp_badge.is_some() { 132. } else { 0. };
         if let Some(message) = self.status_message() {
             let persistent = self.terminal_error.is_some();
             let hint = message.to_owned();
@@ -2339,7 +2353,6 @@ impl Workspace {
                     .child(tf!("已复制", "Copied")),
             );
         }
-        status = status.children(mcp_badge);
         let show_font = options.shows(Item::Font)
             && self.status_message().is_none()
             && (!options.expanded || width >= px(1220.) || options.metrics().count() <= 2);
@@ -2364,7 +2377,7 @@ impl Workspace {
                     .child(format!("{} pt  ·  UTF-8", self.prefs.font_size)),
             );
         }
-        root.child(status)
+        root.child(status.children(mcp_badge))
     }
 }
 
