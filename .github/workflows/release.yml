@@ -1,80 +1,112 @@
-name: Release macOS
+name: Release OreoTerm
 
 on:
   push:
-    tags:
-      - '*'
+    tags: ['[0-9]*.[0-9]*.[0-9]*', 'v[0-9]*.[0-9]*.[0-9]*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish'
+        description: Existing version tag
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release-macos:
-    runs-on: macos-15
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            platform: macos-arm64
+          - os: windows-2025
+            platform: windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      AWS_LC_SYS_PREBUILT_NASM: '1'
     steps:
-      - name: Checkout repository (SHA-256 compatible)
+      - name: Check out the exact version tag (SHA-256 compatible)
+        shell: bash
         run: |
           set -euo pipefail
-          git --version
-          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-          git clone --depth 1 --branch "$TAG" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
-          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
-
-      - name: Ensure stable Rust toolchain
+          [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git -c core.autocrlf=false clone --depth=1 --branch "$TAG" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$(git rev-parse HEAD)" = "$GITHUB_SHA"; fi
+          test "$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)" = "${TAG#v}"
+      - name: Prepare stable Rust
         run: |
-          set -euo pipefail
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.cargo/bin:$PATH"
-          rustup update stable --no-self-update
+          rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-          rustc --version
-          cargo --version
-
-      - name: Verify and unpack bundled rclone
+      - name: Build, sign and validate Apple Silicon bundles
+        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
-          cd "$RUNNER_TEMP"
           dist=rclone-v1.76.1-osx-arm64
-          curl -fSL --retry 3 "https://downloads.rclone.org/v1.76.1/$dist.zip" -o "$dist.zip"
-          echo "f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292  $dist.zip" | shasum -a 256 -c -
-          unzip -q "$dist.zip"
-          echo "OREOTERM_RCLONE_DIST=$RUNNER_TEMP/$dist" >> "$GITHUB_ENV"
-
-      - name: Build and package macOS release
-        run: |
-          set -euo pipefail
-          VERSION="${TAG#v}"
-          sh scripts/package-macos-release.sh "$VERSION"
+          (
+            cd "$RUNNER_TEMP"
+            curl -fsSL --retry 3 "https://downloads.rclone.org/v1.76.1/$dist.zip" -o "$dist.zip"
+            echo "f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292  $dist.zip" | shasum -a 256 -c -
+            unzip -q "$dist.zip"
+          )
+          version="${TAG#v}"
+          OREOTERM_RCLONE_DIST="$RUNNER_TEMP/$dist" sh scripts/package-macos-release.sh "$version"
+          test "$(lipo -archs target/OreoTerm.app/Contents/MacOS/OreoTerm)" = arm64
           codesign --verify --deep --strict target/OreoTerm.app
           codesign --verify --strict target/OreoTerm.app/Contents/Helpers/rclone
+          cp "docs/releases/$version.md" target/release-dist/notes.md
           cd target/release-dist
-          shasum -a 256 -c SHA256SUMS.txt
-          hdiutil verify "OreoTerm-$VERSION-macos-arm64.dmg"
-          unzip -tq "OreoTerm-$VERSION-macos-arm64.zip"
+          mv SHA256SUMS.txt SHA256SUMS-macos.txt
+          shasum -a 256 -c SHA256SUMS-macos.txt
+          hdiutil verify "OreoTerm-$version-macos-arm64.dmg"
+          unzip -tq "OreoTerm-$version-macos-arm64.zip"
+      - name: Build and validate Windows x64 portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package-windows-release.ps1 -Version $env:TAG
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oreoterm-${{ matrix.platform }}
+          path: target/release-dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
-      - name: Publish GitHub Release
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: oreoterm-*
+          merge-multiple: true
+          path: dist
+      - name: Verify both platforms before publishing
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          VERSION="${TAG#v}"
-          if [[ -f "docs/releases/$VERSION.md" ]]; then
-            gh release create "$TAG" target/release-dist/* \
-              --verify-tag --title "OreoTerm $VERSION" \
-              --notes-file "docs/releases/$VERSION.md"
-          elif gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" target/release-dist/* --clobber
-          else
-            gh release create "$TAG" target/release-dist/* \
-              --title "OreoTerm $VERSION" \
-              --generate-notes \
-              --notes "macOS Apple Silicon (arm64) release bundle (ad-hoc signed; on first launch, right-click OreoTerm.app -> Open if macOS Gatekeeper prompts)."
+          version="${TAG#v}"
+          files=("OreoTerm-$version-macos-arm64.dmg" "OreoTerm-$version-macos-arm64.zip" "OreoTerm-$version-windows-x64.zip")
+          sha256sum -c SHA256SUMS-macos.txt
+          sha256sum -c SHA256SUMS-windows.txt
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --verify-tag --title "OreoTerm $version" --notes-file notes.md
           fi
+          gh release upload "$TAG" "${files[@]}" SHA256SUMS.txt --clobber
+          gh release edit "$TAG" --title "OreoTerm $version" --notes-file notes.md --draft=false
