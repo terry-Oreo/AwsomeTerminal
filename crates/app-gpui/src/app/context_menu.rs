@@ -1,5 +1,16 @@
 use super::*;
 
+fn shortcut(command: FileCommand, file: bool) -> Option<String> {
+    use FileCommand::*;
+    match command {
+        CopyAcross => Some(if cfg!(windows) { "Ctrl+C" } else { "⌘C" }.into()),
+        PasteAcross => Some(if cfg!(windows) { "Ctrl+V" } else { "⌘V" }.into()),
+        QuickLook if !cfg!(windows) => Some(tf!("空格", "Space")),
+        Preview if cfg!(windows) && file => Some(tf!("空格", "Space")),
+        _ => None,
+    }
+}
+
 impl MySftpApp {
     pub(super) fn render_context_menu(
         &self,
@@ -9,14 +20,25 @@ impl MySftpApp {
     ) -> impl IntoElement {
         let vp = window.viewport_size();
         use FileCommand::*;
+        let file = matches!(&menu.target, ContextTarget::Entry(entry) if entry.is_file());
         let item = |id: &'static str, label: String, cmd: FileCommand| {
-            self.can_command(cmd).then(|| {
+            // Space uses the built-in preview on Windows. Show it just once.
+            (self.can_command(cmd) && !(cfg!(windows) && cmd == QuickLook)).then(|| {
                 menu_item(
                     id,
                     label,
                     (cmd == Delete).then(theme::accent_red),
                     cx.listener(move |s, _, w, cx| s.command(cmd, w, cx)),
                 )
+                .when_some(shortcut(cmd, file), |d, key| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(theme::text_secondary())
+                            .child(key),
+                    )
+                })
             })
         };
 
@@ -29,11 +51,11 @@ impl MySftpApp {
             .overflow_y_scroll()
             .w(px(268.))
             .p(px(5.))
-            .rounded(px(10.))
+            .rounded(px(8.))
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_strong())
-            .shadow_lg()
+            .shadow_md()
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -81,21 +103,17 @@ impl MySftpApp {
                     tf!("复制限时下载链接…", "Copy Temporary Download Link…"),
                     Share,
                 ))
-                .children(item(
-                    "quick-look",
-                    tf!("快速查看    空格", "Quick Look    Space"),
-                    QuickLook,
-                ))
+                .children(item("quick-look", tf!("快速查看", "Quick Look"), QuickLook))
                 .children(item(
                     "copy-across",
-                    tf!("复制到其他标签    ⌘C", "Copy to Other Tab    ⌘C"),
+                    tf!("复制到其他标签", "Copy to Other Tab"),
                     CopyAcross,
                 ));
         }
         if cx.try_global::<relay::Clipboard>().is_some() {
             panel = panel.children(item(
                 "paste-across",
-                tf!("粘贴到当前目录    ⌘V", "Paste in Current Folder    ⌘V"),
+                tf!("粘贴到当前目录", "Paste in Current Folder"),
                 PasteAcross,
             ));
         }
@@ -133,7 +151,6 @@ impl MySftpApp {
                 } else {
                     tr("在本地编辑器编辑 (保存自动回传)")
                 };
-                panel = panel.child(menu_section_title(title));
                 let id = if folder {
                     "ctx-open-dir"
                 } else {
@@ -147,6 +164,9 @@ impl MySftpApp {
                     .take(5)
                     .enumerate()
                 {
+                    if i == 0 {
+                        panel = panel.child(menu_divider()).child(menu_section_title(title));
+                    }
                     let path = entry.path.clone();
                     let label = if folder {
                         tf!("用 {} 打开文件夹", "Open Folder in {}", tr(&ed.name))
@@ -229,7 +249,9 @@ impl MySftpApp {
             }
             ContextTarget::CurrentDir => {
                 let cur_dir = self.browser.current_dir.clone();
-                panel = panel.child(menu_section_title(tr("当前文件夹操作")));
+                panel = panel
+                    .child(menu_divider())
+                    .child(menu_section_title(tr("当前文件夹操作")));
                 for (i, ed) in self
                     .bridge
                     .editors
@@ -254,7 +276,6 @@ impl MySftpApp {
                     ));
                 }
                 panel = panel
-                    .child(menu_divider())
                     .children(item("ctx-new-dir", tr("新建文件夹").into(), NewFolder))
                     .children(item("ctx-new-file", tr("新建空文件").into(), NewFile))
                     .children(item(
@@ -292,4 +313,20 @@ impl MySftpApp {
                     .child(panel),
             )
     }
+}
+
+#[test]
+fn file_menu_uses_the_platform_copy_and_preview_shortcuts() {
+    use FileCommand::*;
+    assert_eq!(
+        shortcut(CopyAcross, true).as_deref(),
+        Some(if cfg!(windows) { "Ctrl+C" } else { "⌘C" })
+    );
+    assert_eq!(
+        shortcut(PasteAcross, false).as_deref(),
+        Some(if cfg!(windows) { "Ctrl+V" } else { "⌘V" })
+    );
+    assert_eq!(shortcut(Preview, true).is_some(), cfg!(windows));
+    assert_eq!(shortcut(QuickLook, true).is_some(), !cfg!(windows));
+    assert!(shortcut(Preview, false).is_none());
 }

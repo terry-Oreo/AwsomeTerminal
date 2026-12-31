@@ -2194,22 +2194,26 @@ fn menu_item(
     label: impl Into<SharedString>,
     accent: Option<gpui::Rgba>,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     let label = label.into();
     div()
         .id(id)
         .role(gpui::Role::MenuItem)
         .aria_label(label.clone())
         .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.))
         .px(px(10.))
-        .py(px(5.))
-        .rounded(px(6.))
+        .min_h(px(27.))
+        .py(px(3.))
+        .rounded(px(5.))
         .text_size(px(13.))
         .text_color(accent.unwrap_or_else(theme::text_primary))
         .cursor_pointer()
         .hover(|s| s.bg(theme::bg_hover()))
         .map(|d| bind_press(d, on_click))
-        .child(label)
+        .child(div().flex_1().min_w_0().child(label))
 }
 
 fn field(icon: Icon, label: &'static str, input: &Entity<TextInput>) -> gpui::Div {
