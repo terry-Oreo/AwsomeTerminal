@@ -266,6 +266,7 @@ dependencies = [
  "mach2",
  "objc2 0.6.5",
  "percent-encoding",
+ "polling",
  "proto-s3",
  "proto-sftp",
  "raw-window-handle",
@@ -281,10 +282,12 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "uds_windows",
  "unicode-segmentation",
  "unicode-width",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1086,8 +1089,10 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4987,6 +4992,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
