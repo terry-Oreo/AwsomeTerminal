@@ -18,6 +18,7 @@ use tokio::{
     runtime::{Builder, Runtime},
     sync::{Semaphore, mpsc},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 type ResponseBody = Response<Full<Bytes>>;
@@ -56,8 +57,10 @@ impl Endpoint {
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let finished = CancellationToken::new();
+                    let _end = finished.drop_guard_ref();
                     let service = service_fn(|req| async {
-                        Ok::<_, Infallible>(respond(req, &auth, &tx).await)
+                        Ok::<_, Infallible>(respond(req, &auth, &tx, &finished).await)
                     });
                     let conn = http1::Builder::new()
                         .keep_alive(false)
@@ -152,6 +155,7 @@ async fn respond(
     req: Request<Incoming>,
     auth: &Auth,
     tx: &mpsc::Sender<server::Request>,
+    finished: &CancellationToken,
 ) -> ResponseBody {
     let (parts, body) = req.into_parts();
     let headers = &parts.headers;
@@ -214,7 +218,7 @@ async fn respond(
     };
     let mut legacy = (version != MODERN).then_some(version);
     let Some(response) = dispatch(req, &mut legacy, async |tool| {
-        server::invoke(tx, tool).await
+        server::invoke(tx, tool, finished).await
     })
     .await
     else {
@@ -321,10 +325,11 @@ mod tests {
         }
         assert!(rx.try_recv().is_err());
         let worker = std::thread::spawn(move || {
-            while let Some(req) = rx.blocking_recv() {
-                assert!(matches!(req.tool, Tool::ListSessions {}));
-                req.reply.send(Ok(json!({"sessions":[]}))).unwrap();
-            }
+            let req = rx.blocking_recv().unwrap();
+            assert!(matches!(req.tool, Tool::ListSessions {}));
+            assert!(!req.finished.is_cancelled());
+            req.reply.send(Ok(json!({"sessions":[]}))).unwrap();
+            req.finished
         });
         let (status, text) = request(
             &endpoint,
@@ -336,7 +341,7 @@ mod tests {
         let res: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(res["result"]["structuredContent"], json!({"sessions":[]}));
         assert_eq!(res["result"]["resultType"], "complete");
+        server::assert_finished(worker.join().unwrap());
         drop(endpoint);
-        worker.join().unwrap();
     }
 }

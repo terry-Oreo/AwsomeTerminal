@@ -10,7 +10,11 @@ use alacritty_terminal::{
 };
 use gpui::{AnyWindowHandle, App, Context};
 use serde_json::{Value, json};
-use std::{cell::Cell, io, rc::Rc};
+use std::{
+    cell::Cell,
+    io,
+    rc::{Rc, Weak},
+};
 use uuid::Uuid;
 
 // The listeners belong to the app, not to the first window (which can close
@@ -19,8 +23,8 @@ struct Service(Option<Running>);
 impl gpui::Global for Service {}
 
 struct Running {
-    stdio: Server,
-    http: super::Endpoint,
+    stdio: Rc<Server>,
+    http: Rc<super::Endpoint>,
     last_window: Cell<AnyWindowHandle>,
     generation: Rc<()>,
 }
@@ -30,7 +34,7 @@ fn running(cx: &App) -> Option<&Running> {
 }
 
 pub(in crate::terminal) fn http_endpoint(cx: &App) -> Option<&super::Endpoint> {
-    running(cx).map(|service| &service.http)
+    running(cx).map(|service| service.http.as_ref())
 }
 
 pub(super) fn activities(cx: &App) -> Option<(&super::Activity, &super::Activity)> {
@@ -42,20 +46,31 @@ impl Running {
         let (stdio, local) = Server::bind(&host::private_dir()?)?;
         let (http, remote) = super::Endpoint::start()?;
         let service = Self {
-            stdio,
-            http,
+            stdio: Rc::new(stdio),
+            http: Rc::new(http),
             last_window: Cell::new(window),
             generation: Rc::new(()),
         };
-        service.handle(local, service.stdio.activity.clone(), cx);
-        service.handle(remote, service.http.activity.clone(), cx);
+        service.handle(
+            local,
+            service.stdio.activity.clone(),
+            Rc::downgrade(&service.stdio),
+            cx,
+        );
+        service.handle(
+            remote,
+            service.http.activity.clone(),
+            Rc::downgrade(&service.http),
+            cx,
+        );
         Ok(service)
     }
 
-    fn handle(
+    fn handle<T: 'static>(
         &self,
         mut requests: tokio::sync::mpsc::Receiver<Request>,
         activity: super::Activity,
+        transport: Weak<T>,
         cx: &App,
     ) {
         let generation = Rc::downgrade(&self.generation);
@@ -67,11 +82,22 @@ impl Running {
                     if req.reply.is_closed() || generation.upgrade().is_none() {
                         return;
                     }
+                    let keep_alive = transport.upgrade();
                     let listed = matches!(req.tool, Tool::ListSessions {});
                     let result = execute_in_app(cx, req.tool);
                     let ok = result.is_ok();
                     if req.reply.send(result).is_ok() && ok {
                         activity.record(listed, cx);
+                    }
+                    if generation.upgrade().is_none() {
+                        // The stop command revoked this generation synchronously.
+                        // Keep just its transport alive until the bounded request
+                        // finishes writing the response or times out.
+                        cx.spawn(async move |_| {
+                            req.finished.cancelled().await;
+                            drop(keep_alive);
+                        })
+                        .detach();
                     }
                 });
             }
@@ -211,6 +237,11 @@ fn run_command(cx: &mut App, id: &str) -> Reply {
                 // Always dispatch the same action as a shortcut, including the
                 // existing file selection, panel focus and confirmation checks.
                 s.action(action, w, cx);
+                if running(cx).is_none()
+                    && let Some(err) = &s.error
+                {
+                    return Err(err.clone());
+                }
                 Ok(json!({"command_id":id,"dispatched":true}))
             })
         })
@@ -525,10 +556,13 @@ mod tests {
             thread::scope(|scope| {
                 let task = scope.spawn(|| exchange(&path, tool));
                 let req = requests.blocking_recv().unwrap();
+                assert!(!req.finished.is_cancelled());
                 req.reply
                     .send(execute([(tabs, Some(0))], req.tool))
                     .unwrap();
-                task.join().unwrap()
+                let result = task.join().unwrap();
+                crate::terminal::mcp::server::assert_finished(req.finished);
+                result
             })
         };
         let sessions = call(&tabs, list()).unwrap();
