@@ -95,7 +95,7 @@ pub(crate) fn english_label(label: &str) -> &str {
         "查看 HTTP 配置" => "Show HTTP Configuration",
         "返回手动配置" => "Return to Manual Configuration",
         "复制所选配置、路径或 URL" => "Copy Selected Configuration, Path or URL",
-        "停止本机 HTTP 服务" => "Stop Local HTTP Service",
+        "关闭 MCP 服务" => "Turn off MCP",
         "应用与窗口" => "Application & Windows",
         "最小化" => "Minimize",
         "缩放窗口" => "Zoom Window",
@@ -510,8 +510,8 @@ pub(crate) fn english_label(label: &str) -> &str {
         "配置文件" => "Config file",
         "启动命令" => "Command",
         "保留配置" => "Keep setup",
-        "无需手动合并。下一步只授权测试分屏。" => {
-            "No manual merge needed. Share only a test pane in the next step."
+        "无需手动合并。请重新加载客户端。" => {
+            "No manual merge needed. Reload your client."
         }
         "手动配置" => "Manual setup",
         "一键配置" => "Quick setup",
@@ -519,11 +519,12 @@ pub(crate) fn english_label(label: &str) -> &str {
         "确认移除" => "Confirm removal",
         "确认写入" => "Confirm installation",
         "当前用户" => "Current user",
-        "不会自动共享分屏。" => "Panes stay private by default.",
+        "配置客户端不会更改 MCP 开关。" => {
+            "Client setup does not change the MCP switch."
+        }
         "配置向导" => "Setup guide",
         "退出向导" => "Exit guide",
         "配置客户端" => "Configure client",
-        "授权分屏" => "Share a pane",
         "验证连接" => "Verify connection",
         "下一步" => "Next",
         "上一步" => "Back",
@@ -544,13 +545,9 @@ pub(crate) fn english_label(label: &str) -> &str {
         "在本机客户端中添加 URL 和 Bearer 令牌，令牌请单独填写。" => {
             "Enter the URL and Bearer token separately in your local client."
         }
-        "建议先选一个不含敏感信息的分屏并设为「只读」。验证连接无需读写权限。" => {
-            "Start with a pane free of sensitive data. Read-only access is enough to verify setup."
-        }
-        "请返回第一步开启 HTTP 服务。" => "Go back to step 1 to start HTTP.",
-        "请先授权一个分屏。" => "Share a pane to continue.",
-        "请仅调用 OreoTerm 的 list_sessions 列出已共享分屏，不读取屏幕，不发送输入。" => {
-            "Only call OreoTerm list_sessions to list shared panes. Do not read screens or send input."
+        "请先开启 MCP。" => "Turn on MCP first.",
+        "请仅调用 OreoTerm 的 list_sessions 列出所有终端，不读取屏幕，不发送输入。" => {
+            "Only call OreoTerm list_sessions to list all terminals. Do not read screens or send input."
         }
         "在已配置的客户端中发送下方提示，收到新请求后此页自动更新。" => {
             "Send the prompt below in your configured client. This page updates when a new request arrives."
@@ -562,7 +559,6 @@ pub(crate) fn english_label(label: &str) -> &str {
             "If still waiting, check the command path and --mcp argument, then reload the server."
         }
         "终端共享" => "Terminal sharing",
-        "停止 HTTP" => "Stop HTTP",
         "客户端配置" => "Client configuration",
         "复制配置" => "Copy config",
         "手动填写" => "Manual",
@@ -584,19 +580,13 @@ pub(crate) fn english_label(label: &str) -> &str {
         "仅限本机。请求头使用 Authorization: Bearer <令牌>。每次开启都会更换地址和令牌。" => {
             "Local only. Send Authorization: Bearer <token>. Each start issues a fresh URL and token."
         }
-        "选择允许 AI 访问的终端分屏" => "Choose which terminal panes AI can access",
-        "共享后，本机同一用户的程序可以读取屏幕和回滚记录，包括共享前的内容。" => {
-            "Apps running as your local user can read the screen and scrollback, including earlier output."
+        "开启 MCP" => "Turn on MCP",
+        "关闭 MCP" => "Turn off MCP",
+        "所有窗口共用此开关，重启后保留。开启后自动共享当前和新建的所有本地及 SSH 分屏。" => {
+            "This setting applies to all windows and persists across restarts. It shares all current and future local and SSH panes."
         }
-        "读写允许直接执行命令，包括在 SSH 会话中。请仅共享可信分屏。" => {
-            "Write access allows commands to run directly, including over SSH. Share trusted panes only."
-        }
-        "不共享" => "Off",
-        "只读" => "Read only",
-        "读写" => "Read & write",
-        "没有运行中的终端会话" => "No running terminal sessions",
-        "仅本次共享。关闭分屏或退出应用后，需重新授权。" => {
-            "Sharing ends when you close the pane or quit OreoTerm."
+        "同一用户的本机程序和持有 HTTP 令牌的应用可读取历史输出、输入命令和操作应用。请仅在信任这些程序时开启。" => {
+            "Programs running as your user and clients with the HTTP token can read earlier output, issue commands and control the app. Only enable this if you trust them."
         }
         "分屏与会话" => "Panes & Sessions",
         "快捷键" => "Shortcuts",

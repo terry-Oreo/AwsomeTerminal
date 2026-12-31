@@ -299,7 +299,7 @@ pub(super) const COMMANDS: &[Command] = &[
     command("mcp_manual", "MCP 配置", "返回手动配置", "", Action::Options(OptionCommand::Mcp(McpCommand::Manual))),
     command("mcp_copy", "MCP 配置", "复制所选配置、路径或 URL", "", Action::Options(OptionCommand::Mcp(McpCommand::Copy))),
     command("mcp_copy_test", "MCP 配置", "复制验证提示", "", Action::Options(OptionCommand::Mcp(McpCommand::CopyTest))),
-    command("mcp_stop_http", "MCP 配置", "停止本机 HTTP 服务", "", Action::Options(OptionCommand::Mcp(McpCommand::StopHttp))),
+    command("mcp_stop_http", "MCP 配置", "关闭 MCP 服务", "", Action::Options(OptionCommand::Mcp(McpCommand::Stop))),
     command("host_search", "SSH 主机", "搜索主机", "", Action::Host(HostCommand::Search)),
     command("host_clear", "SSH 主机", "清除主机筛选", "", Action::Host(HostCommand::Clear)),
     command("host_refresh", "SSH 主机", "刷新主机列表", "", Action::Host(HostCommand::Refresh)),

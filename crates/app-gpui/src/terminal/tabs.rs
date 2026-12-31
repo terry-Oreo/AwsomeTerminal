@@ -643,8 +643,6 @@ impl Workspace {
                 for pane in &mut tab.panes {
                     *pane.event_owner.borrow_mut() = Some(cx.weak_entity());
                     self.next_id = self.next_id.max(pane.id + 1);
-                    // Grants belong to the source window's MCP server.
-                    pane.mcp = None;
                     pane.mouse_down = None;
                 }
                 self.prefs.selected = tab.profile;
@@ -793,20 +791,10 @@ impl Workspace {
     }
 
     pub(super) fn grant_label(&self, i: usize) -> Option<gpui::Div> {
-        let mut grants = self
-            .tabs
-            .get(i)?
-            .panes
-            .iter()
-            .filter(|p| !p.exited)
-            .filter_map(|p| p.mcp.as_ref());
-        let writable = grants.clone().any(|g| g.access == mcp::Access::ReadWrite);
-        grants.next()?;
-        let color = if writable {
-            theme::accent_amber()
-        } else {
-            theme::accent_cyan()
-        };
+        if !self.prefs.mcp_enabled || !self.tabs.get(i)?.panes.iter().any(|p| !p.exited) {
+            return None;
+        }
+        let color = theme::accent_amber();
         Some(
             div()
                 .flex_none()
@@ -815,7 +803,7 @@ impl Workspace {
                 .bg(theme::tint(color, 0.1))
                 .text_size(px(11.))
                 .text_color(color)
-                .child(if writable { "MCP RW" } else { "MCP R" }),
+                .child("MCP RW"),
         )
     }
 

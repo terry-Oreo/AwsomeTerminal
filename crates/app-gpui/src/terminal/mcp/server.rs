@@ -1,4 +1,4 @@
-//! One bounded request at a time. Only the GPUI task may resolve a grant
+//! One bounded request at a time. Only the GPUI task may resolve a session
 //! or enqueue PTY input. A timed-out request must not run later on the UI.
 use super::{MAX_REPLY, MAX_REQUEST, Reply, SOCKET, Tool};
 #[cfg(unix)]
@@ -195,7 +195,8 @@ mod windows {
 #[cfg(all(test, windows))]
 #[test]
 fn windows_stdio_uses_a_private_single_instance_socket() {
-    let dir = tempfile::tempdir().unwrap();
+    // Windows AF_UNIX accepts at most 107 bytes, even when TEMP is longer.
+    let dir = tempfile::tempdir_in(".").unwrap();
     let path = dir.path().join(SOCKET);
     let (server, mut requests) = Server::bind(dir.path()).unwrap();
     assert!(Server::bind(dir.path()).is_err());

@@ -1,4 +1,4 @@
-//! Optional stateless Streamable HTTP. Bind an ephemeral loopback port and
+//! Stateless Streamable HTTP. Bind an ephemeral loopback port and
 //! issue a new bearer token each time the user enables the listener.
 use super::{LEGACY, MAX_REQUEST, MODERN, dispatch, error, metadata_version, server, unsupported};
 use base64::{Engine, engine::general_purpose::STANDARD};

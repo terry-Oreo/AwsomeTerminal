@@ -250,8 +250,8 @@ fn results(query: &str) -> Vec<Entry> {
         (
             Mcp,
             "mcp",
-            "MCP 服务和分屏权限",
-            "MCP service and pane access",
+            "MCP 服务和客户端配置",
+            "MCP service and client setup",
             "共享 配置 读写 ai http stdio",
         ),
     ] {

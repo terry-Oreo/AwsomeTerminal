@@ -79,6 +79,7 @@ pub struct Preferences {
     pub restore: bool,
     confirm_unknown: bool,
     pub debug_mode: bool,
+    mcp_enabled: bool,
 }
 
 type EventOwner = std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<Workspace>>>>;
@@ -87,7 +88,7 @@ struct Pane {
     event_owner: EventOwner,
     id: usize,
     session: Session,
-    mcp: Option<mcp::Grant>,
+    mcp_id: uuid::Uuid,
     shell: shell::ShellState,
     remote: Option<Remote>,
     inferred_remote: Option<Remote>,
@@ -153,7 +154,6 @@ pub struct Workspace {
     debug: Option<Entity<crate::debug::DebugMonitor>>,
     settings: Option<Settings>,
     operations: Option<operations::Panel>,
-    mcp_http: Option<mcp::Endpoint>,
     main_window: gpui::AnyWindowHandle,
     settings_window: Option<gpui::AnyWindowHandle>,
     settings_marked: String,
@@ -313,7 +313,6 @@ impl Workspace {
             debug: None,
             settings: None,
             operations: None,
-            mcp_http: None,
             main_window: window.window_handle(),
             settings_window: None,
             settings_marked: String::new(),
@@ -365,6 +364,7 @@ impl Workspace {
             this.focus_page(window, cx);
             this.checkpoint(window);
         }
+        this.init_mcp(cx);
         this.prefs.apply(window);
         cx.observe_window_appearance(window, |s, w, cx| {
             theme::refresh_display_preferences();
@@ -381,6 +381,7 @@ impl Workspace {
         .detach();
         cx.observe_window_activation(window, |s, w, cx| {
             if w.is_window_active() {
+                s.track_mcp_window(cx);
                 theme::refresh_display_preferences();
                 s.prefs.apply(w);
             }
@@ -602,7 +603,6 @@ impl Workspace {
                             Event::Exit | Event::ChildExit(_) => {
                                 let p = &mut s.tabs[tab_idx].panes[pane_idx];
                                 p.exited = true;
-                                p.mcp = None;
                                 cx.notify();
                             }
                             Event::PtyWrite(t) => s.tabs[tab_idx].panes[pane_idx].session.send(t),
@@ -626,7 +626,7 @@ impl Workspace {
                     let pane = &mut s.tabs[tab_idx].panes[pane_idx];
                     let changed_host = was_remote != pane.active_remote().is_some();
                     if changed_host {
-                        pane.mcp = None;
+                        pane.mcp_id = uuid::Uuid::new_v4();
                         cx.notify();
                     }
                     if tab_idx == s.active
@@ -712,7 +712,7 @@ impl Workspace {
             event_owner,
             id,
             session,
-            mcp: None,
+            mcp_id: uuid::Uuid::new_v4(),
             title: initial_title,
             remote,
             inferred_remote: None,

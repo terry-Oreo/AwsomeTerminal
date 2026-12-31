@@ -8,124 +8,179 @@ use alacritty_terminal::{
     index::{Column, Point},
     term::{TermMode, cell::LineLength},
 };
-use gpui::Context;
+use gpui::{AnyWindowHandle, App, Context};
 use serde_json::{Value, json};
-use std::{io, rc::Rc};
+use std::{cell::Cell, io, rc::Rc};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::terminal) enum Access {
-    Off,
-    ReadOnly,
-    ReadWrite,
+// The listeners belong to the app, not to the first window (which can close
+// while other windows and detached tabs continue running).
+struct Service(Option<Running>);
+impl gpui::Global for Service {}
+
+struct Running {
+    stdio: Server,
+    http: super::Endpoint,
+    last_window: Cell<AnyWindowHandle>,
+    generation: Rc<()>,
 }
 
-pub(in crate::terminal) struct Grant {
-    // Separate from the PTY ID. Revocation invalidates previously copied IDs.
-    id: Uuid,
-    pub access: Access,
-    pub(super) server: Rc<Server>,
+fn running(cx: &App) -> Option<&Running> {
+    cx.try_global::<Service>()?.0.as_ref()
 }
 
-impl Workspace {
-    fn handle_mcp(
+pub(in crate::terminal) fn http_endpoint(cx: &App) -> Option<&super::Endpoint> {
+    running(cx).map(|service| &service.http)
+}
+
+pub(super) fn activities(cx: &App) -> Option<(&super::Activity, &super::Activity)> {
+    running(cx).map(|s| (&s.stdio.activity, &s.http.activity))
+}
+
+impl Running {
+    fn start(window: AnyWindowHandle, cx: &mut App) -> io::Result<Self> {
+        let (stdio, local) = Server::bind(&host::private_dir()?)?;
+        let (http, remote) = super::Endpoint::start()?;
+        let service = Self {
+            stdio,
+            http,
+            last_window: Cell::new(window),
+            generation: Rc::new(()),
+        };
+        service.handle(local, service.stdio.activity.clone(), cx);
+        service.handle(remote, service.http.activity.clone(), cx);
+        Ok(service)
+    }
+
+    fn handle(
+        &self,
         mut requests: tokio::sync::mpsc::Receiver<Request>,
         activity: super::Activity,
-        cx: &mut Context<Self>,
+        cx: &App,
     ) {
-        cx.spawn(async move |this, cx| {
+        let generation = Rc::downgrade(&self.generation);
+        cx.spawn(async move |cx| {
             while let Some(req) = requests.recv().await {
-                if req.reply.is_closed() {
-                    continue;
-                }
-                if this
-                    .update(cx, |s, cx| {
-                        let listed = matches!(req.tool, Tool::ListSessions {});
-                        let result = execute(&s.tabs, req.tool);
-                        let ok = result.is_ok();
-                        if req.reply.send(result).is_ok() && ok {
-                            activity.record(listed, cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+                cx.update(|cx| {
+                    // Closing either transport cancels outstanding requests.
+                    // A later restart cannot authorize a previous generation.
+                    if req.reply.is_closed() || generation.upgrade().is_none() {
+                        return;
+                    }
+                    let listed = matches!(req.tool, Tool::ListSessions {});
+                    let result = execute_in_app(cx, req.tool);
+                    let ok = result.is_ok();
+                    if req.reply.send(result).is_ok() && ok {
+                        activity.record(listed, cx);
+                    }
+                });
             }
         })
         .detach();
     }
+}
 
-    pub(in crate::terminal) fn toggle_mcp_http(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> io::Result<()> {
-        if self.mcp_http.take().is_none() {
-            let (endpoint, requests) = super::Endpoint::start()?;
-            Self::handle_mcp(requests, endpoint.activity.clone(), cx);
-            self.mcp_http = Some(endpoint);
+impl Workspace {
+    pub(in crate::terminal) fn init_mcp(&mut self, cx: &mut Context<Self>) {
+        if cx.try_global::<Service>().is_none() {
+            let service = if self.prefs.mcp_enabled {
+                match Running::start(self.main_window, cx) {
+                    Ok(service) => Some(service),
+                    Err(e) => {
+                        self.error = Some(format!("MCP · {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            cx.set_global(Service(service));
         }
-        Ok(())
+        self.prefs.mcp_enabled = running(cx).is_some();
     }
 
-    pub(in crate::terminal) fn set_mcp_access(
-        &mut self,
-        pane_id: usize,
-        access: Access,
-        cx: &mut Context<Self>,
-    ) -> io::Result<()> {
-        let server = self
-            .tabs
-            .iter()
-            .flat_map(|t| &t.panes)
-            .find_map(|p| p.mcp.as_ref().map(|grant| grant.server.clone()));
-        let Some(pane) = self
-            .tabs
-            .iter_mut()
-            .flat_map(|t| &mut t.panes)
-            .find(|p| p.id == pane_id && !p.exited)
-        else {
-            return Ok(());
-        };
-        if access == Access::Off {
-            pane.mcp = None;
-        } else if let Some(grant) = &mut pane.mcp {
-            grant.access = access;
-        } else {
-            let server = if let Some(server) = server {
-                server
-            } else {
-                let (server, requests) = Server::bind(&host::private_dir()?)?;
-                Self::handle_mcp(requests, server.activity.clone(), cx);
-                Rc::new(server)
-            };
-            pane.mcp = Some(Grant {
-                id: Uuid::new_v4(),
-                access,
-                server,
-            });
+    pub(in crate::terminal) fn track_mcp_window(&self, cx: &App) {
+        if let Some(service) = running(cx) {
+            service.last_window.set(self.main_window);
         }
-        Ok(())
+    }
+
+    pub(in crate::terminal) fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled == running(cx).is_some() {
+            return;
+        }
+        self.error = None;
+        let service = if enabled {
+            match Running::start(self.main_window, cx) {
+                Ok(service) => Some(service),
+                Err(e) => {
+                    self.error = Some(format!("MCP · {e}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        cx.set_global(Service(service));
+        self.prefs.mcp_enabled = enabled;
+        self.save(cx, None);
+        cx.notify();
     }
 }
 
-fn execute(tabs: &[Tab], tool: Tool) -> Reply {
-    let mut shared = tabs.iter().enumerate().flat_map(|(ti, t)| {
-        t.panes.iter().enumerate().filter_map(move |(pi, p)| {
-            let grant = p.mcp.as_ref()?;
-            (!p.exited).then_some((ti + 1, pi + 1, p, grant))
-        })
+fn active_workspace(cx: &App) -> Option<AnyWindowHandle> {
+    let last = running(cx)?.last_window.get();
+    let mut workspaces = cx
+        .windows()
+        .into_iter()
+        .filter(|h| h.downcast::<Workspace>().is_some());
+    let first = workspaces.next()?;
+    if first == last || workspaces.any(|h| h == last) {
+        return Some(last);
+    }
+    // No implicit target if the previous window closed and more than one remains.
+    (cx.windows()
+        .iter()
+        .filter(|h| h.downcast::<Workspace>().is_some())
+        .count()
+        == 1)
+        .then_some(first)
+}
+
+fn execute_in_app(cx: &mut App, tool: Tool) -> Reply {
+    let active = active_workspace(cx);
+    let views = cx.windows().into_iter().filter_map(|window| {
+        let workspace = window.downcast::<Workspace>()?.read(cx).ok()?;
+        let active_tab =
+            (active == Some(window) && !workspace.show_files).then_some(workspace.active);
+        Some((&workspace.tabs[..], active_tab))
     });
-    let id = match &tool {
+    execute(views, tool)
+}
+
+fn execute<'a>(windows: impl IntoIterator<Item = (&'a [Tab], Option<usize>)>, tool: Tool) -> Reply {
+    let mut panes = windows
+        .into_iter()
+        .enumerate()
+        .flat_map(|(wi, (tabs, active_tab))| {
+            tabs.iter().enumerate().flat_map(move |(ti, t)| {
+                t.panes.iter().enumerate().filter_map(move |(pi, p)| {
+                    let active = active_tab == Some(ti) && t.active == pi;
+                    (!p.exited).then_some((wi + 1, ti + 1, pi + 1, p, active))
+                })
+            })
+        });
+    let target = match &tool {
         Tool::ListSessions {} => {
-            let sessions: Vec<_> = shared
-                .map(|(tab, pane, p, g)| {
+            let sessions: Vec<_> = panes
+                .map(|(window,tab, pane, p, active)| {
                     let remote = p.active_remote();
                     json!({
-                        "session_id":g.id, "tab":tab, "pane":pane, "title":p.title,
+                        "session_id":p.mcp_id, "window":window, "tab":tab, "pane":pane, "title":p.title,
                         "kind":if remote.is_some() {"ssh"} else {"local"},
                         "host":remote.map(|r| &r.host),
-                        "writable":g.access == Access::ReadWrite,
+                        "writable":true, "active":active,
                     })
                 })
                 .collect();
@@ -133,17 +188,19 @@ fn execute(tabs: &[Tab], tool: Tool) -> Reply {
         }
         Tool::ReadTerminal { session_id, .. } | Tool::SendInput { session_id, .. } => *session_id,
     };
-    let (_, _, pane, grant) = shared
-        .find(|(_, _, _, g)| g.id == id)
+    let (_, _, _, pane, _) = panes
+        .find(|(_, _, _, p, active)| target.map_or(*active, |id| p.mcp_id == id))
         .ok_or("Session unavailable. Refresh list_sessions.")?;
+    let id = pane.mcp_id;
     match tool {
-        Tool::ReadTerminal { lines, .. } => Ok(snapshot(pane, lines.unwrap_or(DEFAULT_LINES))),
+        Tool::ReadTerminal { lines, .. } => {
+            let mut result = snapshot(pane, lines.unwrap_or(DEFAULT_LINES));
+            result["session_id"] = json!(id);
+            Ok(result)
+        }
         Tool::SendInput {
             mut text, submit, ..
         } => {
-            if grant.access != Access::ReadWrite {
-                return Err("Session is read-only.".into());
-            }
             if submit {
                 text.push('\r');
             }
@@ -188,21 +245,36 @@ mod tests {
     use alacritty_terminal::event::Event;
     #[cfg(unix)]
     use alacritty_terminal::tty;
-    use std::{fs, io::Write, thread, time::Duration};
     #[cfg(unix)]
     use std::{
+        fs,
         io::Read,
         os::unix::net::{UnixListener, UnixStream},
     };
+    use std::{io::Write, thread, time::Duration};
     #[cfg(windows)]
     use uds_windows::UnixStream;
+
+    fn stream_pair() -> (UnixStream, UnixStream) {
+        #[cfg(unix)]
+        return UnixStream::pair().unwrap();
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir_in(".").unwrap();
+            let path = dir.path().join("socket");
+            let listener = uds_windows::UnixListener::bind(&path).unwrap();
+            let client = UnixStream::connect(&path).unwrap();
+            let peer = listener.accept().unwrap().0;
+            (client, peer)
+        }
+    }
 
     fn pane(id: usize, session: Session) -> Pane {
         Pane {
             event_owner: Default::default(),
             id,
             session,
-            mcp: None,
+            mcp_id: Uuid::new_v4(),
             shell: Default::default(),
             remote: None,
             inferred_remote: None,
@@ -216,28 +288,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn active_and_explicit_targets_span_all_live_windows() {
+        let fixture = |id| {
+            let (client, mut peer) = stream_pair();
+            peer.write_all(&0_u32.to_be_bytes()).unwrap();
+            let (session, events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
+            let tab = Tab {
+                name: None,
+                panes: vec![pane(id, session)],
+                active: 0,
+                layout: Layout::Pane(0),
+                profile: 0,
+            };
+            ([tab], peer, events)
+        };
+        let (first, _a, _events_a) = fixture(1);
+        let (mut second, _b, _events_b) = fixture(2);
+        let first_id = first[0].panes[0].mcp_id;
+        let second_id = second[0].panes[0].mcp_id;
+        let read = |session_id| Tool::ReadTerminal {
+            session_id,
+            lines: None,
+        };
+        let views = [(&first[..], None), (&second[..], Some(0))];
+        let list = execute(views, Tool::ListSessions {}).unwrap();
+        assert_eq!(list["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(list["sessions"][1]["window"], 2);
+        assert_eq!(list["sessions"][1]["active"], true);
+        assert_eq!(
+            execute(views, read(None)).unwrap()["session_id"],
+            second_id.to_string()
+        );
+        assert_eq!(
+            execute(views, read(Some(first_id))).unwrap()["session_id"],
+            first_id.to_string()
+        );
+        let send = Tool::SendInput {
+            session_id: None,
+            text: "test".into(),
+            submit: false,
+        };
+        assert_eq!(
+            execute(views, send).unwrap()["session_id"],
+            second_id.to_string()
+        );
+        second[0].panes[0].exited = true;
+        let views = [(&first[..], None), (&second[..], Some(0))];
+        assert!(execute(views, read(None)).is_err());
+        assert!(execute(views, read(Some(second_id))).is_err());
+        assert_eq!(
+            execute(views, Tool::ListSessions {}).unwrap()["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     // Optional because the SDK is installed separately under target/mcp-interop.
     #[test]
     #[ignore = "requires a built app-gpui binary, Node.js and @modelcontextprotocol/sdk"]
     fn typescript_sdk_interop() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let dir = host::private_dir()
-            .unwrap()
-            .join(Uuid::new_v4().to_string());
-        fs::create_dir(&dir).unwrap();
-        let (server, _rx) = Server::bind(&dir).unwrap();
-        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (client, mut peer) = stream_pair();
         let text = b"SDK fixture";
         peer.write_all(&(text.len() as u32).to_be_bytes()).unwrap();
         peer.write_all(text).unwrap();
         let (session, mut events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
         assert!(matches!(events.blocking_recv(), Some((Event::Wakeup, _))));
-        let mut fixture = pane(0, session);
-        fixture.mcp = Some(Grant {
-            id: Uuid::new_v4(),
-            access: Access::ReadOnly,
-            server: Rc::new(server),
-        });
+        let fixture = pane(0, session);
         let tabs = [Tab {
             name: None,
             panes: vec![fixture],
@@ -263,20 +383,18 @@ mod tests {
                 break status;
             }
             if let Ok(req) = requests.try_recv() {
-                let _ = req.reply.send(execute(&tabs, req.tool));
+                let _ = req.reply.send(execute([(&tabs[..], Some(0))], req.tool));
             } else {
                 thread::sleep(Duration::from_millis(10));
             }
         };
         drop(tabs);
-        fs::remove_file(dir.join("mcp.lock")).unwrap();
-        fs::remove_dir(dir).unwrap();
         assert!(status.success());
     }
 
     #[cfg(unix)]
     #[test]
-    fn live_pty_and_ssh_grants_over_private_socket() {
+    fn live_local_and_ssh_sessions_over_private_socket() {
         let dir = host::private_dir()
             .unwrap()
             .join(Uuid::new_v4().to_string());
@@ -285,13 +403,6 @@ mod tests {
         drop(UnixListener::bind(&path).unwrap()); // stale after a crash
         let (server, mut requests) = Server::bind(&dir).unwrap();
         assert!(Server::bind(&dir).is_err());
-        let server = Rc::new(server);
-        let grant = |access| Grant {
-            id: Uuid::new_v4(),
-            access,
-            server: server.clone(),
-        };
-
         // The local shell runs before sharing. MCP should see its existing state.
         let id = Uuid::new_v4();
         let listener = UnixListener::bind(host::socket(id).unwrap()).unwrap();
@@ -311,12 +422,11 @@ mod tests {
         let (session, _events) =
             Session::connect(id, host::attach(id).unwrap(), false, 1000).unwrap();
         session.send("existing=Oreo\r".into());
-        let mut local = pane(0, session);
-        local.mcp = Some(grant(Access::ReadWrite));
-        let local_id = local.mcp.as_ref().unwrap().id;
+        let local = pane(0, session);
+        let local_id = local.mcp_id;
 
         // A simulated SSH pane uses exactly the same PTY framing.
-        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (client, mut peer) = stream_pair();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let replay = "earlier\r\n\x1b[31m远端\x1b[0m $ ";
         peer.write_all(&(replay.len() as u32).to_be_bytes())
@@ -336,9 +446,12 @@ mod tests {
             profile: 0,
         }];
         let list = || Tool::ListSessions {};
-        let read = |session_id, lines| Tool::ReadTerminal { session_id, lines };
+        let read = |session_id, lines| Tool::ReadTerminal {
+            session_id: Some(session_id),
+            lines,
+        };
         let send = |session_id, text: &str| Tool::SendInput {
-            session_id,
+            session_id: Some(session_id),
             text: text.into(),
             submit: true,
         };
@@ -346,16 +459,16 @@ mod tests {
             thread::scope(|scope| {
                 let task = scope.spawn(|| exchange(&path, tool));
                 let req = requests.blocking_recv().unwrap();
-                req.reply.send(execute(tabs, req.tool)).unwrap();
+                req.reply
+                    .send(execute([(tabs, Some(0))], req.tool))
+                    .unwrap();
                 task.join().unwrap()
             })
         };
         let sessions = call(&tabs, list()).unwrap();
-        assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(sessions["sessions"].as_array().unwrap().len(), 2);
         assert_eq!(sessions["sessions"][0]["session_id"], local_id.to_string());
-        tabs[0].panes[1].mcp = Some(grant(Access::ReadOnly));
-        let ssh_id = tabs[0].panes[1].mcp.as_ref().unwrap().id;
-        let sessions = call(&tabs, list()).unwrap();
+        let ssh_id = tabs[0].panes[1].mcp_id;
         assert_eq!(sessions["sessions"][1]["kind"], "ssh");
         assert_eq!(sessions["sessions"][1]["host"], "example.test");
         assert_eq!(
@@ -365,13 +478,12 @@ mod tests {
                 .trim(),
             "远端 $"
         );
-        assert!(call(&tabs, send(ssh_id, "blocked")).is_err());
-        tabs[0].panes[1].mcp.as_mut().unwrap().access = Access::ReadWrite;
+        assert_eq!(sessions["sessions"][1]["writable"], true);
         call(&tabs, send(ssh_id, "pwd")).unwrap();
         let mut frame = [0; 8];
         peer.read_exact(&mut frame).unwrap();
         assert_eq!(&frame, b"\x04\x01\x00\x04pwd\r");
-        tabs[0].panes[1].mcp = Some(grant(Access::ReadWrite));
+        tabs[0].panes[1].mcp_id = Uuid::new_v4();
         assert!(call(&tabs, send(ssh_id, "stale")).is_err());
         tabs[0].panes[1].exited = true;
         assert_eq!(

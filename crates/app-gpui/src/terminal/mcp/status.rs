@@ -21,25 +21,25 @@ pub(super) struct Activity {
 }
 
 impl Activity {
-    pub(super) fn record(&self, listed: bool, cx: &mut Context<Workspace>) {
+    pub(super) fn record(&self, listed: bool, cx: &mut gpui::App) {
         let now = Instant::now();
         if listed {
             self.last_list.set(Some(now));
         }
         let previous = self.last.replace(Some(now));
-        cx.notify();
+        cx.refresh_windows();
         if previous.is_some_and(|t| t.elapsed() < ACTIVE_FOR) {
             return;
         }
         // A burst of requests needs just one expiry timer, even without cursor blinking.
         let last = Rc::downgrade(&self.last);
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |cx| {
             loop {
                 let Some(time) = last.upgrade().and_then(|v| v.get()) else {
                     break;
                 };
                 let Some(delay) = ACTIVE_FOR.checked_sub(time.elapsed()) else {
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                    cx.update(|cx| cx.refresh_windows());
                     break;
                 };
                 cx.background_executor().timer(delay).await;
@@ -87,56 +87,39 @@ impl State {
 }
 
 impl Workspace {
-    pub(in crate::terminal) fn last_session_list(&self, http: bool) -> Option<Instant> {
-        if http {
-            self.mcp_http.as_ref()?.activity.last_list.get()
-        } else {
-            self.tabs
-                .iter()
-                .flat_map(|tab| &tab.panes)
-                .find_map(|pane| pane.mcp.as_ref())?
-                .server
-                .activity
-                .last_list
-                .get()
-        }
+    pub(in crate::terminal) fn last_session_list(
+        &self,
+        http: bool,
+        cx: &gpui::App,
+    ) -> Option<Instant> {
+        let (local, remote) = super::sessions::activities(cx)?;
+        if http { remote } else { local }.last_list.get()
     }
 
-    pub(in crate::terminal) fn mcp_status(&self) -> (State, usize, Option<&'static str>) {
-        let mut shared = self
-            .tabs
-            .iter()
-            .flat_map(|tab| &tab.panes)
-            .filter(|p| !p.exited)
-            .filter_map(|p| p.mcp.as_ref());
-        let stdio = shared
-            .clone()
-            .next()
-            .and_then(|g| g.server.activity.last.get());
-        let count = shared.by_ref().count();
-        let http = self.mcp_http.as_ref().and_then(|ep| ep.activity.last.get());
+    pub(in crate::terminal) fn mcp_status(&self, cx: &gpui::App) -> (State, Option<&'static str>) {
+        let Some((stdio, http)) = super::sessions::activities(cx) else {
+            return (State::Off, None);
+        };
+        let (stdio, http) = (stdio.last.get(), http.last.get());
         let transport = match (stdio, http) {
             (None, None) => None,
             _ if http > stdio => Some("HTTP"),
             _ => Some("stdio"),
         };
-        let state = State::from_activity(
-            count > 0 || self.mcp_http.is_some(),
-            stdio.max(http).map(|t| t.elapsed()),
-        );
-        (state, count, transport)
+        let state = State::from_activity(true, stdio.max(http).map(|t| t.elapsed()));
+        (state, transport)
     }
 
     pub(in crate::terminal) fn mcp_badge(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
-        let (state, count, transport) = self.mcp_status();
+        let (state, transport) = self.mcp_status(cx);
         if state == State::Off {
             return None;
         }
         let color = state.color();
-        let detail = tf!("已共享 {count} 个分屏", "{count} shared panes");
+        let detail = tf!("全部终端可读写", "Read and write all terminals");
         let hint = format!(
             "{}  ·  {}  ·  {}",
             transport.unwrap_or("MCP"),

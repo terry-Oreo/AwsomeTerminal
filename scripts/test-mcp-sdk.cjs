@@ -22,12 +22,14 @@ async function check(transport, fixture) {
       const list = await call("list_sessions", {});
       assert.deepEqual(list.structuredContent, JSON.parse(list.content[0].text));
       const [{ session_id, writable }] = list.structuredContent.sessions;
-      assert.equal(writable, false);
+      assert.equal(writable, true);
       const snapshot = await call("read_terminal", { session_id });
       assert.equal(snapshot.structuredContent.text, "SDK fixture");
-      const blocked = await call("send_input", { session_id, text: "blocked" });
-      assert.equal(blocked.isError, true);
-      assert.match(blocked.content[0].text, /read-only/);
+      const active = await call("read_terminal", {});
+      assert.equal(active.structuredContent.text, "SDK fixture");
+      const sent = await call("send_input", { text: "test" });
+      assert.equal(sent.structuredContent.session_id, session_id);
+      assert.equal(sent.structuredContent.queued, true);
     }
   } finally {
     await client.close();

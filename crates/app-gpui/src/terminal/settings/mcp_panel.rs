@@ -204,7 +204,7 @@ impl Workspace {
                                 cx.notify();
                             })),
                         )
-                        .child(tr("不会自动共享分屏。")),
+                        .child(tr("配置客户端不会更改 MCP 开关。")),
                 )
             }
             Setup::Installed(_) => body.child(
@@ -230,7 +230,7 @@ impl Workspace {
     }
 }
 
-use crate::terminal::mcp::{Access, Config};
+use crate::terminal::mcp::{Config, http_endpoint};
 use std::time::Instant;
 
 fn card() -> gpui::Div {
@@ -274,7 +274,6 @@ fn control(id: &'static str, label: &'static str, selected: bool) -> gpui::State
 #[derive(Clone, Copy)]
 pub(super) enum Guide {
     Client,
-    Permissions,
     Verify { since: Instant, copied: bool },
 }
 
@@ -282,14 +281,13 @@ impl Guide {
     pub(super) fn index(self) -> usize {
         match self {
             Self::Client => 0,
-            Self::Permissions => 1,
-            Self::Verify { .. } => 2,
+            Self::Verify { .. } => 1,
         }
     }
 }
 
-fn verified(since: Instant, listed: Option<Instant>, shared: usize) -> bool {
-    shared > 0 && listed.is_some_and(|time| time >= since)
+fn verified(since: Instant, listed: Option<Instant>) -> bool {
+    listed.is_some_and(|time| time >= since)
 }
 
 #[derive(Clone, Copy)]
@@ -304,11 +302,11 @@ pub(in crate::terminal) enum McpCommand {
     Manual,
     Copy,
     CopyTest,
-    StopHttp,
+    Stop,
 }
 
 const TEST_PROMPT: &str =
-    "请仅调用 OreoTerm 的 list_sessions 列出已共享分屏，不读取屏幕，不发送输入。";
+    "请仅调用 OreoTerm 的 list_sessions 列出所有终端，不读取屏幕，不发送输入。";
 
 fn guide_button(
     id: &'static str,
@@ -330,7 +328,7 @@ fn copyable_config(config: Config, http_running: bool) -> bool {
 
 impl Workspace {
     fn copy_client_config(&mut self, kind: Config, cx: &mut Context<Self>) {
-        match kind.copy_text(self.mcp_http.as_ref()) {
+        match kind.copy_text(http_endpoint(cx)) {
             Ok(text) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 if let Some(st) = &mut self.settings {
@@ -350,7 +348,7 @@ impl Workspace {
         };
         let kind = st.mcp_client;
         let http = kind == Config::Url;
-        let ready = !http || self.mcp_http.is_some();
+        let ready = http_endpoint(cx).is_some();
         let guide = st.guide;
         let next = match command {
             // Only the visible confirmation button can supply a plan for writing.
@@ -365,10 +363,10 @@ impl Workspace {
                 }
                 return self.setup_client(client, None, cx);
             }
-            StopHttp => {
+            Stop => {
                 // Repeating Stop must never start a new server.
-                self.mcp_http = None;
-                guide
+                self.set_mcp_enabled(false, cx);
+                return;
             }
             Select(Config::Token) => return,
             Select(_) | Manual => {
@@ -386,7 +384,7 @@ impl Workspace {
             Copy => {
                 if matches!(guide, None | Some(Guide::Client))
                     && matches!(st.setup, Setup::Idle | Setup::Error(_))
-                    && copyable_config(kind, self.mcp_http.is_some())
+                    && copyable_config(kind, http_endpoint(cx).is_some())
                 {
                     self.copy_client_config(kind, cx);
                 }
@@ -394,7 +392,7 @@ impl Workspace {
             }
             CopyTest => {
                 if let Some(Guide::Verify { since, .. }) = guide
-                    && !verified(since, self.last_session_list(http), self.mcp_status().1)
+                    && !verified(since, self.last_session_list(http, cx))
                 {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                         tr(TEST_PROMPT).to_owned(),
@@ -410,8 +408,7 @@ impl Workspace {
             Start => Some(Guide::Client),
             Exit => None,
             Previous => match guide {
-                Some(Guide::Permissions) => Some(Guide::Client),
-                Some(Guide::Verify { .. }) => Some(Guide::Permissions),
+                Some(Guide::Verify { .. }) => Some(Guide::Client),
                 _ => return,
             },
             Next if ready => match guide {
@@ -421,14 +418,13 @@ impl Workspace {
                         Setup::Pending(_) | Setup::Confirm(_) | Setup::Removed
                     ) =>
                 {
-                    Some(Guide::Permissions)
+                    Some(Guide::Verify {
+                        since: Instant::now(),
+                        copied: false,
+                    })
                 }
-                Some(Guide::Permissions) if self.mcp_status().1 > 0 => Some(Guide::Verify {
-                    since: Instant::now(),
-                    copied: false,
-                }),
                 Some(Guide::Verify { since, .. })
-                    if verified(since, self.last_session_list(http), self.mcp_status().1) =>
+                    if verified(since, self.last_session_list(http, cx)) =>
                 {
                     None
                 }
@@ -437,7 +433,7 @@ impl Workspace {
             Next => return,
         };
         if let Some(st) = self.settings.as_mut() {
-            if !matches!(command, CopyTest | StopHttp) {
+            if !matches!(command, CopyTest) {
                 st.scroll.set_offset(Default::default());
             }
             st.guide = next;
@@ -448,25 +444,18 @@ impl Workspace {
     }
 
     pub(super) fn mcp_settings(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {
-        let (state, count, last) = self.mcp_status();
+        let (state, last) = self.mcp_status(cx);
         let mut summary = heading(Icon::Network, tf!("请求活动", "Request activity"))
             .child(div().size(px(7.)).rounded_full().bg(state.color()))
             .child(div().text_color(state.color()).child(state.label()))
             .when_some(last, |d, mode| {
                 d.child(div().text_color(theme::text_secondary()).child(mode))
-            })
-            .child(
-                div()
-                    .border_l_1()
-                    .border_color(theme::border_strong())
-                    .pl(px(10.))
-                    .text_color(theme::text_secondary())
-                    .child(tf!("已共享 {count} 个分屏", "{count} shared panes")),
-            );
-        if self.mcp_http.is_some() {
-            summary = summary.child(Self::http_toggle(true, cx));
-        }
-        let mut body = div().flex().flex_col().gap(px(10.));
+            });
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(self.access_card(cx));
         let Some(step) = settings.guide else {
             return body
                 .child(summary.child(guide_button(
@@ -476,7 +465,6 @@ impl Workspace {
                     true,
                     cx,
                 )))
-                .child(self.access_card(cx))
                 .child(self.client_card(settings, cx));
         };
         summary = summary.child(guide_button(
@@ -487,10 +475,7 @@ impl Workspace {
             cx,
         ));
         let mut progress = div().flex().gap(px(6.));
-        for (i, label) in [tr("配置客户端"), tr("授权分屏"), tr("验证连接")]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, label) in [tr("配置客户端"), tr("验证连接")].into_iter().enumerate() {
             progress = progress.child(
                 div()
                     .flex_1()
@@ -525,7 +510,7 @@ impl Workspace {
                 }
                 let hint = match settings.mcp_client {
                     _ if matches!(settings.setup, Setup::Installed(_)) => {
-                        tr("无需手动合并。下一步只授权测试分屏。")
+                        tr("无需手动合并。请重新加载客户端。")
                     }
                     Config::Toml => tr("在 Codex 的 config.toml 中合并 oreoterm 配置段。"),
                     Config::VsCode => {
@@ -542,33 +527,7 @@ impl Workspace {
                         .text_color(theme::text_secondary())
                         .child(hint),
                 );
-                if !http || self.mcp_http.is_some() {
-                    nav = nav.child(guide_button(
-                        "permissions",
-                        tr("下一步"),
-                        McpCommand::Next,
-                        true,
-                        cx,
-                    ));
-                }
-            }
-            Guide::Permissions => {
-                body = body.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme::text_secondary())
-                        .child(tr(
-                            "建议先选一个不含敏感信息的分屏并设为「只读」。验证连接无需读写权限。",
-                        )),
-                );
-                nav = nav.child(guide_button(
-                    "back-client",
-                    tr("上一步"),
-                    McpCommand::Previous,
-                    false,
-                    cx,
-                ));
-                if count > 0 && (!http || self.mcp_http.is_some()) {
+                if http_endpoint(cx).is_some() {
                     nav = nav.child(guide_button(
                         "verify",
                         tr("下一步"),
@@ -576,16 +535,10 @@ impl Workspace {
                         true,
                         cx,
                     ));
-                } else if http && self.mcp_http.is_none() {
-                    nav = nav.child(tr("请返回第一步开启 HTTP 服务。"));
-                } else {
-                    nav = nav.child(tr("请先授权一个分屏。"));
                 }
-                // Keep the navigation reachable even with many sessions.
-                return body.child(nav).child(self.access_card(cx));
             }
             Guide::Verify { since, copied } => {
-                let success = verified(since, self.last_session_list(http), count);
+                let success = verified(since, self.last_session_list(http, cx));
                 let transport = if http { "HTTP" } else { "stdio" };
                 let prompt = tr(TEST_PROMPT);
                 let message = if success {
@@ -593,10 +546,8 @@ impl Workspace {
                         "已收到 {transport} 的 list_sessions 请求，验证成功。",
                         "Verified via a new {transport} list_sessions request."
                     )
-                } else if http && self.mcp_http.is_none() {
-                    tr("请返回第一步开启 HTTP 服务。").to_owned()
-                } else if count == 0 {
-                    tr("请先授权一个分屏。").to_owned()
+                } else if http_endpoint(cx).is_none() {
+                    tr("请先开启 MCP。").to_owned()
                 } else {
                     tf!(
                         "等待客户端通过 {transport} 调用 list_sessions…",
@@ -614,7 +565,7 @@ impl Workspace {
                     ))));
                 nav = nav
                     .child(guide_button(
-                        "back-permissions",
+                        "back-client",
                         tr("上一步"),
                         McpCommand::Previous,
                         false,
@@ -632,32 +583,6 @@ impl Workspace {
             }
         }
         body.child(nav)
-    }
-
-    fn http_toggle(enabled: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        control(
-            "mcp-http",
-            if enabled {
-                tr("停止 HTTP")
-            } else {
-                tr("开启本机服务")
-            },
-            !enabled,
-        )
-        .when(enabled, |d| d.text_color(theme::accent_amber()))
-        .on_click(cx.listener(move |s, _, _, cx| {
-            if enabled {
-                return s.mcp_command(McpCommand::StopHttp, cx);
-            }
-            if s.mcp_http.is_some() {
-                return;
-            }
-            s.error = s.toggle_mcp_http(cx).err().map(|e| format!("MCP · {e}"));
-            if let Some(st) = &mut s.settings {
-                st.mcp_copied = None;
-            }
-            cx.notify();
-        }))
     }
 
     fn client_card(&self, settings: &Settings, cx: &mut Context<Self>) -> gpui::Div {
@@ -729,20 +654,20 @@ impl Workspace {
                     tr("复制配置")
                 },
             ));
-        } else if self.mcp_http.is_some() {
+        } else if http_endpoint(cx).is_some() {
             top = top
                 .child(copy(Config::Url, tr("复制 URL")))
                 .child(copy(Config::Token, tr("复制令牌")));
         } else {
-            top = top.child(Self::http_toggle(false, cx));
+            top = top.child(tr("请先开启 MCP。"));
         }
         let mut body = card()
             .child(top)
             .when(!http, |d| d.child(Self::setup_row(&settings.setup, cx)))
             .child(options);
-        if !http || self.mcp_http.is_some() {
+        if !http || http_endpoint(cx).is_some() {
             let snippet = selected
-                .preview(self.mcp_http.as_ref())
+                .preview(http_endpoint(cx))
                 .unwrap_or_else(|e| e.to_string());
             body = body.child(
                 div()
@@ -775,120 +700,30 @@ impl Workspace {
     }
 
     fn access_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut body = card()
-            .child(heading(Icon::Lock, tr("选择允许 AI 访问的终端分屏")))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::text_secondary())
-                    .child(tr(
-                        "共享后，本机同一用户的程序可以读取屏幕和回滚记录，包括共享前的内容。",
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::accent_amber())
-                    .child(tr(
-                        "读写允许直接执行命令，包括在 SSH 会话中。请仅共享可信分屏。",
-                    )),
-            );
-        let mut count = 0;
-        for (ti, tab) in self.tabs.iter().enumerate() {
-            for (pi, pane) in tab.panes.iter().enumerate().filter(|(_, p)| !p.exited) {
-                count += 1;
-                let id = pane.id;
-                let current = pane.mcp.as_ref().map_or(Access::Off, |g| g.access);
-                let target = pane
-                    .active_remote()
-                    .map(|r| format!("SSH · {}", r.host))
-                    .unwrap_or_else(|| tr("本地").into());
-                let title = tab.name.as_deref().unwrap_or(&pane.title);
-                let mut line = div()
-                    .id(("mcp", id))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_h(px(36.))
-                    .px(px(6.))
-                    .rounded(px(6.))
-                    .bg(theme::bg_base())
-                    .child(
-                        div()
-                            .font_family(theme::mono_font())
-                            .text_color(if ti == self.active && pi == tab.active {
-                                theme::accent_cyan()
-                            } else {
-                                theme::text_secondary()
-                            })
-                            .child(format!("{}.{}", ti + 1, pi + 1)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("{title}   ·   {target}")),
-                    );
-                for (access, label) in [
-                    (Access::Off, tr("不共享")),
-                    (Access::ReadOnly, tr("只读")),
-                    (Access::ReadWrite, tr("读写")),
-                ] {
-                    line = line.child(
-                        button_base(
-                            div().id(label),
-                            format!("{}.{} · {target} · {label}", ti + 1, pi + 1),
-                        )
-                        .role(gpui::Role::RadioButton)
-                        .aria_toggled((access == current).into())
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .rounded(px(5.))
-                        .px(px(9.))
-                        .py(px(5.))
-                        .text_color(theme::text_secondary())
-                        .when(access == current, |d| {
-                            if access == Access::ReadWrite {
-                                d.bg(theme::tint(theme::accent_amber(), 0.14))
-                                    .text_color(theme::accent_amber())
-                            } else {
-                                d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
-                            }
-                        })
-                        .hover(|d| d.bg(theme::bg_hover()))
-                        .child(
-                            Icon::Check
-                                .view(13.)
-                                .when(access != current, |d| d.opacity(0.)),
-                        )
-                        .child(label)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.error = s
-                                .set_mcp_access(id, access, cx)
-                                .err()
-                                .map(|e| format!("MCP · {e}"));
-                            cx.notify();
-                        })),
-                    );
-                }
-                body = body.child(line);
-            }
-        }
-        body.when(count == 0, |d| d.child(tr("没有运行中的终端会话")))
-            .when(
-                self.tabs
-                    .iter()
-                    .flat_map(|t| &t.panes)
-                    .any(|p| p.mcp.is_some() && !p.exited),
-                |d| {
-                    d.child(caption(tr(
-                        "仅本次共享。关闭分屏或退出应用后，需重新授权。",
-                    )))
-                },
-            )
+        let enabled = http_endpoint(cx).is_some();
+        let label = if enabled {
+            tr("关闭 MCP")
+        } else {
+            tr("开启 MCP")
+        };
+        card()
+            .child(heading(Icon::Lock, tr("终端共享")).child(
+                control("mcp-toggle", label, enabled)
+                    .role(gpui::Role::Switch)
+                    .aria_toggled(enabled.into())
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.set_mcp_enabled(!enabled, cx);
+                        if let Some(st) = &mut s.settings {
+                            st.mcp_copied = None;
+                        }
+                    })),
+            ))
+            .child(div().text_size(px(12.)).text_color(theme::text_secondary()).child(tr(
+                "所有窗口共用此开关，重启后保留。开启后自动共享当前和新建的所有本地及 SSH 分屏。",
+            )))
+            .child(div().text_size(px(12.)).text_color(theme::accent_amber()).child(tr(
+                "同一用户的本机程序和持有 HTTP 令牌的应用可读取历史输出、输入命令和操作应用。请仅在信任这些程序时开启。",
+            )))
     }
 }
 
@@ -906,15 +741,13 @@ mod tests {
         }
     }
     #[test]
-    fn guide_requires_a_new_list_call_and_live_grant() {
+    fn guide_requires_a_new_list_call_even_with_no_open_panes() {
         let start = Instant::now();
-        assert!(!verified(start, None, 1));
+        assert!(!verified(start, None));
         assert!(!verified(
             start,
-            Some(start - std::time::Duration::from_millis(1)),
-            1
+            Some(start - std::time::Duration::from_millis(1))
         ));
-        assert!(!verified(start, Some(start), 0));
-        assert!(verified(start, Some(start), 1));
+        assert!(verified(start, Some(start)));
     }
 }
