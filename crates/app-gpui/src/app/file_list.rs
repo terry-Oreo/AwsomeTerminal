@@ -852,16 +852,18 @@ impl MySftpApp {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.context_menu = None;
+                    let multi_select =
+                        ev.modifiers.platform || cfg!(windows) && ev.modifiers.control;
                     let keep_group = this.browser.is_selected(row_idx)
                         && this.browser.selected.len() > 1
-                        && !ev.modifiers.platform
+                        && !multi_select
                         && !ev.modifiers.shift;
                     if !keep_group {
                         this.browser
-                            .select(row_idx, ev.modifiers.platform, ev.modifiers.shift);
+                            .select(row_idx, multi_select, ev.modifiers.shift);
                     }
                     this.drag_origin =
-                        (ev.click_count == 1 && !ev.modifiers.platform && !ev.modifiers.shift)
+                        (ev.click_count == 1 && !multi_select && !ev.modifiers.shift)
                             .then_some((ev.position, row_idx));
                     if ev.click_count >= 2 {
                         this.open_entry(&entry_left, cx);

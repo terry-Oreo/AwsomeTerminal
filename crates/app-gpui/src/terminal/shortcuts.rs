@@ -378,6 +378,35 @@ impl Command {
     }
 }
 
+// Translate at the UI boundary so preferences and the command table stay portable.
+// Leave Ctrl+C, Ctrl+D and other ordinary terminal control sequences untouched.
+#[cfg(windows)]
+pub(super) fn windows_key(event: &gpui::KeyDownEvent) -> gpui::KeyDownEvent {
+    let mut event = event.clone();
+    let key = &mut event.keystroke;
+    let m = &mut key.modifiers;
+    if m.control && !m.platform && !m.function && !event.prefer_character_input {
+        if m.shift {
+            m.platform = true;
+            m.control = false;
+            m.shift = m.alt;
+            m.alt = false;
+            // GPUI can report punctuation as the shifted character.
+            if let Some(i) = r#"~!@#$%^&*()_+{}|:"<>?"#.find(&key.key)
+                && key.key.len() == 1
+            {
+                key.key = r#"`1234567890-=[]\;',./"#[i..i + 1].to_owned();
+            }
+        } else if (!m.alt && matches!(key.key.as_str(), "," | "v"))
+            || (m.alt && key.key_char.is_none())
+        {
+            m.platform = true;
+            m.control = false;
+        }
+    }
+    event
+}
+
 // Command is always required to keep ordinary typing and Ctrl/Option shell input intact.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Chord {
@@ -442,7 +471,13 @@ impl Chord {
             .replace("alt", "⌥")
             .replace("shift", "⇧");
         let normalized = normalized.replace(['+', ' '], "");
-        !normalized.is_empty() && self.label().to_lowercase().contains(&normalized)
+        !normalized.is_empty()
+            && (self.mac_label().to_lowercase().contains(&normalized)
+                || self
+                    .label()
+                    .to_lowercase()
+                    .replace('+', "")
+                    .contains(&query.replace(['+', ' '], "")))
     }
 
     fn native_edit(&self) -> bool {
@@ -475,6 +510,27 @@ impl Chord {
     }
 
     pub fn label(&self) -> String {
+        let label = self.mac_label();
+        if cfg!(windows) {
+            let key = label.split_once('⌘').unwrap().1;
+            let modifiers = match (self.ctrl, self.alt, self.shift) {
+                (false, false, false) => "Ctrl+Shift",
+                (false, false, true) => "Ctrl+Alt+Shift",
+                (false, true, false) => "Ctrl+Alt",
+                _ => {
+                    return label
+                        .replace('⌃', "Ctrl+")
+                        .replace('⌥', "Alt+")
+                        .replace('⇧', "Shift+")
+                        .replace('⌘', "Win+");
+                }
+            };
+            return format!("{modifiers}+{key}");
+        }
+        label
+    }
+
+    fn mac_label(&self) -> String {
         let mut label = String::new();
         if self.ctrl {
             label.push('⌃');
@@ -752,6 +808,36 @@ impl From<Shortcuts> for Saved {
 mod tests {
     use super::*;
     use crate::terminal::Preferences;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shortcuts_leave_interrupt_and_eof_to_the_terminal() {
+        let keys = Shortcuts::default();
+        let translated = |key| {
+            windows_key(&gpui::KeyDownEvent {
+                keystroke: press(key),
+                is_held: false,
+                prefer_character_input: false,
+            })
+            .keystroke
+        };
+        assert!(matches!(
+            keys.action(&translated("ctrl-shift-t"), false),
+            Some(Action::Tab)
+        ));
+        assert!(matches!(
+            keys.action(&translated("ctrl-alt-shift-d"), false),
+            Some(Action::Split(true))
+        ));
+        assert!(matches!(
+            keys.action(&translated("ctrl-,"), false),
+            Some(Action::Settings)
+        ));
+        assert_eq!(keys.label("tab"), "Ctrl+Shift+T");
+        for key in ["ctrl-c", "ctrl-d", "ctrl-z", "ctrl-a"] {
+            assert_eq!(translated(key), press(key));
+        }
+    }
 
     fn press(key: &'static str) -> Keystroke {
         Keystroke::parse(key).unwrap()
@@ -1034,7 +1120,14 @@ mod tests {
             Some(Action::Progress)
         ));
         assert!(loaded.shortcuts.action(&press("cmd-j"), false).is_none());
-        assert_eq!(loaded.shortcuts.hint("progress", "test"), "test    ⌘F8");
+        assert_eq!(
+            loaded.shortcuts.hint("progress", "test"),
+            if cfg!(windows) {
+                "test    Ctrl+Shift+F8"
+            } else {
+                "test    ⌘F8"
+            }
+        );
     }
 
     #[test]

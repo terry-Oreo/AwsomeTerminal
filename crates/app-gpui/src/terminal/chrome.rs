@@ -377,7 +377,11 @@ impl Workspace {
             .flex_none()
             .flex()
             .items_center()
-            .pl(px(if w.is_fullscreen() { 10. } else { 81. }))
+            .pl(px(if cfg!(windows) || w.is_fullscreen() {
+                10.
+            } else {
+                81.
+            }))
             .pr(px(12.))
             .gap(px(5.))
             .bg(theme::bg_sidebar())
@@ -464,6 +468,17 @@ impl Workspace {
                 .on_click(cx.listener(|s, _, w, cx| s.action(Action::Progress, w, cx))),
             )
             .child(self.new_tab_control(cx))
+            .when(cfg!(windows), |d| {
+                d.child(
+                    icon_control(
+                        "settings",
+                        Icon::Sliders,
+                        self.prefs.shortcuts.hint("settings", tr("设置")),
+                        false,
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.action(Action::Settings, w, cx))),
+                )
+            })
             .when_some(self.debug.as_ref(), |d, debug| {
                 d.child(crate::debug::toolbar_pill(
                     debug,

@@ -48,6 +48,10 @@ impl Editor {
                 "按 ⌘ 和 ⌃ 或 ⌥ 加一个键，Esc 取消",
                 "Use ⌘ with ⌃ or ⌥ and a key. Esc cancels."
             ),
+            Some(_) if cfg!(windows) => tf!(
+                "请按 Ctrl+Shift 和按键，Delete 清除，Esc 取消",
+                "Press Ctrl+Shift and a key. Delete clears, Esc cancels."
+            ),
             Some(_) => tf!(
                 "按下含 ⌘ 的组合键，⌫ 清除，Esc 取消",
                 "Press a shortcut with ⌘. Delete clears, Esc cancels."
@@ -354,6 +358,8 @@ impl Workspace {
         self.settings_marked.clear();
         let Some(st) = &mut self.settings else { return };
         let e = &mut st.keys;
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
         let recording = e.recording == Some(target);
         e.cancel();
         if !recording {
@@ -457,7 +463,9 @@ impl Workspace {
         };
         let mut last = "";
         let global = Chord::from_global(self.prefs.shortcuts.global_hotkey);
-        if editor.matches("全局呼出窗口", "系统", global.as_ref(), global.is_some()) {
+        if cfg!(target_os = "macos")
+            && editor.matches("全局呼出窗口", "系统", global.as_ref(), global.is_some())
+        {
             last = "系统";
             list = list
                 .child(header(last))

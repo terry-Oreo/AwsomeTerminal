@@ -154,6 +154,8 @@ pub(super) struct Settings {
 // Keep one preferences window for the lifetime of the workspace. AppKit may
 // still deliver key-up and modifier events after the window leaves the screen.
 fn hide_settings(window: &mut Window, cx: &App) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, cx);
     #[cfg(target_os = "macos")]
     {
         use objc2::{msg_send, rc::Retained, runtime::AnyObject};
@@ -317,6 +319,8 @@ impl SettingsWindow {
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        #[cfg(windows)]
+        let ev = &super::shortcuts::windows_key(ev);
         let ks = &ev.keystroke;
         if s.settings
             .as_ref()

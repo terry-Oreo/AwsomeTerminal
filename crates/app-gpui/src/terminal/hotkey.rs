@@ -35,6 +35,8 @@ pub(super) fn capture(window: &Window) -> Option<tokio::sync::mpsc::UnboundedRec
 }
 
 pub(super) fn track(window: &Window) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
     #[cfg(target_os = "macos")]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};

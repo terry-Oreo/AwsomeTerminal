@@ -6,13 +6,15 @@ use std::{cell::Cell, sync::OnceLock};
 
 static MONO_FONT: OnceLock<String> = OnceLock::new();
 
-pub const PREFERRED_MONO_FONTS: [&str; 6] = [
+pub const PREFERRED_MONO_FONTS: [&str; 8] = [
     "Hack Nerd Font Mono",
     "JetBrains Mono",
     "MesloLGS NF",
     "MesloLGS Nerd Font",
     "SF Mono",
     "Menlo",
+    "Cascadia Mono",
+    "Consolas",
 ];
 
 pub fn preferred_mono_font(installed: &[String]) -> String {

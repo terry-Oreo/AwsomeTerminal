@@ -370,6 +370,8 @@ impl Workspace {
     }
 
     pub(super) fn key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        let event = &super::shortcuts::windows_key(event);
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let m = ks.modifiers;
@@ -702,7 +704,9 @@ impl Workspace {
         tab.active = i;
         self.blink = Default::default();
         w.focus(&self.focus, cx);
-        if e.button == MouseButton::Left && e.modifiers.platform {
+        if e.button == MouseButton::Left
+            && (e.modifiers.platform || cfg!(windows) && e.modifiers.control)
+        {
             let p = &tab.panes[i];
             let (pt, _) = p.position(e.position);
             let is_remote = p.active_remote().is_some();
@@ -758,7 +762,9 @@ impl Workspace {
         if self.sliding || self.divider.is_some() || self.navigating() {
             return;
         }
-        if e.modifiers.platform && e.pressed_button.is_none() {
+        if (e.modifiers.platform || cfg!(windows) && e.modifiers.control)
+            && e.pressed_button.is_none()
+        {
             let p = &self.tabs[self.active].panes[i];
             let (pt, _) = p.position(e.position);
             let is_remote = p.active_remote().is_some();

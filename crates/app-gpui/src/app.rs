@@ -1728,7 +1728,12 @@ impl Render for MySftpApp {
                 }
                 if !s.has_overlay() && s.focus_handle.is_focused(window) && s.loading.is_none() {
                     let mods = e.keystroke.modifiers;
-                    let plain_cmd = mods.platform && !mods.control && !mods.alt && !mods.shift;
+                    let plain_cmd = (if cfg!(windows) {
+                        mods.control
+                    } else {
+                        mods.platform && !mods.control
+                    }) && !mods.alt
+                        && !mods.shift;
                     if plain_cmd && e.keystroke.key == "a" {
                         s.browser.select_all();
                     } else if plain_cmd && e.keystroke.key == "c" {
@@ -1759,6 +1764,8 @@ impl Render for MySftpApp {
                 }
             }))
             .on_mouse_move(cx.listener(|s, event: &gpui::MouseMoveEvent, window, cx| {
+                #[cfg(windows)]
+                let _ = window;
                 if let Some((column, start, width)) = s.resizing {
                     if event.pressed_button == Some(MouseButton::Left) && !s.has_overlay() {
                         s.columns.resize(column, width + start - event.position.x);
