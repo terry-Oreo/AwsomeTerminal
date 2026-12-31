@@ -367,6 +367,23 @@ mod tests {
     }
 
     #[test]
+    fn permissions_persist_without_promoting_an_empty_selection_to_all() {
+        use crate::terminal::Preferences;
+        let mut prefs: Preferences = serde_json::from_str(r#"{"mcp_enabled":true}"#).unwrap();
+        assert!(prefs.mcp_tabs.is_none());
+        for tabs in [
+            std::collections::BTreeMap::new(),
+            [(Uuid::new_v4(), vec![Uuid::new_v4()])].into(),
+        ] {
+            prefs.mcp_tabs = Some(tabs);
+            let saved = serde_json::to_vec(&prefs).unwrap();
+            let loaded: Preferences = serde_json::from_slice(&saved).unwrap();
+            assert!(loaded.mcp_enabled);
+            assert_eq!(loaded.mcp_tabs, prefs.mcp_tabs);
+        }
+    }
+
+    #[test]
     fn commands_are_discoverable_without_an_open_pane() {
         let list = execute([], Tool::ListCommands {}).unwrap();
         let commands = list["commands"].as_array().unwrap();
@@ -392,6 +409,7 @@ mod tests {
             peer.write_all(&0_u32.to_be_bytes()).unwrap();
             let (session, events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
             let tab = Tab {
+                mcp_id: Uuid::new_v4(),
                 name: None,
                 panes: vec![pane(id, session)],
                 active: 0,
@@ -456,6 +474,7 @@ mod tests {
         assert!(matches!(events.blocking_recv(), Some((Event::Wakeup, _))));
         let fixture = pane(0, session);
         let tabs = [Tab {
+            mcp_id: Uuid::new_v4(),
             name: None,
             panes: vec![fixture],
             active: 0,
@@ -536,6 +555,7 @@ mod tests {
             "example.test",
         )));
         let mut tabs = [Tab {
+            mcp_id: Uuid::new_v4(),
             name: None,
             panes: vec![local, ssh],
             active: 0,

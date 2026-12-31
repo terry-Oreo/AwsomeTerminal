@@ -15,6 +15,8 @@ pub(crate) struct Snapshot {
 
 #[derive(Serialize, Deserialize)]
 struct SavedTab {
+    #[serde(default = "Uuid::new_v4")]
+    mcp_id: Uuid,
     #[serde(default)]
     name: Option<String>,
     layout: Layout,
@@ -146,8 +148,11 @@ impl Snapshot {
 
     pub(super) fn as_template(&mut self) {
         self.named = true;
-        for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
-            pane.id = Uuid::nil();
+        for tab in &mut self.tabs {
+            tab.mcp_id = Uuid::nil();
+            for pane in &mut tab.panes {
+                pane.id = Uuid::nil();
+            }
         }
     }
 
@@ -216,6 +221,7 @@ impl Workspace {
                 .tabs
                 .iter()
                 .map(|tab| SavedTab {
+                    mcp_id: tab.mcp_id,
                     name: tab.name.clone(),
                     layout: tab.layout.clone(),
                     active: tab.active,
@@ -330,6 +336,18 @@ impl Workspace {
                 tree
             };
             self.tabs.push(Tab {
+                // Only the original PTY paired with its original tab may
+                // retain access. Templates and replacement shells start fresh.
+                mcp_id: if !saved.named
+                    && !tab.mcp_id.is_nil()
+                    && panes
+                        .iter()
+                        .any(|p| tab.panes.iter().any(|s| s.id == p.session.id))
+                {
+                    tab.mcp_id
+                } else {
+                    Uuid::new_v4()
+                },
                 name: tab.name,
                 profile,
                 layout,
@@ -369,6 +387,7 @@ mod tests {
         let mut prefs = Preferences::default();
         let second = prefs.add_profile();
         let mut tab = SavedTab {
+            mcp_id: Uuid::new_v4(),
             name: None,
             layout: Layout::Pane(0),
             profile: second,
@@ -415,6 +434,13 @@ mod tests {
         .unwrap();
         let loaded: LayoutFile<Snapshot> = serde_json::from_slice(&saved).unwrap();
         assert_eq!(loaded.windows.len(), 1);
+        let id = file.first.tabs[0].mcp_id;
+        assert!(!id.is_nil());
+        assert_eq!(loaded.first.tabs[0].mcp_id, id);
+        assert_ne!(loaded.windows[0].tabs[0].mcp_id, id);
+        file.first.as_template();
+        assert!(file.first.tabs[0].mcp_id.is_nil());
+        assert!(file.first.tabs[0].panes[0].id.is_nil());
         assert_eq!(loaded.windows[0].x, 34.);
         assert_eq!(loaded.windows[0].tabs[0].name.as_deref(), Some("工作台"));
         assert_ne!(

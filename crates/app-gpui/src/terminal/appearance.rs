@@ -314,6 +314,7 @@ impl Default for Preferences {
             confirm_unknown: true,
             debug_mode: false,
             mcp_enabled: false,
+            mcp_tabs: None,
         }
     }
 }
@@ -988,6 +989,7 @@ mod tests {
         let remote = prefs.remote_default_index();
         prefs.profiles[remote].scrollback = 50000;
         let mut tab = Tab {
+            mcp_id: uuid::Uuid::new_v4(),
             profile: 0,
             name: None,
             panes: vec![],

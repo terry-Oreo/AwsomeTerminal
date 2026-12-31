@@ -375,6 +375,16 @@ impl Workspace {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let m = ks.modifiers;
+        if self.mcp_open {
+            if key == "escape" {
+                self.mcp_open = false;
+                cx.notify();
+            }
+            // Never forward typing underneath the access controls.
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         // Validate the original clipboard before TextInput strips control characters.
         if self
             .operations

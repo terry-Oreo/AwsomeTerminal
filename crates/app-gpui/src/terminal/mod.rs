@@ -80,6 +80,8 @@ pub struct Preferences {
     confirm_unknown: bool,
     pub debug_mode: bool,
     mcp_enabled: bool,
+    // None is global. An empty map must never grant access to a new session.
+    mcp_tabs: Option<std::collections::BTreeMap<uuid::Uuid, Vec<uuid::Uuid>>>,
 }
 
 type EventOwner = std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<Workspace>>>>;
@@ -117,6 +119,7 @@ impl Pane {
 }
 
 struct Tab {
+    mcp_id: uuid::Uuid,
     name: Option<String>,
     panes: Vec<Pane>,
     active: usize,
@@ -158,6 +161,7 @@ pub struct Workspace {
     settings_window: Option<gpui::AnyWindowHandle>,
     settings_marked: String,
     show_files: bool,
+    mcp_open: bool,
     ssh_sidebar: Option<sidebar::Hosts>,
     monitor: resources::Monitor,
     prefs: Preferences,
@@ -317,6 +321,7 @@ impl Workspace {
             settings_window: None,
             settings_marked: String::new(),
             show_files: false,
+            mcp_open: false,
             ssh_sidebar: None,
             monitor: resources::Monitor::default(),
             tabs: vec![],
@@ -1602,6 +1607,7 @@ impl Workspace {
                         } else {
                             self.active = self.tabs.len();
                             self.tabs.push(Tab {
+                                mcp_id: uuid::Uuid::new_v4(),
                                 name: None,
                                 panes: vec![pane],
                                 active: 0,
