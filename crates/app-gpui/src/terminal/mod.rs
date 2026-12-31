@@ -866,9 +866,10 @@ impl Workspace {
         match target {
             links::LinkTarget::Url(url) => cx.open_url(&url),
             links::LinkTarget::LocalPath { path, .. } => {
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .arg(&path)
-                    .spawn();
+                #[cfg(windows)]
+                cx.reveal_path(&path);
+                #[cfg(not(windows))]
+                cx.open_with_system(&path);
             }
             links::LinkTarget::RemotePath(rp) => {
                 self.open_remote_path_in_files(rp, window, cx);

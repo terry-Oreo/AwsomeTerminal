@@ -33,7 +33,7 @@ fn url_regex() -> &'static Regex {
 fn path_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?:(?:~|\.{1,2})?/[^\s<>"'`():;,]+|[A-Za-z0-9_.\-]+/[^\s<>"'`():;,]+)(?::(\d+)(?::\d+)?)?"#).unwrap()
+        Regex::new(r#"(?:[A-Za-z]:[\\/][^\s<>"'`():;,]+|(?:~|\.{1,2})?/[^\s<>"'`():;,]+|[A-Za-z0-9_.\-]+/[^\s<>"'`():;,]+)(?::(\d+)(?::\d+)?)?"#).unwrap()
     })
 }
 
@@ -118,7 +118,7 @@ fn resolve_local_candidate(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
         dirs::home_dir()?
     } else if let Some(rest) = raw.strip_prefix("~/") {
         dirs::home_dir()?.join(rest)
-    } else if raw.starts_with('/') {
+    } else if Path::new(raw).is_absolute() || raw.starts_with('/') {
         PathBuf::from(raw)
     } else if let Some(base) = cwd {
         base.join(raw)
@@ -148,7 +148,7 @@ pub fn detect_link_in_text(
         }
         let line_num = caps.get(1).and_then(|m| m.as_str().parse::<usize>().ok());
         let raw_path = if let Some(lm) = caps.get(1) {
-            let colon = full.as_str().find(':').unwrap_or(lm.start() - full.start());
+            let colon = lm.start() - full.start() - 1;
             &full.as_str()[..colon]
         } else {
             full.as_str()
@@ -157,6 +157,9 @@ pub fn detect_link_in_text(
             continue;
         }
         if is_remote {
+            if raw_path.as_bytes().get(1) == Some(&b':') {
+                continue;
+            }
             let resolved = if raw_path.starts_with('/') || raw_path.starts_with("~/") {
                 raw_path.to_owned()
             } else if let Some(base) = cwd {
