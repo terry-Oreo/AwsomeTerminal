@@ -197,6 +197,9 @@ impl MySftpApp {
         if !entry.is_file() {
             return;
         }
+        if cfg!(windows) {
+            return self.preview_file(entry.clone(), cx);
+        }
         let entry = entry.clone();
         let bridge = self.bridge.clone();
         let Some(session) = bridge.current_session() else {

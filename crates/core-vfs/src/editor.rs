@@ -12,6 +12,7 @@ pub struct LocalEditor {
 }
 
 /// Discovers installed macOS editors (Zed, VS Code, Cursor, Sublime Text, Xcode, etc.) + Finder.
+#[cfg(not(windows))]
 pub fn detect_local_editors() -> Vec<LocalEditor> {
     let mut found = Vec::new();
 
@@ -108,8 +109,54 @@ pub fn detect_local_editors() -> Vec<LocalEditor> {
     found
 }
 
-/// Launches a local macOS editor or Finder on the given file or mounted folder path.
+/// Start known editors directly, never through the file association of an
+/// untrusted downloaded file. Remote folder mounting requires macOS mount_nfs.
+#[cfg(windows)]
+pub fn detect_local_editors() -> Vec<LocalEditor> {
+    let mut found = Vec::new();
+    let mut add = |id: &str, name: &str, command: String| {
+        found.push(LocalEditor {
+            id: id.into(),
+            name: name.into(),
+            app_path: None,
+            cli_cmd: Some(command),
+            supports_folders: false,
+        });
+    };
+    if let Ok(editor) = std::env::var("EDITOR")
+        && !editor.trim().is_empty()
+    {
+        add("env:EDITOR", &format!("EDITOR ({editor})"), editor.clone());
+    }
+    let local = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs"));
+    let system = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    for (id, name, exe) in [
+        ("zed", "Zed", r"Zed\Zed.exe"),
+        (
+            "vscode",
+            "Visual Studio Code",
+            r"Microsoft VS Code\Code.exe",
+        ),
+        ("cursor", "Cursor", r"cursor\Cursor.exe"),
+        ("sublime", "Sublime Text", r"Sublime Text\sublime_text.exe"),
+        ("notepadpp", "Notepad++", r"Notepad++\notepad++.exe"),
+    ] {
+        if let Some(path) = local
+            .iter()
+            .chain(&system)
+            .map(|dir| dir.join(exe))
+            .find(|path| path.is_file())
+        {
+            add(id, name, path.to_string_lossy().into_owned());
+        }
+    }
+    add("notepad", "Notepad", "notepad.exe".into());
+    found
+}
+
+/// Launches a local editor on the given file or mounted folder path.
 pub fn open_path_in_editor(editor: &LocalEditor, path: &Path) -> CoreResult<()> {
+    #[cfg(not(windows))]
     if let Some(app_path) = &editor.app_path {
         let status = Command::new("/usr/bin/open")
             .arg("-a")
@@ -126,6 +173,7 @@ pub fn open_path_in_editor(editor: &LocalEditor, path: &Path) -> CoreResult<()> 
     }
 
     if let Some(cli) = &editor.cli_cmd {
+        #[cfg(not(windows))]
         if cli == "open" {
             let status = Command::new("/usr/bin/open").arg(path).status()?;
             if !status.success() {
@@ -149,9 +197,22 @@ pub fn open_path_in_editor(editor: &LocalEditor, path: &Path) -> CoreResult<()> 
     )))
 }
 
+#[cfg(not(windows))]
 fn command_in_path(cmd: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     std::env::split_paths(&path_var).any(|dir| dir.join(cmd).is_file())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_offers_file_editors_without_mac_mounts() {
+    let editors = detect_local_editors();
+    assert!(editors.iter().any(|e| e.id == "notepad"));
+    assert!(
+        editors
+            .iter()
+            .all(|e| e.cli_cmd.is_some() && !e.supports_folders)
+    );
 }

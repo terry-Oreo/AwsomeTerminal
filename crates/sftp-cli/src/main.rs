@@ -998,7 +998,8 @@ async fn main() -> Result<()> {
                 rpath,
                 editor.local_path.display()
             );
-            let editor_bin = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
+            let default_editor = if cfg!(windows) { "notepad.exe" } else { "vi" };
+            let editor_bin = std::env::var("EDITOR").unwrap_or_else(|_| default_editor.to_string());
             let mut child = tokio::process::Command::new(&editor_bin)
                 .arg(&editor.local_path)
                 .spawn()

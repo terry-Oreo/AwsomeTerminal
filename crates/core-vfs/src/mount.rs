@@ -127,6 +127,11 @@ pub async fn mount_remote_folder(
     label: impl Into<String>,
     mount_parent: Option<PathBuf>,
 ) -> CoreResult<LazyFolderMount> {
+    if !cfg!(target_os = "macos") {
+        return Err(CoreError::Unsupported(
+            "Lazy NFS folder mounts require macOS. Open an individual file instead.".into(),
+        ));
+    }
     let id = Uuid::new_v4();
     let short_id = &id.to_string()[..8];
     let label = label.into();
@@ -239,6 +244,21 @@ mod offline_session;
 mod tests {
     use super::*;
     use nfsserve::vfs::NFSFileSystem;
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn unsupported_mount_does_not_start_a_server_or_create_a_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let result = mount_remote_folder(
+            Arc::new(offline_session::Fake),
+            RemotePath::root(),
+            "test",
+            Some(tmp.path().into()),
+        )
+        .await;
+        assert!(matches!(result, Err(CoreError::Unsupported(_))));
+        assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
+    }
 
     #[tokio::test]
     async fn failed_final_flush_keeps_cache_until_retry_succeeds() {
