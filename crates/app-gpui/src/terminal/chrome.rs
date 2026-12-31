@@ -422,9 +422,6 @@ impl Workspace {
         } else {
             bar = bar.child(self.current_title(title, cx));
         }
-        if !self.show_files && (count <= 1 || self.search.is_some()) {
-            bar = bar.children(self.grant_label(i));
-        }
         let (pending, failed) = self.transfer_count;
         let mut progress = self.prefs.shortcuts.hint("progress", tr("传输进度"));
         if pending + failed > 0 {

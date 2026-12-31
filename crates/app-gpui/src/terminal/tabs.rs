@@ -790,23 +790,6 @@ impl Workspace {
             .on_mouse_down_out(cx.listener(|s, _, w, cx| s.finish_rename(true, w, cx)))
     }
 
-    pub(super) fn grant_label(&self, i: usize) -> Option<gpui::Div> {
-        if !self.prefs.mcp_enabled || !self.tabs.get(i)?.panes.iter().any(|p| !p.exited) {
-            return None;
-        }
-        let color = theme::accent_amber();
-        Some(
-            div()
-                .flex_none()
-                .px(px(4.))
-                .rounded(px(4.))
-                .bg(theme::tint(color, 0.1))
-                .text_size(px(11.))
-                .text_color(color)
-                .child("MCP RW"),
-        )
-    }
-
     pub(super) fn tab_strip(
         &self,
         titles: Vec<String>,
@@ -939,8 +922,7 @@ impl Workspace {
                                     theme::text_secondary()
                                 })
                                 .child(title),
-                        )
-                        .when(!self.show_files, |d| d.children(self.grant_label(i))),
+                        ),
                 )
                 .child(div().w(px(20.)).flex_none())
                 .on_click(cx.listener(move |s, e: &gpui::ClickEvent, w, cx| {
