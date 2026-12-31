@@ -1,4 +1,4 @@
-name: macOS checks
+name: Desktop checks
 
 on:
   pull_request:
@@ -15,27 +15,43 @@ concurrency:
 
 jobs:
   workspace:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      AWS_LC_SYS_PREBUILT_NASM: '1'
     steps:
-      - name: Fetch the exact revision
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch the exact revision (including SHA-256 repositories)
+        shell: bash
         run: |
           set -euo pipefail
           format=sha1
           if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
           git init --object-format="$format"
-          git fetch --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git config core.autocrlf false
+          git fetch --depth=1 --no-tags "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
           git checkout --detach "$GITHUB_SHA"
       - name: Prepare stable Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
           rustup default stable
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace --all-targets --locked
         env:
           RUSTFLAGS: -Dwarnings
-      - run: cargo test --workspace --locked -- --skip live_macos_mount_nfs_smoke
-      - name: Verify loopback NFS mounting
-        run: cargo test --locked -p core-vfs --test vfs_integration live_macos_mount_nfs_smoke -- --exact
+      - run: cargo test --workspace --locked
+      - name: Build the debug bundle and verify Apple Silicon
+        if: runner.os == 'macOS'
+        run: |
+          sh scripts/build-macos.sh debug
+          test "$(lipo -archs target/OreoTerm.app/Contents/MacOS/OreoTerm)" = arm64
+          codesign --verify --deep --strict target/OreoTerm.app
+      - name: Verify MCP over stdio and loopback HTTP
+        run: |
+          cargo build --locked -p app-gpui
+          npm install --prefix target/mcp-interop --ignore-scripts --no-audit --no-fund @modelcontextprotocol/sdk@1.32.3
+          cargo test --locked -p app-gpui --bin app-gpui typescript_sdk_interop -- --ignored --nocapture
