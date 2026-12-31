@@ -1867,7 +1867,7 @@ impl Render for Workspace {
         if let Some(panel) = &self.operations {
             root = root.child(self.operations_view(panel, cx));
         }
-        root
+        root.children(self.mcp_panel(cx))
     }
 }
 
@@ -2079,6 +2079,7 @@ impl Workspace {
                                         && s.search.is_none()
                                         && s.rename.is_none()
                                         && s.operations.is_none()
+                                        && !s.mcp_open
                                     {
                                         w.handle_input(
                                             &s.focus,
@@ -2091,7 +2092,8 @@ impl Workspace {
                                         .as_ref()
                                         .filter(|(pid, _)| *pid == s.tabs[s.active].panes[i].id)
                                         .map(|(_, l)| (l.start, l.end));
-                                    let input_focus = focused && s.terminal_focused(w, cx);
+                                    let input_focus =
+                                        focused && !s.mcp_open && s.terminal_focused(w, cx);
                                     let pane = &mut s.tabs[s.active].panes[i];
                                     pane.draw(
                                         bounds,
