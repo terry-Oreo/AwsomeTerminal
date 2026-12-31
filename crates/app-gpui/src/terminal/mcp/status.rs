@@ -113,16 +113,12 @@ impl Workspace {
         (state, transport)
     }
 
-    fn visit_mcp_tabs(&self, cx: &App, mut visit: impl FnMut(usize, usize, &Tab)) {
+    fn visit_mcp_windows(&self, cx: &App, mut visit: impl FnMut(usize, &Workspace)) {
         // The currently rendering entity cannot be borrowed through its own handle.
         let mut index = 0;
         let mut add = |workspace: &Workspace| {
             index += 1;
-            for (i, tab) in workspace.tabs.iter().enumerate() {
-                if tab.panes.iter().any(|p| !p.exited) {
-                    visit(index, i + 1, tab);
-                }
-            }
+            visit(index, workspace);
         };
         add(self);
         for window in cx.windows() {
@@ -138,10 +134,14 @@ impl Workspace {
     fn mcp_counts(&self, cx: &App) -> (usize, usize) {
         let scope = cx.global::<Scope>();
         let (mut granted, mut total) = (0, 0);
-        self.visit_mcp_tabs(cx, |_, _, tab| {
-            total += 1;
-            if tab.panes.iter().any(|p| scope.allows(tab, p)) {
-                granted += 1;
+        self.visit_mcp_windows(cx, |_, workspace| {
+            for tab in &workspace.tabs {
+                if tab.panes.iter().any(|p| !p.exited) {
+                    total += 1;
+                    if tab.panes.iter().any(|p| scope.allows(tab, p)) {
+                        granted += 1;
+                    }
+                }
             }
         });
         (granted, total)
@@ -156,8 +156,8 @@ impl Workspace {
             )
         } else if n == 0 {
             tf!(
-                "尚无匹配的授权。请从终端底栏的 MCP 重新选择标签。",
-                "No matching grants. Select tabs in MCP on the terminal status bar."
+                "尚未授权当前会话。请在底栏 MCP 列表中勾选标签。",
+                "No active grants. Select tabs in the MCP list on the status bar."
             )
         } else {
             tf!(
@@ -187,7 +187,14 @@ impl Workspace {
         self.update_mcp_scope(Scope(Some(tabs)), cx);
     }
 
-    fn mcp_tab_row(&self, wi: usize, ti: usize, tab: &Tab, cx: &Context<Self>) -> gpui::Div {
+    fn mcp_tab_row(
+        &self,
+        wi: usize,
+        ti: usize,
+        tab: &Tab,
+        name: String,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
         let id = tab.mcp_id;
         let scope = cx.global::<Scope>();
         let sessions: Vec<Uuid> = tab
@@ -200,17 +207,6 @@ impl Workspace {
         let total = sessions.len();
         let full = count == total;
         let partial = count > 0 && !full;
-        let p = &tab.panes[tab.active];
-        let name = tab
-            .name
-            .clone()
-            .or_else(|| p.active_remote().map(|r| r.nickname.clone()))
-            .or_else(|| {
-                p.active_remote_cwd()?
-                    .file_name()
-                    .map(|d| d.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| p.title.clone());
         let prefix = if wi == 1 {
             tf!("本窗口 · {ti}", "Here · {ti}")
         } else {
@@ -450,8 +446,17 @@ impl Workspace {
             );
         }
         let mut rows = Vec::new();
-        self.visit_mcp_tabs(cx, |wi, ti, tab| {
-            rows.push(self.mcp_tab_row(wi, ti, tab, cx))
+        self.visit_mcp_windows(cx, |wi, workspace| {
+            for (ti, (tab, name)) in workspace
+                .tabs
+                .iter()
+                .zip(workspace.terminal_titles())
+                .enumerate()
+            {
+                if tab.panes.iter().any(|p| !p.exited) {
+                    rows.push(self.mcp_tab_row(wi, ti + 1, tab, name, cx));
+                }
+            }
         });
         let body = div()
             .absolute()

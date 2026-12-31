@@ -381,55 +381,63 @@ impl Workspace {
     /// Use the shortest unique directory for shells, and add the path to
     /// file connections only when several tabs point at the same host.
     pub(super) fn navigation_titles(&self, cx: &gpui::App) -> Vec<String> {
-        let tabs = if self.show_files {
-            self.files
-                .iter()
-                .map(|tab| {
-                    let file = tab.file.read(cx);
-                    if let Some(custom) = &tab.name {
-                        return (custom.clone(), None, None);
+        if !self.show_files {
+            return self.terminal_titles();
+        }
+        let files = self
+            .files
+            .iter()
+            .map(|tab| {
+                let file = tab.file.read(cx);
+                if let Some(custom) = &tab.name {
+                    return (custom.clone(), None, None);
+                }
+                (
+                    file.tab_title(),
+                    file.connection_info().map(|(_, _, path)| path),
+                    file.ssh_identity(),
+                )
+            })
+            .collect();
+        identify_titles(files, false)
+    }
+
+    // The permissions list must identify each terminal exactly like its tab,
+    // even while the Files page is active.
+    pub(super) fn terminal_titles(&self) -> Vec<String> {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                if let Some(custom) = &tab.name {
+                    return (custom.clone(), None, None);
+                }
+                if tab.panes.len() > 1 {
+                    return (
+                        split_caption(tab.panes.iter().map(pane_caption)),
+                        None,
+                        None,
+                    );
+                }
+                let pane = &tab.panes[tab.active];
+                if pane.exited {
+                    return (tr("已退出").into(), None, None);
+                }
+                let remote = pane.active_remote().cloned();
+                let path = pane
+                    .active_remote_cwd()
+                    .map(|dir| display_path(dir, remote.is_none()));
+                let title = remote.as_ref().map(|r| r.host.clone()).unwrap_or_else(|| {
+                    if path.is_some() {
+                        String::new()
+                    } else {
+                        pane.title.clone()
                     }
-                    (
-                        file.tab_title(),
-                        file.connection_info().map(|(_, _, path)| path),
-                        file.ssh_identity(),
-                    )
-                })
-                .collect()
-        } else {
-            self.tabs
-                .iter()
-                .map(|tab| {
-                    if let Some(custom) = &tab.name {
-                        return (custom.clone(), None, None);
-                    }
-                    if tab.panes.len() > 1 {
-                        return (
-                            split_caption(tab.panes.iter().map(pane_caption)),
-                            None,
-                            None,
-                        );
-                    }
-                    let pane = &tab.panes[tab.active];
-                    if pane.exited {
-                        return (tr("已退出").into(), None, None);
-                    }
-                    let remote = pane.active_remote().cloned();
-                    let path = pane
-                        .active_remote_cwd()
-                        .map(|dir| display_path(dir, remote.is_none()));
-                    let title = remote.as_ref().map(|r| r.host.clone()).unwrap_or_else(|| {
-                        if path.is_some() {
-                            String::new()
-                        } else {
-                            pane.title.clone()
-                        }
-                    });
-                    (title, path, remote)
-                })
-                .collect()
-        };
-        identify_titles(tabs, !self.show_files)
+                });
+                (title, path, remote)
+            })
+            .collect();
+        identify_titles(tabs, true)
     }
 
     pub(super) fn tab_help(&self, i: usize, title: &str, cx: &gpui::App) -> String {
