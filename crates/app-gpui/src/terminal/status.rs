@@ -67,6 +67,15 @@ impl Default for Status {
     }
 }
 
+pub(super) fn elapsed_label(elapsed: std::time::Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}.{:01}s", seconds, elapsed.subsec_millis() / 100)
+    }
+}
+
 /// Only shorten a local home prefix on a complete path component. A remote
 /// path that happens to use the same username belongs to another machine.
 pub(super) fn path_label(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
@@ -134,6 +143,14 @@ pub(super) fn meter(percent: f64, color: gpui::Rgba) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duration_fits_the_compact_bar() {
+        use std::time::Duration;
+        assert_eq!(elapsed_label(Duration::from_millis(1245)), "1.2s");
+        assert_eq!(elapsed_label(Duration::from_millis(59999)), "59.9s");
+        assert_eq!(elapsed_label(Duration::from_secs(61)), "1m 01s");
+    }
+
     #[test]
     fn only_the_local_home_directory_is_abbreviated() {
         use std::path::Path;

@@ -2202,6 +2202,7 @@ impl Workspace {
         let in_copy_mode = self
             .current()
             .is_some_and(|p| p.session.term.lock().mode().contains(TermMode::VI));
+        let mut reserved = 0.;
         if let Some(p) = self.current() {
             let remote = p.active_remote();
             let host = remote.map_or_else(|| tr("本地").to_owned(), Remote::endpoint);
@@ -2286,6 +2287,21 @@ impl Workspace {
                             },
                         ),
                 );
+            if !p.exited
+                && !p.shell.busy
+                && options.shows(Item::Command)
+                && let Some(duration) = p.shell.last_duration
+            {
+                reserved += 80.;
+                status = status.child(
+                    div()
+                        .id("last-command-duration")
+                        .flex_none()
+                        .text_color(theme::text_secondary())
+                        .tooltip(tabs::hint(tf!("上一条命令耗时", "Last command duration")))
+                        .child(status::elapsed_label(duration)),
+                );
+            }
             if p.exited {
                 status = status.child(
                     div()
@@ -2314,7 +2330,7 @@ impl Workspace {
             }
         }
         let mcp_badge = self.mcp_badge(cx);
-        let mut reserved = if mcp_badge.is_some() { 132. } else { 0. };
+        reserved += if mcp_badge.is_some() { 132. } else { 0. };
         if let Some(message) = self.status_message() {
             let persistent = self.terminal_error.is_some();
             let hint = message.to_owned();

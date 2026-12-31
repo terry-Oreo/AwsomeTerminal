@@ -120,11 +120,15 @@ pub(super) fn prompt_markers(title: &str) -> Option<[String; 3]> {
     let host = fields.next()?;
     let cwd = fields.next()?;
     let command = fields.next()?;
+    let marker = match fields.next() {
+        Some(ms) => format!("cmd-post:{}", ms.parse::<u64>().ok()?),
+        None => "cmd-post".to_owned(),
+    };
     if fields.next().is_some() {
         return None;
     }
     Some([
-        format!("OreoTerm/cmd-post/{command}"),
+        format!("OreoTerm/{marker}/{command}"),
         format!("OreoTerm/host/{host}"),
         format!("OreoTerm/{status}/{cwd}"),
     ])
@@ -393,6 +397,7 @@ pub struct ShellState {
     pub prompts: Vec<PromptMark>,
     pub(super) cmd_started: Option<Instant>,
     pub last_finished: Option<(i32, Duration)>,
+    pub last_duration: Option<Duration>,
     pub busy: bool,
 }
 impl ShellState {
@@ -418,13 +423,24 @@ impl ShellState {
         if text.chars().any(char::is_control) {
             return None;
         }
-        if matches!(kind, "cmd" | "cmd-post") {
+        // ConPTY coalesces title updates, so PowerShell reports history timing
+        // with the post-command marker. Old hooks do not carry a duration.
+        let reported = kind
+            .strip_prefix("cmd-post:")
+            .and_then(|ms| ms.parse().ok())
+            .map(Duration::from_millis);
+        if matches!(kind, "cmd" | "cmd-post") || reported.is_some() {
             self.busy = true;
+            self.last_duration = None;
             let cmd = text.trim();
             if !cmd.is_empty() && !cmd.contains("_ms_emit") {
-                self.cmd_started = Some(Instant::now());
+                self.cmd_started = if kind == "cmd" {
+                    Some(Instant::now())
+                } else {
+                    reported.and_then(|d| Instant::now().checked_sub(d))
+                };
                 self.records.command(&text);
-                return Some(ShellEvent::Cmd(cmd.to_owned(), kind == "cmd-post"));
+                return Some(ShellEvent::Cmd(cmd.to_owned(), kind != "cmd"));
             }
             return None;
         } else if kind == "host" {
@@ -444,11 +460,13 @@ impl ShellState {
             let cwd = PathBuf::from(&text);
             self.busy = false;
             self.status = Some(code);
-            if let Some(started) = self.cmd_started.take() {
-                let elapsed = started.elapsed();
-                if elapsed >= Duration::from_secs(5) {
-                    self.last_finished = Some((code, elapsed));
-                }
+            self.last_duration = self
+                .cmd_started
+                .take()
+                .map(|start| start.elapsed())
+                .filter(|elapsed| *elapsed >= Duration::from_secs(1));
+            if let Some(elapsed) = self.last_duration.filter(|d| *d >= Duration::from_secs(5)) {
+                self.last_finished = Some((code, elapsed));
             }
             let is_remote = self
                 .host
@@ -589,6 +607,14 @@ mod tests {
         );
         assert_eq!(quote_local(path), r"'C:\work\a''b $PATH [项目]'");
         assert!(prompt_markers("OreoTerm/ps/4/1/").is_none());
+        assert!(prompt_markers(&format!("{title}/invalid")).is_none());
+        for marker in prompt_markers(&format!("{title}/1340")).unwrap() {
+            shell.observe(&marker);
+        }
+        assert!(shell.last_duration.unwrap() >= Duration::from_millis(1340));
+        assert!(shell.last_finished.is_none());
+        shell.observe(&cwd);
+        assert!(shell.last_duration.is_none());
     }
     #[test]
     fn only_long_commands_produce_a_single_completion() {
@@ -603,6 +629,7 @@ mod tests {
         let (code, duration) = shell.last_finished.take().unwrap();
         assert_eq!(code, 7);
         assert!(duration >= Duration::from_secs(5));
+        assert_eq!(shell.last_duration, Some(duration));
         shell.observe("OreoTerm/0/2f");
         assert!(shell.last_finished.is_none());
     }
