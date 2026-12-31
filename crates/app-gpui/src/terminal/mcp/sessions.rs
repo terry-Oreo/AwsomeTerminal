@@ -571,7 +571,20 @@ mod tests {
         );
         // The same PTY can switch between local and SSH contexts. Each
         // change rotates its MCP identity and invalidates the old grant.
-        tabs[0].panes[0].mcp_id = Uuid::new_v4();
+        let ssh = |host: &str| {
+            crate::terminal::restore::Remote::from_profile(&core_model::SftpProfile::new(host))
+        };
+        tabs[0].panes[0].set_inferred_remote(Some(ssh("one.test")));
+        assert!(!active_permitted(&scope, &tabs, 0));
+        let ssh_id = tabs[0].panes[0].mcp_id;
+        let ssh_scope = Scope(Some([(tabs[0].mcp_id, vec![ssh_id])].into()));
+        tabs[0].panes[0].set_inferred_remote(Some(ssh("one.test")));
+        assert!(active_permitted(&ssh_scope, &tabs, 0));
+        tabs[0].panes[0].set_inferred_remote(Some(ssh("two.test")));
+        assert!(!active_permitted(&ssh_scope, &tabs, 0));
+        tabs[0].panes[0].set_inferred_remote(Some(ssh("one.test")));
+        assert!(!active_permitted(&ssh_scope, &tabs, 0));
+        tabs[0].panes[0].set_inferred_remote(None);
         assert!(authorized_pane(&scope, &tabs, granted).is_none());
         assert!(!active_permitted(&scope, &tabs, 0));
         let views = [(&tabs[..], Some(0))];
