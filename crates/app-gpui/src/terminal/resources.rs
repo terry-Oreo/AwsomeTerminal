@@ -1,15 +1,20 @@
 //! Sample visible machines off the UI thread. Never use shell output as an SSH destination.
 use super::*;
 use status::Probe;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    process::Stdio,
     sync::OnceLock,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
 use tokio::{io::AsyncReadExt, process::Command};
 use uuid::Uuid;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
 const PROBE: &str = include_str!("probe.sh");
 const PERIOD: Duration = Duration::from_secs(3);
 const POINTS: usize = 40;
@@ -51,6 +56,7 @@ struct Disk {
 }
 
 impl Disk {
+    #[cfg(any(unix, test))]
     fn parse(total: &str, available: &str) -> Option<Self> {
         let total = total.parse().ok()?;
         let available = available.parse().ok()?;
@@ -63,8 +69,8 @@ impl Disk {
 
     fn detail(self) -> String {
         tf!(
-            "系统盘 /   已用 {}   可用 {}   共 {}",
-            "Root /   Used {}   Available {}   Total {}",
+            "系统盘   已用 {}   可用 {}   共 {}",
+            "System disk   Used {}   Available {}   Total {}",
             theme::format_bytes(self.used()),
             theme::format_bytes(self.available),
             theme::format_bytes(self.total)
@@ -77,6 +83,7 @@ impl Disk {
 }
 
 impl Sample {
+    #[cfg(any(unix, test))]
     fn parse(output: &str) -> Option<Self> {
         let mut fields = output
             .lines()
@@ -145,6 +152,7 @@ impl Sample {
     }
 }
 
+#[cfg(unix)]
 fn local_ticks() -> Option<(u64, u64)> {
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
     // Reuse one host port. HOST_CPU_LOAD_INFO writes exactly four integer ticks.
@@ -174,6 +182,19 @@ enum Reading {
     Disk(Disk),
 }
 
+#[cfg(windows)]
+async fn collect(target: &Target, probe: Probe) -> Option<Reading> {
+    // Windows OpenSSH does not expose the multiplexed control socket.
+    // Never start a new SSH connection or show local readings for a remote pane.
+    if !matches!(target, Target::Local) {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || windows::sample(probe))
+        .await
+        .ok()?
+}
+
+#[cfg(unix)]
 async fn collect(target: &Target, probe: Probe) -> Option<Reading> {
     let mode = match probe {
         Probe::All => "all",
@@ -1114,6 +1135,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_probe_excludes_loopback_and_guest_ticks() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -1153,7 +1175,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires access to macOS system counters"]
+    #[cfg_attr(unix, ignore = "requires access to macOS system counters")]
     async fn live_machine() {
         let Some(Reading::Disk(root)) = sample(Target::Local, Probe::Disk).await else {
             panic!()
