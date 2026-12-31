@@ -2,7 +2,7 @@ use super::{
     DEFAULT_LINES, Reply, Tool, host,
     server::{Request, Server},
 };
-use crate::terminal::{Pane, Tab, Workspace};
+use crate::terminal::{Pane, Tab, Workspace, notifications, shortcuts::COMMANDS};
 use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Point},
@@ -131,24 +131,27 @@ impl Workspace {
 
 fn active_workspace(cx: &App) -> Option<AnyWindowHandle> {
     let last = running(cx)?.last_window.get();
-    let mut workspaces = cx
+    let workspaces = cx
         .windows()
         .into_iter()
-        .filter(|h| h.downcast::<Workspace>().is_some());
-    let first = workspaces.next()?;
-    if first == last || workspaces.any(|h| h == last) {
+        .filter(|h| h.downcast::<Workspace>().is_some())
+        .collect::<Vec<_>>();
+    if workspaces.contains(&last) {
         return Some(last);
     }
     // No implicit target if the previous window closed and more than one remains.
-    (cx.windows()
-        .iter()
-        .filter(|h| h.downcast::<Workspace>().is_some())
-        .count()
-        == 1)
-        .then_some(first)
+    match workspaces.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
 }
 
 fn execute_in_app(cx: &mut App, tool: Tool) -> Reply {
+    match tool {
+        Tool::RunCommand { command_id } => return run_command(cx, &command_id),
+        Tool::FocusTerminal { session_id } => return focus_terminal(cx, session_id),
+        _ => {}
+    }
     let active = active_workspace(cx);
     let views = cx.windows().into_iter().filter_map(|window| {
         let workspace = window.downcast::<Workspace>()?.read(cx).ok()?;
@@ -157,6 +160,61 @@ fn execute_in_app(cx: &mut App, tool: Tool) -> Reply {
         Some((&workspace.tabs[..], active_tab))
     });
     execute(views, tool)
+}
+
+fn focus_terminal(cx: &mut App, session_id: Uuid) -> Reply {
+    let (window, id) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| {
+            let workspace = window.downcast::<Workspace>()?.read(cx).ok()?;
+            let pane = workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| &tab.panes)
+                .find(|p| !p.exited && p.mcp_id == session_id)?;
+            Some((window, pane.session.id))
+        })
+        .ok_or("Session unavailable. Refresh list_sessions.")?;
+    if !notifications::reveal_session(id, cx) {
+        return Err("Workspace closed.".into());
+    }
+    // Activation events may arrive after a pipelined follow-up command.
+    if let Some(service) = running(cx) {
+        service.last_window.set(window);
+    }
+    Ok(json!({"session_id": session_id, "focused": true}))
+}
+
+fn run_command(cx: &mut App, id: &str) -> Reply {
+    let command = COMMANDS
+        .iter()
+        .find(|cmd| cmd.id == id)
+        .ok_or("Unknown command. Check list_commands.")?;
+    let main = active_workspace(cx).ok_or("No active workspace. Focus a terminal first.")?;
+    let handle = main.downcast::<Workspace>().ok_or("Workspace closed.")?;
+    let owner = handle.entity(cx).map_err(|_| "Workspace closed.")?;
+    let window = if command.settings_only() {
+        owner
+            .read(cx)
+            .settings_window
+            .ok_or("Open Settings first.")?
+    } else {
+        main
+    };
+    window
+        .update(cx, |_, w, cx| {
+            owner.update(cx, |s, cx| {
+                let action = command
+                    .mcp_action(s)
+                    .ok_or("Command unavailable in this workspace.")?;
+                // Always dispatch the same action as a shortcut, including the
+                // existing file selection, panel focus and confirmation checks.
+                s.action(action, w, cx);
+                Ok(json!({"command_id":id,"dispatched":true}))
+            })
+        })
+        .map_err(|_| "Workspace closed.")?
 }
 
 fn execute<'a>(windows: impl IntoIterator<Item = (&'a [Tab], Option<usize>)>, tool: Tool) -> Reply {
@@ -172,6 +230,15 @@ fn execute<'a>(windows: impl IntoIterator<Item = (&'a [Tab], Option<usize>)>, to
             })
         });
     let target = match &tool {
+        Tool::ListCommands {} => {
+            let commands = COMMANDS.iter().map(|cmd| {
+                json!({"id":cmd.id,"name":crate::i18n::tr(cmd.name),"group":crate::i18n::tr(cmd.group)})
+            }).collect::<Vec<_>>();
+            return Ok(json!({"commands":commands}));
+        }
+        Tool::FocusTerminal { .. } | Tool::RunCommand { .. } => {
+            return Err("This action requires an OreoTerm window.".into());
+        }
         Tool::ListSessions {} => {
             let sessions: Vec<_> = panes
                 .map(|(window,tab, pane, p, active)| {
@@ -209,7 +276,7 @@ fn execute<'a>(windows: impl IntoIterator<Item = (&'a [Tab], Option<usize>)>, to
                 .map_err(|_| "Session disconnected.")?;
             Ok(json!({"queued":true,"session_id":id}))
         }
-        Tool::ListSessions {} => unreachable!(),
+        _ => unreachable!(),
     }
 }
 
@@ -246,28 +313,8 @@ mod tests {
     #[cfg(unix)]
     use alacritty_terminal::tty;
     #[cfg(unix)]
-    use std::{
-        fs,
-        io::Read,
-        os::unix::net::{UnixListener, UnixStream},
-    };
+    use std::{fs, io::Read, os::unix::net::UnixListener};
     use std::{io::Write, thread, time::Duration};
-    #[cfg(windows)]
-    use uds_windows::UnixStream;
-
-    fn stream_pair() -> (UnixStream, UnixStream) {
-        #[cfg(unix)]
-        return UnixStream::pair().unwrap();
-        #[cfg(windows)]
-        {
-            let dir = tempfile::tempdir_in(".").unwrap();
-            let path = dir.path().join("socket");
-            let listener = uds_windows::UnixListener::bind(&path).unwrap();
-            let client = UnixStream::connect(&path).unwrap();
-            let peer = listener.accept().unwrap().0;
-            (client, peer)
-        }
-    }
 
     fn pane(id: usize, session: Session) -> Pane {
         Pane {
@@ -289,9 +336,28 @@ mod tests {
     }
 
     #[test]
+    fn commands_are_discoverable_without_an_open_pane() {
+        let list = execute([], Tool::ListCommands {}).unwrap();
+        let commands = list["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), COMMANDS.len());
+        for id in [
+            "tab",
+            "split_down",
+            "split_right",
+            "close",
+            "settings",
+            "files",
+            "file_preview",
+            "transfer_tasks",
+        ] {
+            assert!(commands.iter().any(|item| item["id"] == id));
+        }
+    }
+
+    #[test]
     fn active_and_explicit_targets_span_all_live_windows() {
         let fixture = |id| {
-            let (client, mut peer) = stream_pair();
+            let (client, mut peer) = host::stream_pair();
             peer.write_all(&0_u32.to_be_bytes()).unwrap();
             let (session, events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
             let tab = Tab {
@@ -351,7 +417,7 @@ mod tests {
     #[ignore = "requires a built app-gpui binary, Node.js and @modelcontextprotocol/sdk"]
     fn typescript_sdk_interop() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let (client, mut peer) = stream_pair();
+        let (client, mut peer) = host::stream_pair();
         let text = b"SDK fixture";
         peer.write_all(&(text.len() as u32).to_be_bytes()).unwrap();
         peer.write_all(text).unwrap();
@@ -426,7 +492,7 @@ mod tests {
         let local_id = local.mcp_id;
 
         // A simulated SSH pane uses exactly the same PTY framing.
-        let (client, mut peer) = stream_pair();
+        let (client, mut peer) = host::stream_pair();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let replay = "earlier\r\n\x1b[31m远端\x1b[0m $ ";
         peer.write_all(&(replay.len() as u32).to_be_bytes())

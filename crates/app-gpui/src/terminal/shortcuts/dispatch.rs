@@ -49,11 +49,23 @@ impl Action {
 }
 
 impl Command {
-    fn settings_only(&self) -> bool {
+    pub(in crate::terminal) fn settings_only(&self) -> bool {
         matches!(
             self.action,
             Action::Options(OptionCommand::Find | OptionCommand::Search | OptionCommand::Close)
         )
+    }
+
+    pub(in crate::terminal) fn mcp_action(&self, workspace: &Workspace) -> Option<Action> {
+        let available = match self.action {
+            Action::Panel(panel) => {
+                (workspace.search.is_some() || workspace.tool.is_some())
+                    && panel.active(workspace.tool)
+            }
+            _ if self.settings_only() => workspace.settings_window.is_some(),
+            _ => self.available_on(workspace.show_files),
+        };
+        available.then(|| self.action.clone())
     }
 
     pub(super) fn local(&self) -> bool {

@@ -12,13 +12,18 @@ async function check(transport, fixture) {
     assert.equal(client.getServerVersion().name, "oreoterm");
     await client.ping();
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(t => t.name), ["list_sessions", "read_terminal", "send_input"]);
+    assert.deepEqual(tools.map(t => t.name), [
+      "list_sessions", "read_terminal", "send_input",
+      "focus_terminal", "list_commands", "run_command",
+    ]);
     const call = (name, args) => client.callTool({ name, arguments: args });
     const invalid = await call("read_terminal", {
       session_id: "00000000-0000-0000-0000-000000000000", lines: 0,
     });
     assert.equal(invalid.isError, true);
     if (fixture) {
+      const commands = await call("list_commands", {});
+      assert.ok(commands.structuredContent.commands.some(({ id }) => id === "split_right"));
       const list = await call("list_sessions", {});
       assert.deepEqual(list.structuredContent, JSON.parse(list.content[0].text));
       const [{ session_id, writable }] = list.structuredContent.sessions;
