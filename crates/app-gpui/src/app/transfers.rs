@@ -1,5 +1,15 @@
 use super::*;
 
+// The transfer queue uses the entry's name as the local basename and its
+// independent remote path as the download source. Only change this task's copy.
+fn set_save_as_name(entry: &mut FileEntry, path: &std::path::Path) {
+    entry.name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+}
+
 impl MySftpApp {
     pub(crate) fn reconnect_transfer(
         &mut self,
@@ -226,18 +236,24 @@ impl MySftpApp {
 
     pub(super) fn download_entries(
         &mut self,
-        entries: Vec<FileEntry>,
+        mut entries: Vec<FileEntry>,
         destination: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
         let bridge = self.bridge.clone();
         let count = entries.len();
-        let save_as = count == 1 && !entries[0].is_dir_or_link_to_dir() && destination.is_some();
-        if !save_as
-            && entries
-                .iter()
-                .any(|e| !core_transfer::valid_local_name(&e.name))
+        let save_as = if let ([entry], Some(path)) = (entries.as_mut_slice(), destination.as_ref())
+            && !entry.is_dir_or_link_to_dir()
+        {
+            set_save_as_name(entry, path);
+            true
+        } else {
+            false
+        };
+        if entries
+            .iter()
+            .any(|e| !core_transfer::valid_local_name(&e.name))
         {
             self.set_status(
                 tf!(
@@ -344,4 +360,19 @@ impl MySftpApp {
         })
         .detach();
     }
+}
+
+#[test]
+fn save_as_keeps_the_original_remote_path() {
+    let mut entry = FileEntry {
+        path: RemotePath::new("/reports/12:30.txt"),
+        name: "12:30.txt".into(),
+        kind: FileKind::File,
+        metadata: Default::default(),
+        resolved_kind: None,
+    };
+    set_save_as_name(&mut entry, std::path::Path::new("downloads/12-30.txt"));
+    assert_eq!(entry.name, "12-30.txt");
+    assert_eq!(entry.path.as_str(), "/reports/12:30.txt");
+    assert!(core_transfer::valid_local_name(&entry.name));
 }
