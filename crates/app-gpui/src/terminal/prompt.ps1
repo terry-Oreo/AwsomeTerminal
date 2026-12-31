@@ -10,7 +10,8 @@ function global:prompt {
     $command = ''
     if ($entry -and $entry.Id -ne $global:OreoTermLastHistory) {
         $global:OreoTermLastHistory = $entry.Id
-        if ($entry.CommandLine -notmatch '^\s' -and $entry.CommandLine.Length -le 2048) {
+        # The first entry can be this initialization script.
+        if ($global:OreoTermSequence -gt 0 -and $entry.CommandLine -notmatch '^\s' -and $entry.CommandLine.Length -lt 512) {
             $command = $entry.CommandLine
         }
     }
@@ -20,6 +21,10 @@ function global:prompt {
     $global:OreoTermSequence++
     $machine = Hex ($env:USERNAME + '@' + $env:COMPUTERNAME)
     $directory = Hex $PWD.Path
-    $Host.UI.RawUI.WindowTitle = "OreoTerm/ps/$global:OreoTermSequence/$code/$machine/$directory/$(Hex $command)"
+    # Windows PowerShell rejects titles longer than 1023 UTF-16 code units.
+    $title = "OreoTerm/ps/$global:OreoTermSequence/$code/$machine/$directory/"
+    $encoded = Hex $command
+    if ($title.Length + $encoded.Length -le 1023) { $title += $encoded }
+    if ($title.Length -le 1023) { $Host.UI.RawUI.WindowTitle = $title }
     $text
 }
