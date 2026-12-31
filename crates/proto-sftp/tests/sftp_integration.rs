@@ -1,10 +1,12 @@
 #[path = "common/mock_server.rs"]
 mod mock_server;
 
-use core_model::{ArchiveFormat, Capabilities, ChecksumAlgo, CoreError, FileKind, SftpProfile};
-use core_proto::{
-    ChmodOptions, FindQuery, NonInteractiveHandler, ProtocolSession, TransferMetrics,
-};
+#[cfg(unix)]
+use core_model::{ArchiveFormat, ChecksumAlgo};
+use core_model::{Capabilities, CoreError, FileKind, SftpProfile};
+#[cfg(unix)]
+use core_proto::ChmodOptions;
+use core_proto::{FindQuery, NonInteractiveHandler, ProtocolSession, TransferMetrics};
 use mock_server::{MockServerConfig, RunningMockServer, generate_test_ed25519_key};
 use proto_sftp::{AuthCredentials, connect_sftp};
 use russh::keys::encode_pkcs8_pem_encrypted;
@@ -352,18 +354,21 @@ async fn proxy_jump_and_proxy_command_and_ssh_config() {
     );
 
     // Also test ProxyCommand using /usr/bin/nc
-    let mut pc_profile = base_profile(&target, &tmp);
-    pc_profile.username = Some("appuser".into());
-    pc_profile.identity_file = Some(key_path);
-    pc_profile.proxy_command = Some("nc %h %p".into());
-    let pc_sess = connect_sftp(
-        &pc_profile,
-        &AuthCredentials::default(),
-        Arc::new(NonInteractiveHandler::tofu()),
-    )
-    .await
-    .expect("ProxyCommand connection");
-    assert!(pc_sess.exists(&home.join("via_jump.txt")).await.unwrap());
+    #[cfg(unix)]
+    {
+        let mut pc_profile = base_profile(&target, &tmp);
+        pc_profile.username = Some("appuser".into());
+        pc_profile.identity_file = Some(key_path);
+        pc_profile.proxy_command = Some("nc %h %p".into());
+        let pc_sess = connect_sftp(
+            &pc_profile,
+            &AuthCredentials::default(),
+            Arc::new(NonInteractiveHandler::tofu()),
+        )
+        .await
+        .expect("ProxyCommand connection");
+        assert!(pc_sess.exists(&home.join("via_jump.txt")).await.unwrap());
+    }
 }
 
 #[tokio::test]
@@ -407,13 +412,16 @@ async fn full_sftp_operations_and_remote_exec_features() {
             .await
             .unwrap();
     }
-    let link_to_dir = list_dir.join("dir_link");
-    sess.symlink(&link_to_dir, "../a").await.unwrap();
-    assert_eq!(sess.readlink(&link_to_dir).await.unwrap(), "../a");
-    assert_eq!(
-        sess.lstat(&link_to_dir).await.unwrap().kind,
-        FileKind::Symlink
-    );
+    #[cfg(unix)]
+    {
+        let link_to_dir = list_dir.join("dir_link");
+        sess.symlink(&link_to_dir, "../a").await.unwrap();
+        assert_eq!(sess.readlink(&link_to_dir).await.unwrap(), "../a");
+        assert_eq!(
+            sess.lstat(&link_to_dir).await.unwrap().kind,
+            FileKind::Symlink
+        );
+    }
 
     let mut rx = sess.list_stream(&list_dir, 5).await.unwrap();
     let mut batches = 0usize;
@@ -423,10 +431,13 @@ async fn full_sftp_operations_and_remote_exec_features() {
         entries.extend(b.unwrap());
     }
     assert!(batches >= 4);
-    assert_eq!(entries.len(), 23);
-    let link_entry = entries.iter().find(|e| e.name == "dir_link").unwrap();
-    assert_eq!(link_entry.kind, FileKind::Symlink);
-    assert_eq!(link_entry.resolved_kind, Some(FileKind::Directory));
+    assert_eq!(entries.len(), 22 + usize::from(cfg!(unix)));
+    #[cfg(unix)]
+    {
+        let link_entry = entries.iter().find(|e| e.name == "dir_link").unwrap();
+        assert_eq!(link_entry.kind, FileKind::Symlink);
+        assert_eq!(link_entry.resolved_kind, Some(FileKind::Directory));
+    }
 
     // posix_rename overwriting existing target
     let r_old = root.join("old.txt");
@@ -449,19 +460,22 @@ async fn full_sftp_operations_and_remote_exec_features() {
     );
 
     // chmod recursive with files_only
-    sess.chmod(
-        &root.join("a"),
-        ChmodOptions {
-            mode: 0o640,
-            recursive: true,
-            dirs_only: false,
-            files_only: true,
-        },
-    )
-    .await
-    .unwrap();
-    let f1_meta = sess.stat(&f1).await.unwrap();
-    assert_eq!(f1_meta.metadata.permissions.unwrap().rwx_bits(), 0o640);
+    #[cfg(unix)]
+    {
+        sess.chmod(
+            &root.join("a"),
+            ChmodOptions {
+                mode: 0o640,
+                recursive: true,
+                dirs_only: false,
+                files_only: true,
+            },
+        )
+        .await
+        .unwrap();
+        let f1_meta = sess.stat(&f1).await.unwrap();
+        assert_eq!(f1_meta.metadata.permissions.unwrap().rwx_bits(), 0o640);
+    }
 
     // set_timestamps
     sess.set_timestamps(&r_new, Some(1_700_000_000), Some(1_700_000_123))
@@ -479,31 +493,34 @@ async fn full_sftp_operations_and_remote_exec_features() {
     assert_eq!(slice.as_ref(), b"old");
 
     // server_copy, compress, uncompress, checksum
-    let cp_dst = root.join("copied.txt");
-    sess.server_copy(&r_new, &cp_dst, false).await.unwrap();
-    assert_eq!(
-        std::fs::read(srv.root().join("copied.txt")).unwrap(),
-        b"from_old"
-    );
+    #[cfg(unix)]
+    {
+        let cp_dst = root.join("copied.txt");
+        sess.server_copy(&r_new, &cp_dst, false).await.unwrap();
+        assert_eq!(
+            std::fs::read(srv.root().join("copied.txt")).unwrap(),
+            b"from_old"
+        );
 
-    let expected_sha = sha256_bytes(b"from_old");
-    assert_eq!(
-        sess.checksum(&cp_dst, ChecksumAlgo::Sha256).await.unwrap(),
-        expected_sha
-    );
+        let expected_sha = sha256_bytes(b"from_old");
+        assert_eq!(
+            sess.checksum(&cp_dst, ChecksumAlgo::Sha256).await.unwrap(),
+            expected_sha
+        );
 
-    let archive = root.join("bundle.tar.gz");
-    sess.compress(
-        &[r_new.clone(), cp_dst.clone()],
-        &archive,
-        ArchiveFormat::TarGz,
-    )
-    .await
-    .unwrap();
-    let extract_dir = root.join("extracted");
-    sess.uncompress(&archive, &extract_dir).await.unwrap();
-    assert!(sess.exists(&extract_dir.join("new.txt")).await.unwrap());
-    assert!(sess.exists(&extract_dir.join("copied.txt")).await.unwrap());
+        let archive = root.join("bundle.tar.gz");
+        sess.compress(
+            &[r_new.clone(), cp_dst.clone()],
+            &archive,
+            ArchiveFormat::TarGz,
+        )
+        .await
+        .unwrap();
+        let extract_dir = root.join("extracted");
+        sess.uncompress(&archive, &extract_dir).await.unwrap();
+        assert!(sess.exists(&extract_dir.join("new.txt")).await.unwrap());
+        assert!(sess.exists(&extract_dir.join("copied.txt")).await.unwrap());
+    }
 
     // find
     let found = sess
@@ -531,7 +548,7 @@ async fn full_sftp_operations_and_remote_exec_features() {
 
     // remove_recursive
     let removed = sess.remove_recursive(&list_dir).await.unwrap();
-    assert!(removed >= 24);
+    assert!(removed >= 23 + u64::from(cfg!(unix)));
     assert!(!sess.exists(&list_dir).await.unwrap());
 }
 

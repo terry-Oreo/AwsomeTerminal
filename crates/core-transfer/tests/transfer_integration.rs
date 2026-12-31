@@ -360,7 +360,9 @@ async fn sync_conflicts_are_explicit_and_stale_changes_are_skipped() {
     let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let save = |path: &std::path::Path, data: &[u8], delta| {
         std::fs::write(path, data).unwrap();
-        std::fs::File::open(path)
+        std::fs::File::options()
+            .write(true)
+            .open(path)
             .unwrap()
             .set_modified(stamp + Duration::from_secs(delta))
             .unwrap();

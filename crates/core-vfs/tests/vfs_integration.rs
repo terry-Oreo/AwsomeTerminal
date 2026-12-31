@@ -3,7 +3,9 @@ mod mock_server;
 
 use core_model::{RemotePath, SftpProfile};
 use core_proto::{NonInteractiveHandler, ProtocolSession};
-use core_vfs::{SftpNfsVfs, mount_remote_folder};
+use core_vfs::SftpNfsVfs;
+#[cfg(target_os = "macos")]
+use core_vfs::mount_remote_folder;
 use mock_server::{MockServerConfig, RunningMockServer};
 use nfsserve::nfs::{sattr3, set_atime, set_gid3, set_mode3, set_mtime, set_size3, set_uid3};
 use nfsserve::vfs::NFSFileSystem;
@@ -212,28 +214,31 @@ async fn dir_ops_symlink_and_macos_noise_filter() {
     let (sub_id, _) = vfs.mkdir(vfs.root_dir(), &b"sub"[..].into()).await.unwrap();
     assert!(srv.root().join("sub").is_dir());
 
-    let (link_id, _) = vfs
-        .symlink(
-            vfs.root_dir(),
-            &b"sub_link"[..].into(),
-            &b"sub"[..].into(),
-            &sattr3 {
-                mode: set_mode3::Void,
-                uid: set_uid3::Void,
-                gid: set_gid3::Void,
-                size: set_size3::Void,
-                atime: set_atime::DONT_CHANGE,
-                mtime: set_mtime::DONT_CHANGE,
-            },
-        )
-        .await
-        .unwrap();
-    let target = vfs.readlink(link_id).await.unwrap();
-    assert_eq!(String::from_utf8_lossy(&target.0), "sub");
+    #[cfg(unix)]
+    {
+        let (link_id, _) = vfs
+            .symlink(
+                vfs.root_dir(),
+                &b"sub_link"[..].into(),
+                &b"sub"[..].into(),
+                &sattr3 {
+                    mode: set_mode3::Void,
+                    uid: set_uid3::Void,
+                    gid: set_gid3::Void,
+                    size: set_size3::Void,
+                    atime: set_atime::DONT_CHANGE,
+                    mtime: set_mtime::DONT_CHANGE,
+                },
+            )
+            .await
+            .unwrap();
+        let target = vfs.readlink(link_id).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&target.0), "sub");
 
-    vfs.remove(vfs.root_dir(), &b"sub_link"[..].into())
-        .await
-        .unwrap();
+        vfs.remove(vfs.root_dir(), &b"sub_link"[..].into())
+            .await
+            .unwrap();
+    }
     let _ = sub_id;
     vfs.remove(vfs.root_dir(), &b"sub"[..].into())
         .await
@@ -241,6 +246,7 @@ async fn dir_ops_symlink_and_macos_noise_filter() {
     assert!(!srv.root().join("sub").exists());
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_macos_mount_nfs_smoke() {
     let (srv, tmp, sess, root) = setup_session().await;

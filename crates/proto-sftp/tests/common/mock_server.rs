@@ -16,7 +16,9 @@ use russh_sftp::server::{Handler as SftpHandler, StatusReply};
 use russh_sftp::{de, ser};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::{OpenOptions, Permissions};
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 #[cfg(unix)]
@@ -334,12 +336,16 @@ impl Handler for MockSshHandler {
         let cwd = self.root_path.clone();
 
         tokio::spawn(async move {
+            #[cfg(unix)]
             let output = tokio::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&cmd)
                 .current_dir(&cwd)
                 .output()
                 .await;
+
+            #[cfg(windows)]
+            let output = mock_exec(&cwd, &cmd);
 
             match output {
                 Ok(out) => {
@@ -367,6 +373,37 @@ impl Handler for MockSshHandler {
     }
 }
 
+/// Windows CI has no POSIX shell. Emulate the two command replies used by
+/// the portable integration tests using the actual server-side file bytes.
+#[cfg(windows)]
+fn mock_exec(root: &Path, cmd: &str) -> std::io::Result<std::process::Output> {
+    use russh::keys::ssh_key::sha2::{Digest, Sha256};
+    use std::os::windows::process::ExitStatusExt;
+
+    let answer = if let Some((_, suffix)) = cmd.split_once("then sha256sum '") {
+        let (name, _) = suffix
+            .split_once("'; else")
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let path = root.join(name.trim_start_matches('/'));
+        if !path.starts_with(root) || name.split('/').any(|part| part == "..") {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Sha256::digest(std::fs::read(path)?)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    } else if cmd == "echo mysftp_ok" {
+        "mysftp_ok\n".to_owned()
+    } else {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    };
+    Ok(std::process::Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: answer.into_bytes(),
+        stderr: Vec::new(),
+    })
+}
+
 enum OpenResource {
     File(std::fs::File, PathBuf),
     Dir(Vec<(String, FileAttributes)>, usize),
@@ -391,7 +428,7 @@ impl MockSftpHandler {
 
     fn resolve(&self, raw: &str) -> PathBuf {
         let p = Path::new(raw);
-        if p.is_absolute() {
+        if raw.starts_with('/') || p.is_absolute() {
             if p.starts_with(&self.root) {
                 return p.to_path_buf();
             }
@@ -407,6 +444,17 @@ impl MockSftpHandler {
         } else {
             self.root.join(raw)
         }
+    }
+
+    fn remote_path(&self, local: &Path) -> String {
+        #[cfg(windows)]
+        {
+            // Keep a POSIX namespace on the wire, including Windows drives.
+            let rel = local.strip_prefix(&self.root).unwrap();
+            format!("/{}", rel.to_string_lossy().replace('\\', "/"))
+        }
+        #[cfg(unix)]
+        local.to_string_lossy().into_owned()
     }
 
     fn alloc_handle(&mut self) -> SftpHandle {
@@ -461,10 +509,12 @@ impl SftpHandler for MockSftpHandler {
         }
 
         let file = opts.open(&path).map_err(io_to_status)?;
+        #[cfg(unix)]
         if let Some(perm) = attrs.permissions {
-            #[cfg(unix)]
             let _ = std::fs::set_permissions(&path, Permissions::from_mode(perm & 0o7777));
         }
+        #[cfg(windows)]
+        let _ = attrs;
 
         let h = self.alloc_handle();
         self.handles
@@ -639,10 +689,12 @@ impl SftpHandler for MockSftpHandler {
     ) -> Result<Status, Self::Error> {
         let p = self.resolve(&path);
         std::fs::create_dir(&p).map_err(io_to_status)?;
+        #[cfg(unix)]
         if let Some(perm) = attrs.permissions {
-            #[cfg(unix)]
             let _ = std::fs::set_permissions(&p, Permissions::from_mode(perm & 0o7777));
         }
+        #[cfg(windows)]
+        let _ = attrs;
         Ok(ok_status(id))
     }
 
@@ -655,7 +707,7 @@ impl SftpHandler for MockSftpHandler {
     async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
         let p = self.resolve(&path);
         let canonical = std::fs::canonicalize(&p).unwrap_or(p);
-        let s = canonical.to_string_lossy().into_owned();
+        let s = self.remote_path(&canonical);
         Ok(Name {
             id,
             files: vec![File::dummy(s)],
@@ -686,6 +738,7 @@ impl SftpHandler for MockSftpHandler {
         })
     }
 
+    #[cfg(unix)]
     async fn symlink(
         &mut self,
         id: u32,
@@ -693,7 +746,6 @@ impl SftpHandler for MockSftpHandler {
         targetpath: SftpString,
     ) -> Result<Status, Self::Error> {
         let link = self.resolve(&linkpath);
-        #[cfg(unix)]
         std::os::unix::fs::symlink(targetpath, link).map_err(io_to_status)?;
         Ok(ok_status(id))
     }
@@ -782,7 +834,7 @@ impl SftpHandler for MockSftpHandler {
                 };
                 Ok(Packet::Name(Name {
                     id,
-                    files: vec![File::dummy(expanded.to_string_lossy().into_owned())],
+                    files: vec![File::dummy(self.remote_path(&expanded))],
                 }))
             }
             _ => Err(StatusCode::OpUnsupported.into()),
@@ -831,8 +883,8 @@ fn metadata_to_attrs(meta: &std::fs::Metadata) -> FileAttributes {
 }
 
 fn apply_attrs(path: &Path, attrs: &FileAttributes) -> Result<(), StatusReply> {
+    #[cfg(unix)]
     if let Some(perm) = attrs.permissions {
-        #[cfg(unix)]
         std::fs::set_permissions(path, Permissions::from_mode(perm & 0o7777))
             .map_err(io_to_status)?;
     }
