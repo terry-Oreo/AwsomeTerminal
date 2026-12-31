@@ -38,6 +38,9 @@ impl ExternalEditorSession {
     ) -> CoreResult<Self> {
         tokio::fs::create_dir_all(work_dir).await?;
         let fname = remote.file_name().unwrap_or("edited_file");
+        if !crate::valid_local_name(fname) {
+            return Err(CoreError::InvalidPath(fname.into()));
+        }
         let local_path = work_dir.join(fname);
 
         let entry = session.stat(remote).await?;

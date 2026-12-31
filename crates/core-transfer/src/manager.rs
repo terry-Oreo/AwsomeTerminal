@@ -1293,6 +1293,7 @@ mod activity_tests {
     use core_proto::NonInteractiveHandler;
 
     #[test]
+    #[cfg(unix)]
     fn download_avoids_linked_targets_and_existing_partial_copies() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("example.txt");

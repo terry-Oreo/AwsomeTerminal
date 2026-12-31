@@ -11,11 +11,7 @@ pub(super) struct Clipboard {
 impl gpui::Global for Clipboard {}
 
 fn valid_name(name: &str) -> CoreResult<()> {
-    if std::path::Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        == Some(name)
-    {
+    if core_transfer::valid_local_name(name) {
         Ok(())
     } else {
         Err(CoreError::InvalidPath(name.into()))

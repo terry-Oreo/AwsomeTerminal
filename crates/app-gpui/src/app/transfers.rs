@@ -180,8 +180,9 @@ impl MySftpApp {
         self.context_menu = None;
         let bridge = self.bridge.clone();
         if entries.len() == 1 && !entries[0].is_dir_or_link_to_dir() {
-            let picker =
-                cx.prompt_for_new_path(&BackendBridge::download_folder(), Some(&entries[0].name));
+            let suggested = core_transfer::valid_local_name(&entries[0].name)
+                .then_some(entries[0].name.as_str());
+            let picker = cx.prompt_for_new_path(&BackendBridge::download_folder(), suggested);
             cx.spawn(async move |this, cx| {
                 if let Ok(Ok(Some(path))) = picker.await {
                     let _ = this.update(cx, |s, cx| {
@@ -232,10 +233,27 @@ impl MySftpApp {
         self.context_menu = None;
         let bridge = self.bridge.clone();
         let count = entries.len();
+        let save_as = count == 1 && !entries[0].is_dir_or_link_to_dir() && destination.is_some();
+        if !save_as
+            && entries
+                .iter()
+                .any(|e| !core_transfer::valid_local_name(&e.name))
+        {
+            self.set_status(
+                tf!(
+                    "文件名在本机无效，请使用「另存为」指定有效名称",
+                    "Invalid local filename. Use Save As to choose a different name."
+                ),
+                true,
+                cx,
+            );
+            return;
+        }
         let navigation = self.navigation;
         // Recursive matches can have the same basename in different folders.
         let mut names = std::collections::HashSet::new();
-        if self.browser.recursive() && entries.iter().any(|e| !names.insert(e.name.to_lowercase()))
+        if (cfg!(windows) || self.browser.recursive())
+            && entries.iter().any(|e| !names.insert(e.name.to_lowercase()))
         {
             self.set_status(
                 tf!(
@@ -252,8 +270,6 @@ impl MySftpApp {
             let res = bridge
                 .rt
                 .spawn(crate::conflicts::batch(false, async move {
-                    let save_as =
-                        count == 1 && !entries[0].is_dir_or_link_to_dir() && destination.is_some();
                     let base = destination.unwrap_or_else(BackendBridge::download_folder);
                     let jobs = entries
                         .iter()

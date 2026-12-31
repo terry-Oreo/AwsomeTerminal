@@ -547,6 +547,10 @@ fn scan_local_tree(root: &Path, required: bool) -> CoreResult<BTreeMap<String, T
                 .to_str()
                 .ok_or_else(|| CoreError::InvalidPath(format!("non-UTF-8 path: {}", p.display())))?
                 .to_owned();
+            // The map is shared with remote POSIX paths. Windows separators
+            // must not create a second entry for each nested item.
+            #[cfg(windows)]
+            let rel = rel.replace('\\', "/");
             let item = TreeItem::local(entry.metadata()?);
             if item.kind == FileKind::Directory {
                 stack.push(p);
@@ -575,8 +579,7 @@ async fn scan_remote_tree(
             for entry in batch? {
                 let name = &entry.name;
                 let expected = dir.join(name);
-                if matches!(name.as_str(), "" | "." | "..")
-                    || name.contains('/')
+                if !crate::valid_local_name(name)
                     || (entry.path != expected
                         && (dir.is_absolute()
                             || entry.path != RemotePath::root().join(expected.as_str())))
@@ -601,4 +604,14 @@ async fn scan_remote_tree(
         }
     }
     Ok(map)
+}
+
+#[test]
+fn nested_local_paths_match_posix_sync_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("subdir");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("测试.txt"), b"data").unwrap();
+    let tree = scan_local_tree(dir.path(), true).unwrap();
+    assert_eq!(tree["subdir/测试.txt"].size, 4);
 }

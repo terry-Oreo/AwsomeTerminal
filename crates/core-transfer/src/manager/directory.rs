@@ -183,8 +183,7 @@ impl TransferManager {
                     result = entries.recv() => result,
                 } {
                     for entry in batch? {
-                        if Path::new(&entry.name).file_name().and_then(|n| n.to_str())
-                            != Some(&entry.name)
+                        if !crate::valid_local_name(&entry.name)
                             || !names.insert(entry.name.to_lowercase())
                             || !names.insert(format!("{}.mysftp.part", entry.name.to_lowercase()))
                         {
