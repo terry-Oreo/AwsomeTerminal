@@ -2470,6 +2470,9 @@ mod tests {
     #[test]
     fn transparent_window_and_opaque_toggle() {
         let mut p = Preferences::default();
+        assert_eq!(p.appearance(), WindowBackgroundAppearance::Opaque);
+        assert_eq!(p.background().a, 1.);
+        p.transparency = 5;
         assert_eq!(p.appearance(), WindowBackgroundAppearance::Transparent);
         assert!((p.background().a - 0.95).abs() < 0.005);
         p.transparency = 22;
