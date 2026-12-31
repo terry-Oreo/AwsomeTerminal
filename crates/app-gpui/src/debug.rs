@@ -531,6 +531,7 @@ impl ResourceSampler {
     }
 }
 
+#[cfg(unix)]
 fn read_cpu_seconds() -> Option<f64> {
     unsafe {
         let mut ru: libc::rusage = std::mem::zeroed();
@@ -593,7 +594,89 @@ fn read_memory_and_threads(pid: u32) -> (u64, u64, u64, u32) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn read_cpu_seconds() -> Option<f64> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut user = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    // Times are cumulative in units of 100 ns. The process pseudo-handle is borrowed.
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let ticks = |time: FILETIME| ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64;
+    Some((ticks(user) + ticks(kernel)) as f64 / 10_000_000.0)
+}
+
+#[cfg(windows)]
+fn read_memory_and_threads(pid: u32) -> (u64, u64, u64, u32) {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        },
+    };
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+    let mut threads = 0;
+    // GetProcessMemoryInfo accepts the extended layout when cb matches its size.
+    unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut memory).cast(),
+            size_of_val(&memory) as u32,
+        );
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot != INVALID_HANDLE_VALUE {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = Process32FirstW(snapshot, &mut entry);
+            while found != 0 {
+                if entry.th32ProcessID == pid {
+                    threads = entry.cntThreads;
+                    break;
+                }
+                found = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+    }
+    (
+        memory.PrivateUsage as u64,
+        memory.WorkingSetSize as u64,
+        memory.PagefileUsage as u64,
+        threads,
+    )
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn windows_process_metrics_are_available() {
+    assert!(read_cpu_seconds().is_some());
+    let (_, resident, _, threads) = read_memory_and_threads(std::process::id());
+    assert!(resident > 0 && threads > 0);
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn read_memory_and_threads(_pid: u32) -> (u64, u64, u64, u32) {
     unsafe {
         let mut ru: libc::rusage = std::mem::zeroed();
