@@ -10,6 +10,19 @@ fn sessions_label() -> &'static str {
     }
 }
 
+fn connection_icon(icon: Icon, active: bool) -> gpui::Div {
+    div()
+        .size(px(16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(active, |d| d.child(theme::dot(true)))
+        .when(!active, |d| {
+            d.child(icon.view(15.).text_color(theme::text_muted()))
+        })
+}
+
 // Keep the original positions so selecting a filtered SSH alias still connects
 // to and bookmarks that exact host, including when names overlap.
 struct Matches {
@@ -370,17 +383,22 @@ impl MySftpApp {
             .items_center()
             .justify_between()
             .gap(px(10.))
-            .child(
-                theme::dot(active)
-                    .flex_none()
-                    .when(!active, |d| d.opacity(0.)),
-            )
+            .child(connection_icon(
+                if bm.is_s3() {
+                    Icon::Cloud
+                } else if bm.protocol.is_ftp() {
+                    Icon::Globe
+                } else {
+                    Icon::Server
+                },
+                active,
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .gap(px(2.))
+                    .line_height(px(16.))
                     .flex_col()
                     .overflow_hidden()
                     .child(
@@ -508,13 +526,10 @@ impl MySftpApp {
             .items_center()
             .justify_between()
             .gap(px(10.))
-            .child(
-                theme::dot(active)
-                    .flex_none()
-                    .when(!active, |d| d.opacity(0.)),
-            )
+            .child(connection_icon(Icon::Terminal, active))
             .child(
                 div()
+                    .line_height(px(16.))
                     .flex_1()
                     .min_w_0()
                     .flex()
