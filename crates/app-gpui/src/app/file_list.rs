@@ -39,6 +39,26 @@ impl ColumnWidths {
     }
 }
 
+fn entry_hint(entry: &FileEntry, show_permissions: bool) -> String {
+    let mut details = Vec::new();
+    if !entry.is_dir_or_link_to_dir()
+        && let Some(bytes) = entry.metadata.size
+    {
+        details.push(format!("{bytes} B"));
+    }
+    if show_permissions && let Some(mode) = entry.metadata.permissions {
+        details.push(mode.octal_string());
+    }
+    if let Some(time) = entry.metadata.mtime {
+        details.push(time.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+    }
+    if details.is_empty() {
+        entry.path.to_string()
+    } else {
+        format!("{}\n{}", entry.path, details.join(" · "))
+    }
+}
+
 impl MySftpApp {
     pub(super) fn connection_start(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         if let Some(failure) = &self.s3_failure {
@@ -589,7 +609,7 @@ impl MySftpApp {
             .overflow_hidden()
             .child(
                 div()
-                    .h(px(36.))
+                    .h(px(34.))
                     .flex_none()
                     .px(px(12.))
                     .flex()
@@ -644,9 +664,9 @@ impl MySftpApp {
             })
             .child(
                 div()
-                    .h(px(28.))
+                    .h(px(26.))
                     .flex_none()
-                    .px(px(16.))
+                    .px(px(14.))
                     .flex()
                     .items_center()
                     .bg(theme::bg_base())
@@ -660,7 +680,7 @@ impl MySftpApp {
                     .when(show_permissions, |d| {
                         d.child(self.sort_header(tr("权限"), SortColumn::Permissions, cx))
                     })
-                    .child(self.sort_header(tr("修改时间"), SortColumn::Modified, cx)),
+                    .child(self.sort_header(tr("修改时间 · UTC"), SortColumn::Modified, cx)),
             )
             .child(
                 div()
@@ -872,10 +892,10 @@ impl MySftpApp {
             .role(gpui::Role::ListBoxOption)
             .aria_label(detail)
             .aria_selected(is_selected)
-            .tooltip(crate::terminal::hint(entry.path.to_string()))
-            .h(px(30.))
+            .tooltip(crate::terminal::hint(entry_hint(&entry, show_permissions)))
+            .h(px(28.))
             .relative()
-            .px(px(16.))
+            .px(px(14.))
             .flex()
             .items_center()
             .when(is_selected && active, |el| el.bg(theme::bg_selected()))
@@ -934,10 +954,10 @@ impl MySftpApp {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .pr(px(12.))
                     .overflow_hidden()
-                    .child(icon.view(17.).text_color(badge_color))
+                    .child(icon.view(16.).flex_none().text_color(badge_color))
                     .child(
                         div()
                             .text_size(px(13.))
@@ -990,6 +1010,28 @@ impl MySftpApp {
             )
             .into_any_element()
     }
+}
+
+#[test]
+fn hints_keep_exact_sizes_permissions_and_time_zone_out_of_narrow_columns() {
+    let mut entry = FileEntry {
+        path: RemotePath::new("/data/报告.txt"),
+        name: "报告.txt".into(),
+        kind: FileKind::File,
+        metadata: Default::default(),
+        resolved_kind: None,
+    };
+    assert_eq!(entry_hint(&entry, true), "/data/报告.txt");
+    entry.metadata.size = Some(1025);
+    entry.metadata.permissions = Some(core_model::PosixPermissions(0o640));
+    entry.metadata.mtime = chrono::DateTime::from_timestamp(0, 0);
+    assert_eq!(
+        entry_hint(&entry, true),
+        "/data/报告.txt\n1025 B · 640 · 1970-01-01 00:00:00 UTC"
+    );
+    assert!(!entry_hint(&entry, false).contains("640"));
+    entry.kind = FileKind::Directory;
+    assert!(!entry_hint(&entry, true).contains("1025 B"));
 }
 
 #[test]

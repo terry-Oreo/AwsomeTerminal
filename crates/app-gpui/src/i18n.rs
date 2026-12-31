@@ -892,6 +892,7 @@ pub(crate) fn english_label(label: &str) -> &str {
         "大小" => "Size",
         "权限" => "Permissions",
         "修改时间" => "Modified",
+        "修改时间 · UTC" => "Modified · UTC",
         "连接到服务器" => "Connect to a Server",
         "在上方输入 SFTP 或 S3 地址，也可以从书签选择主机。" => {
             "Enter an SFTP or S3 address above, or choose a bookmark."
