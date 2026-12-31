@@ -21,7 +21,12 @@ async function check(transport, fixture) {
       session_id: "00000000-0000-0000-0000-000000000000", lines: 0,
     });
     assert.equal(invalid.isError, true);
-    if (fixture) {
+    if (fixture === "restricted") {
+      assert.deepEqual((await call("list_sessions", {})).structuredContent.sessions, []);
+      assert.deepEqual((await call("list_commands", {})).structuredContent.commands, []);
+      assert.equal((await call("read_terminal", {})).isError, true);
+      assert.equal((await call("send_input", { text: "blocked" })).isError, true);
+    } else if (fixture) {
       const commands = await call("list_commands", {});
       assert.ok(commands.structuredContent.commands.some(({ id }) => id === "split_right"));
       const list = await call("list_sessions", {});
@@ -48,7 +53,11 @@ async function main() {
   assert.equal(url.hostname, "127.0.0.1");
   const headers = { Authorization: "Bearer " + process.env.OREOTERM_TEST_TOKEN };
   await check(new StreamableHTTPClientTransport(url, { requestInit: { headers } }), true);
-  console.log("Streamable HTTP OK");
+  const limited = new URL(process.env.OREOTERM_LIMITED_URL);
+  assert.equal(limited.hostname, "127.0.0.1");
+  const auth = { Authorization: "Bearer " + process.env.OREOTERM_LIMITED_TOKEN };
+  await check(new StreamableHTTPClientTransport(limited, { requestInit: { headers: auth } }), "restricted");
+  console.log("Streamable HTTP OK (all and restricted)");
 }
 
 setTimeout(() => process.exit(1), 20000).unref();

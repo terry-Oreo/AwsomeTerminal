@@ -2,7 +2,7 @@ use super::{
     DEFAULT_LINES, Reply, Tool, host,
     server::{Request, Server},
 };
-use crate::terminal::{Pane, Tab, Workspace, notifications, shortcuts::COMMANDS};
+use crate::terminal::{Action, Pane, Tab, Workspace, notifications, shortcuts::COMMANDS};
 use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Point},
@@ -12,6 +12,7 @@ use gpui::{AnyWindowHandle, App, Context};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     io,
     rc::{Rc, Weak},
 };
@@ -21,6 +22,26 @@ use uuid::Uuid;
 // while other windows and detached tabs continue running).
 struct Service(Option<Running>);
 impl gpui::Global for Service {}
+
+// The UI thread checks this shared copy on every tool call, even while
+// per-window preference updates are still queued. None is the legacy all mode.
+#[derive(Default)]
+pub(super) struct Scope(pub(super) Option<BTreeMap<Uuid, Vec<Uuid>>>);
+impl gpui::Global for Scope {}
+
+impl Scope {
+    pub(super) fn allows(&self, tab: &Tab, pane: &Pane) -> bool {
+        !pane.exited
+            && self.0.as_ref().is_none_or(|tabs| {
+                tabs.get(&tab.mcp_id)
+                    .is_some_and(|sessions| sessions.contains(&pane.session.id))
+            })
+    }
+
+    fn permits_command(&self, id: &str) -> bool {
+        self.0.is_none() || matches!(id, "scroll_top" | "scroll_bottom" | "page_up" | "page_down")
+    }
+}
 
 struct Running {
     stdio: Rc<Server>,
@@ -120,8 +141,10 @@ impl Workspace {
             } else {
                 None
             };
+            cx.set_global(Scope(self.prefs.mcp_tabs.clone()));
             cx.set_global(Service(service));
         }
+        self.prefs.mcp_tabs.clone_from(&cx.global::<Scope>().0);
         self.prefs.mcp_enabled = running(cx).is_some();
     }
 
@@ -185,7 +208,15 @@ fn execute_in_app(cx: &mut App, tool: Tool) -> Reply {
             (active == Some(window) && !workspace.show_files).then_some(workspace.active);
         Some((&workspace.tabs[..], active_tab))
     });
-    execute(views, tool)
+    execute(cx.global::<Scope>(), views, tool)
+}
+
+fn authorized_pane<'a>(scope: &Scope, tabs: &'a [Tab], session_id: Uuid) -> Option<&'a Pane> {
+    tabs.iter().find_map(|tab| {
+        tab.panes
+            .iter()
+            .find(|p| p.mcp_id == session_id && scope.allows(tab, p))
+    })
 }
 
 fn focus_terminal(cx: &mut App, session_id: Uuid) -> Reply {
@@ -194,11 +225,7 @@ fn focus_terminal(cx: &mut App, session_id: Uuid) -> Reply {
         .into_iter()
         .find_map(|window| {
             let workspace = window.downcast::<Workspace>()?.read(cx).ok()?;
-            let pane = workspace
-                .tabs
-                .iter()
-                .flat_map(|tab| &tab.panes)
-                .find(|p| !p.exited && p.mcp_id == session_id)?;
+            let pane = authorized_pane(cx.global::<Scope>(), &workspace.tabs, session_id)?;
             Some((window, pane.session.id))
         })
         .ok_or("Session unavailable. Refresh list_sessions.")?;
@@ -213,6 +240,9 @@ fn focus_terminal(cx: &mut App, session_id: Uuid) -> Reply {
 }
 
 fn run_command(cx: &mut App, id: &str) -> Reply {
+    if !cx.global::<Scope>().permits_command(id) {
+        return Err("Command unavailable. Check list_commands.".into());
+    }
     let command = COMMANDS
         .iter()
         .find(|cmd| cmd.id == id)
@@ -234,6 +264,16 @@ fn run_command(cx: &mut App, id: &str) -> Reply {
                 let action = command
                     .mcp_action(s)
                     .ok_or("Command unavailable in this workspace.")?;
+                // Check the real action and current pane at dispatch. A new or
+                // remapped command cannot escape the scroll-only allowlist.
+                let scope = cx.global::<Scope>();
+                if scope.0.is_some()
+                    && (!matches!(action, Action::Scroll(_))
+                        || s.show_files
+                        || !active_permitted(scope, &s.tabs, s.active))
+                {
+                    return Err("No authorized active terminal. Use focus_terminal.".into());
+                }
                 // Always dispatch the same action as a shortcut, including the
                 // existing file selection, panel focus and confirmation checks.
                 s.action(action, w, cx);
@@ -248,23 +288,59 @@ fn run_command(cx: &mut App, id: &str) -> Reply {
         .map_err(|_| "Workspace closed.")?
 }
 
-fn execute<'a>(windows: impl IntoIterator<Item = (&'a [Tab], Option<usize>)>, tool: Tool) -> Reply {
-    let mut panes = windows
-        .into_iter()
-        .enumerate()
-        .flat_map(|(wi, (tabs, active_tab))| {
-            tabs.iter().enumerate().flat_map(move |(ti, t)| {
-                t.panes.iter().enumerate().filter_map(move |(pi, p)| {
-                    let active = active_tab == Some(ti) && t.active == pi;
-                    (!p.exited).then_some((wi + 1, ti + 1, pi + 1, p, active))
-                })
-            })
-        });
+fn active_permitted(scope: &Scope, tabs: &[Tab], active: usize) -> bool {
+    tabs.get(active).is_some_and(|tab| {
+        tab.panes
+            .get(tab.active)
+            .is_some_and(|p| scope.allows(tab, p))
+    })
+}
+
+fn execute<'a>(
+    scope: &Scope,
+    windows: impl IntoIterator<Item = (&'a [Tab], Option<usize>)>,
+    tool: Tool,
+) -> Reply {
+    // Number only visible items in selected mode. Gaps in window, tab or
+    // split numbers would leak the presence of private terminals.
+    let restricted = scope.0.is_some();
+    let mut panes = Vec::new();
+    let mut window_index = 0;
+    for (tabs, active_tab) in windows {
+        let mut tab_index = 0;
+        for (ti, tab) in tabs.iter().enumerate() {
+            let mut pane_index = 0;
+            for (pi, pane) in tab.panes.iter().enumerate() {
+                if scope.allows(tab, pane) {
+                    let active = active_tab == Some(ti) && tab.active == pi;
+                    panes.push((
+                        window_index + 1,
+                        tab_index + 1,
+                        if restricted { pane_index + 1 } else { pi + 1 },
+                        pane,
+                        active,
+                    ));
+                    pane_index += 1;
+                }
+            }
+            if !restricted || pane_index > 0 {
+                tab_index += 1;
+            }
+        }
+        if !restricted || tab_index > 0 {
+            window_index += 1;
+        }
+    }
+    let has_access = !restricted || !panes.is_empty();
+    let mut panes = panes.into_iter();
     let target = match &tool {
         Tool::ListCommands {} => {
-            let commands = COMMANDS.iter().map(|cmd| {
-                json!({"id":cmd.id,"name":crate::i18n::tr(cmd.name),"group":crate::i18n::tr(cmd.group)})
-            }).collect::<Vec<_>>();
+            let commands = COMMANDS.iter()
+                .filter(|cmd| has_access && scope.permits_command(cmd.id))
+                .map(|cmd| json!({
+                    "id":cmd.id,"name":crate::i18n::tr(cmd.name),"group":crate::i18n::tr(cmd.group)
+                }))
+                .collect::<Vec<_>>();
             return Ok(json!({"commands":commands}));
         }
         Tool::FocusTerminal { .. } | Tool::RunCommand { .. } => {
@@ -385,7 +461,7 @@ mod tests {
 
     #[test]
     fn commands_are_discoverable_without_an_open_pane() {
-        let list = execute([], Tool::ListCommands {}).unwrap();
+        let list = execute(&Scope::default(), [], Tool::ListCommands {}).unwrap();
         let commands = list["commands"].as_array().unwrap();
         assert_eq!(commands.len(), COMMANDS.len());
         for id in [
@@ -399,6 +475,115 @@ mod tests {
             "transfer_tasks",
         ] {
             assert!(commands.iter().any(|item| item["id"] == id));
+        }
+    }
+
+    #[test]
+    fn selected_tabs_filter_each_tool_and_never_inherit_new_ptys() {
+        let mut streams = Vec::new();
+        let mut fixture = |id| {
+            let (client, mut peer) = host::stream_pair();
+            peer.write_all(&0_u32.to_be_bytes()).unwrap();
+            let (session, events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
+            streams.push((peer, events));
+            Tab {
+                mcp_id: Uuid::new_v4(),
+                name: None,
+                panes: vec![pane(id, session)],
+                active: 0,
+                layout: Layout::Pane(0),
+                profile: 0,
+            }
+        };
+        let private = [fixture(0)];
+        let mut tabs = [fixture(1), fixture(2)];
+        let private_id = private[0].panes[0].mcp_id;
+        let granted = tabs[1].panes[0].mcp_id;
+        let mut additional = fixture(3);
+        tabs[1].panes.push(additional.panes.pop().unwrap());
+        let new_split = tabs[1].panes[1].mcp_id;
+        let scope = Scope(Some(
+            [(tabs[1].mcp_id, vec![tabs[1].panes[0].session.id])].into(),
+        ));
+        let views = [(&private[..], Some(0)), (&tabs[..], None)];
+        let list = execute(&scope, views, Tool::ListSessions {}).unwrap();
+        let shown = list["sessions"].as_array().unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0]["session_id"], granted.to_string());
+        assert_eq!(shown[0]["window"], 1);
+        assert_eq!(shown[0]["tab"], 1);
+        assert_eq!(shown[0]["active"], false);
+        assert!(authorized_pane(&scope, &tabs, granted).is_some());
+        assert!(authorized_pane(&scope, &private, private_id).is_none());
+        assert!(authorized_pane(&scope, &tabs, new_split).is_none());
+        for session_id in [
+            None,
+            Some(private_id),
+            Some(tabs[0].panes[0].mcp_id),
+            Some(new_split),
+        ] {
+            assert!(
+                execute(
+                    &scope,
+                    views,
+                    Tool::ReadTerminal {
+                        session_id,
+                        lines: None
+                    }
+                )
+                .is_err()
+            );
+            assert!(
+                execute(
+                    &scope,
+                    views,
+                    Tool::SendInput {
+                        session_id,
+                        text: "test".into(),
+                        submit: false
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert!(!active_permitted(&scope, &private, 0));
+        assert!(active_permitted(&scope, &tabs, 1));
+        let commands = execute(&scope, views, Tool::ListCommands {}).unwrap();
+        let commands = commands["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 4);
+        for cmd in COMMANDS {
+            let allowed = matches!(
+                cmd.id,
+                "scroll_top" | "scroll_bottom" | "page_up" | "page_down"
+            );
+            assert_eq!(scope.permits_command(cmd.id), allowed);
+            assert_eq!(commands.iter().any(|item| item["id"] == cmd.id), allowed);
+        }
+
+        // Move the tab to a different window, then simulate a replacement shell.
+        tabs.swap(0, 1);
+        assert!(active_permitted(&scope, &tabs, 0));
+        let read = || Tool::ReadTerminal {
+            session_id: None,
+            lines: None,
+        };
+        assert_eq!(
+            execute(&scope, [(&tabs[..], Some(0))], read()).unwrap()["session_id"],
+            granted.to_string()
+        );
+        tabs[0].panes[0].session.id = Uuid::new_v4();
+        assert!(!active_permitted(&scope, &tabs, 0));
+        let views = [(&tabs[..], Some(0))];
+        for denied in [&scope, &Scope(Some(BTreeMap::new()))] {
+            assert!(execute(denied, views, read()).is_err());
+            assert_eq!(
+                execute(denied, views, Tool::ListSessions {}).unwrap(),
+                json!({"sessions":[]})
+            );
+            assert_eq!(
+                execute(denied, views, Tool::ListCommands {}).unwrap(),
+                json!({"commands":[]})
+            );
         }
     }
 
@@ -427,16 +612,16 @@ mod tests {
             lines: None,
         };
         let views = [(&first[..], None), (&second[..], Some(0))];
-        let list = execute(views, Tool::ListSessions {}).unwrap();
+        let list = execute(&Scope::default(), views, Tool::ListSessions {}).unwrap();
         assert_eq!(list["sessions"].as_array().unwrap().len(), 2);
         assert_eq!(list["sessions"][1]["window"], 2);
         assert_eq!(list["sessions"][1]["active"], true);
         assert_eq!(
-            execute(views, read(None)).unwrap()["session_id"],
+            execute(&Scope::default(), views, read(None)).unwrap()["session_id"],
             second_id.to_string()
         );
         assert_eq!(
-            execute(views, read(Some(first_id))).unwrap()["session_id"],
+            execute(&Scope::default(), views, read(Some(first_id))).unwrap()["session_id"],
             first_id.to_string()
         );
         let send = Tool::SendInput {
@@ -445,15 +630,15 @@ mod tests {
             submit: false,
         };
         assert_eq!(
-            execute(views, send).unwrap()["session_id"],
+            execute(&Scope::default(), views, send).unwrap()["session_id"],
             second_id.to_string()
         );
         second[0].panes[0].exited = true;
         let views = [(&first[..], None), (&second[..], Some(0))];
-        assert!(execute(views, read(None)).is_err());
-        assert!(execute(views, read(Some(second_id))).is_err());
+        assert!(execute(&Scope::default(), views, read(None)).is_err());
+        assert!(execute(&Scope::default(), views, read(Some(second_id))).is_err());
         assert_eq!(
-            execute(views, Tool::ListSessions {}).unwrap()["sessions"]
+            execute(&Scope::default(), views, Tool::ListSessions {}).unwrap()["sessions"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -482,11 +667,15 @@ mod tests {
             profile: 0,
         }];
         let (endpoint, mut requests) = super::super::Endpoint::start().unwrap();
+        let (private, mut denied) = super::super::Endpoint::start().unwrap();
+        let empty = Scope(Some(BTreeMap::new()));
         let mut child = std::process::Command::new("node")
             .current_dir(&root)
             .env("NODE_PATH", root.join("target/mcp-interop/node_modules"))
             .env("OREOTERM_TEST_URL", endpoint.url())
             .env("OREOTERM_TEST_TOKEN", endpoint.token())
+            .env("OREOTERM_LIMITED_URL", private.url())
+            .env("OREOTERM_LIMITED_TOKEN", private.token())
             .arg("scripts/test-mcp-sdk.cjs")
             .arg(root.join(format!(
                 "target/debug/app-gpui{}",
@@ -499,7 +688,13 @@ mod tests {
                 break status;
             }
             if let Ok(req) = requests.try_recv() {
-                let _ = req.reply.send(execute([(&tabs[..], Some(0))], req.tool));
+                let _ =
+                    req.reply
+                        .send(execute(&Scope::default(), [(&tabs[..], Some(0))], req.tool));
+            } else if let Ok(req) = denied.try_recv() {
+                let _ = req
+                    .reply
+                    .send(execute(&empty, [(&tabs[..], Some(0))], req.tool));
             } else {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -578,7 +773,7 @@ mod tests {
                 let req = requests.blocking_recv().unwrap();
                 assert!(!req.finished.is_cancelled());
                 req.reply
-                    .send(execute([(tabs, Some(0))], req.tool))
+                    .send(execute(&Scope::default(), [(tabs, Some(0))], req.tool))
                     .unwrap();
                 let result = task.join().unwrap();
                 crate::terminal::mcp::server::assert_finished(req.finished);
