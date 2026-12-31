@@ -77,11 +77,11 @@ mod tests {
     use super::*;
     use crate::terminal::session::Session;
     use alacritty_terminal::{grid::Scroll, vte::ansi::Processor};
-    use std::{io::Write, os::unix::net::UnixStream};
+    use std::io::Write;
 
     #[test]
     fn parser_controls_blinking_visibility_and_shape() {
-        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (client, mut peer) = crate::terminal::host::stream_pair();
         peer.write_all(&0u32.to_be_bytes()).unwrap();
         let (session, mut events) =
             Session::connect(uuid::Uuid::new_v4(), client, false, 1000).unwrap();

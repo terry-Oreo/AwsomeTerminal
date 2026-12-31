@@ -1037,11 +1037,11 @@ fn word(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, os::unix::net::UnixStream};
+    use std::io::Write;
 
     #[test]
     fn global_search_can_stop_and_find_wrapped_results_in_old_history() {
-        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (client, mut peer) = crate::terminal::host::stream_pair();
         let text = format!(
             "head\r\nhead\r\n{}needle\r\n{}",
             " ".repeat(98),

@@ -6,21 +6,32 @@ use alacritty_terminal::{
     tty,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+pub(crate) use std::os::unix::net::UnixStream as Stream;
+#[cfg(unix)]
+use std::os::{
+    fd::AsRawFd,
+    unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        net::UnixListener,
+        process::CommandExt,
+    },
+};
 use std::{
     collections::VecDeque,
     fs,
     io::{self, BufRead, Read, Write},
-    os::fd::AsRawFd,
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
-        net::{UnixListener, UnixStream},
-        process::CommandExt,
-    },
     path::PathBuf,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+pub(crate) use uds_windows::UnixStream as Stream;
+#[cfg(windows)]
+mod windows;
 use uuid::Uuid;
+#[cfg(windows)]
+pub use windows::main;
 
 #[derive(Serialize, Deserialize)]
 pub struct Launch {
@@ -42,6 +53,41 @@ const REPLAY: usize = 2 * 1024 * 1024;
 pub(super) const CHUNK: usize = 32 * 1024;
 const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 
+#[cfg(test)]
+pub(super) fn stream_pair() -> (Stream, Stream) {
+    #[cfg(unix)]
+    return Stream::pair().unwrap();
+    #[cfg(windows)]
+    {
+        // uds_windows::pair uses TEMP, which can exceed AF_UNIX's 108-byte limit.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("socket");
+        let listener = uds_windows::UnixListener::bind(&path).unwrap();
+        let client = Stream::connect(&path).unwrap();
+        (client, listener.accept().unwrap().0)
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn private_dir() -> io::Result<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    // Inherit the user's LocalAppData ACL. Keep the name short for AF_UNIX.
+    let dir = dirs::data_local_dir()
+        .ok_or_else(|| io::Error::other("Missing LocalAppData"))?
+        .join("OreoTerm-ipc");
+    fs::create_dir_all(&dir)?;
+    let metadata = dir.symlink_metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Invalid IPC directory",
+        ));
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
 pub(super) fn private_dir() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let dir = PathBuf::from(format!("/private/tmp/mysftp-pty-{uid}"));
@@ -60,11 +106,14 @@ pub(super) fn private_dir() -> io::Result<PathBuf> {
 }
 
 pub(super) fn socket(id: Uuid) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    return Ok(private_dir()?.join(id.simple().to_string()));
+    #[cfg(unix)]
     Ok(private_dir()?.join(id.to_string()))
 }
 
-pub fn attach(id: Uuid) -> io::Result<UnixStream> {
-    let mut stream = UnixStream::connect(socket(id)?)?;
+pub fn attach(id: Uuid) -> io::Result<Stream> {
+    let mut stream = Stream::connect(socket(id)?)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut ok = [0];
     stream.read_exact(&mut ok)?;
@@ -75,14 +124,22 @@ pub fn attach(id: Uuid) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-pub fn launch(opts: &Launch) -> io::Result<(Uuid, UnixStream)> {
+pub fn launch(opts: &Launch) -> io::Result<(Uuid, Stream)> {
     let id = Uuid::new_v4();
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .args(["--pty-host", &id.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
         .spawn()?;
     serde_json::to_writer(child.stdin.take().unwrap(), opts)?;
     let mut line = String::new();
@@ -99,6 +156,7 @@ pub fn launch(opts: &Launch) -> io::Result<(Uuid, UnixStream)> {
     Ok((id, attach(id)?))
 }
 
+#[cfg(unix)]
 pub fn main(id: Uuid) -> io::Result<()> {
     let mut opts: Launch = serde_json::from_reader(io::stdin().lock())?;
     let path = socket(id)?;
@@ -147,6 +205,7 @@ pub fn main(id: Uuid) -> io::Result<()> {
 
 // Pty::drop sends HUP and then waits without draining the master. OpenSSH
 // may still be flushing terminal output while it restores the tty on exit.
+#[cfg(unix)]
 fn finish_ssh(pty: &tty::Pty) {
     let pid = pty.child().id();
     let mut master = pty.file();
@@ -188,6 +247,7 @@ fn finish_ssh(pty: &tty::Pty) {
     }
 }
 
+#[cfg(unix)]
 fn watch(fd: i32, events: i16) -> libc::pollfd {
     libc::pollfd {
         fd,
@@ -244,18 +304,19 @@ fn read_client_msg(c: &mut impl Read) -> io::Result<ClientMsg> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(super) fn serve(pty: &mut tty::Pty, listener: &UnixListener) -> io::Result<()> {
     serve_session(pty, listener, None)
 }
 
+#[cfg(unix)]
 fn serve_session(
     pty: &mut tty::Pty,
     listener: &UnixListener,
     mut broker: Option<super::askpass::Broker>,
 ) -> io::Result<()> {
     let started = Instant::now();
-    let mut client: Option<UnixStream> = None;
+    let mut client: Option<Stream> = None;
     // Buffer early shell output until the first client receives it and sends
     // its restore preference. Live scrollback belongs to the terminal grid.
     let mut history = Some(VecDeque::with_capacity(REPLAY));

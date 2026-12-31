@@ -203,7 +203,7 @@ mod tests {
             assert_eq!(answer, "dummy");
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(".").unwrap();
         let path = dir.path().join("ask");
         let mut launch = super::super::shell::launch(None, None).unwrap();
         launch.login = Some(Login {
@@ -212,7 +212,7 @@ mod tests {
             password: "dummy".into(),
         });
         let broker = Broker::prepare(&mut launch, path.clone()).unwrap().unwrap();
-        let (a, _b) = UnixStream::pair().unwrap();
+        let (a, _b) = super::super::host::stream_pair();
         assert!(!direct_child(&a, std::process::id()));
         let mut child = std::process::Command::new(env::current_exe().unwrap())
             .arg("broker_authenticates_only_the_expected_child")

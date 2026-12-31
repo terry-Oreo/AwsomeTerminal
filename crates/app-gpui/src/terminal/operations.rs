@@ -976,13 +976,12 @@ mod tests {
     fn broadcast_queues_one_frame_only_for_selected_sessions() {
         use std::{
             io::{Read, Write},
-            os::unix::net::UnixStream,
             time::Duration,
         };
         let mut pipes = Vec::new();
         let mut sessions = Vec::new();
         for _ in 0..3 {
-            let (mut pipe, client) = UnixStream::pair().unwrap();
+            let (mut pipe, client) = crate::terminal::host::stream_pair();
             pipe.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             pipe.write_all(&[0; 4]).unwrap();
             let (session, _rx) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();

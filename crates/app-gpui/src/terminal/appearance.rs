@@ -948,7 +948,7 @@ mod tests {
     fn profile_change_updates_history_on_all_existing_panes() {
         use super::super::{Layout, Pane, Session, Tab};
         use alacritty_terminal::{grid::Dimensions, vte::ansi::Processor};
-        use std::{io::Write, os::unix::net::UnixStream};
+        use std::io::Write;
         let mut prefs = Preferences::default();
         prefs.profiles[0].scrollback = 1000;
         let remote = prefs.remote_default_index();
@@ -961,7 +961,7 @@ mod tests {
             layout: Layout::Pane(0),
         };
         for id in 0..2 {
-            let (stream, mut peer) = UnixStream::pair().unwrap();
+            let (stream, mut peer) = crate::terminal::host::stream_pair();
             peer.write_all(&0u32.to_be_bytes()).unwrap();
             let (session, mut rx) =
                 Session::connect(uuid::Uuid::new_v4(), stream, false, prefs.scrollback).unwrap();

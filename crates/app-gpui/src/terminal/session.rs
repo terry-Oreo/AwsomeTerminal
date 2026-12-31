@@ -1,4 +1,4 @@
-use super::host::{self, Launch};
+use super::host::{self, Launch, Stream};
 use super::line_edit::Editor;
 use alacritty_terminal::{
     Term,
@@ -13,7 +13,6 @@ use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     io::{Read, Write},
-    os::unix::net::UnixStream,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -204,7 +203,7 @@ impl Session {
     #[cfg(test)]
     pub(super) fn connect(
         id: Uuid,
-        stream: UnixStream,
+        stream: Stream,
         keep: bool,
         scrollback: usize,
     ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<SessionEvent>)> {
@@ -213,7 +212,7 @@ impl Session {
 
     pub(super) fn connect_editor(
         id: Uuid,
-        mut stream: UnixStream,
+        mut stream: Stream,
         keep: bool,
         scrollback: usize,
         token: Option<String>,
@@ -525,7 +524,7 @@ mod tests {
             } else {
                 format!("{prompt}$ ls\r\n{command}{output}{prompt}$ ")
             };
-            let (client, mut peer) = UnixStream::pair().unwrap();
+            let (client, mut peer) = crate::terminal::host::stream_pair();
             let replay_len = if replay { text.len() as u32 } else { 0 };
             peer.write_all(&replay_len.to_be_bytes()).unwrap();
             let (mut session, mut rx) =
@@ -579,7 +578,7 @@ mod tests {
 
     #[test]
     fn replay_keeps_partial_utf8_and_only_replies_to_live_queries() {
-        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (client, mut peer) = crate::terminal::host::stream_pair();
         let (session, mut events) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
         let mut bytes = vec![0; host::CHUNK - 1];
         bytes.extend_from_slice("界\x1b[6n\r\n\x1b[".as_bytes());
@@ -618,7 +617,7 @@ mod tests {
     #[test]
     fn unintegrated_ssh_uses_completed_echo_and_skips_passwords() {
         use super::super::{Pane, restore::Remote};
-        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (client, mut peer) = crate::terminal::host::stream_pair();
         peer.write_all(&0u32.to_be_bytes()).unwrap();
         let (session, mut rx) = Session::connect(Uuid::new_v4(), client, false, 1000).unwrap();
         let mut pane = Pane {
@@ -661,6 +660,7 @@ mod tests {
         assert_eq!(pane.shell.records.pastes, ["echo hello"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn interactive_pty_resize_color_and_unicode() {
         let id = Uuid::new_v4();
