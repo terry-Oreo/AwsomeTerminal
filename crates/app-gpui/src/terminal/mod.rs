@@ -1662,11 +1662,12 @@ impl Workspace {
             }
             Action::Toggle => {
                 if self.prefs.transparency == 0 {
-                    self.prefs.transparency = if self.prefs.scheme == theme::ITERM {
-                        5
-                    } else {
-                        22
-                    };
+                    self.prefs.transparency =
+                        if matches!(self.prefs.scheme, theme::ITERM | theme::GRAPHITE) {
+                            5
+                        } else {
+                            22
+                        };
                     self.prefs.opaque = false;
                 } else {
                     self.prefs.opaque = !self.prefs.opaque;
@@ -1682,10 +1683,10 @@ impl Workspace {
                 self.prefs.font_size = self.prefs.font_size.saturating_add_signed(d).clamp(10, 32)
             }
             Action::ResetZoom => {
-                self.prefs.font_size = if self.prefs.scheme == theme::ITERM {
-                    12
-                } else {
-                    15
+                self.prefs.font_size = match self.prefs.scheme {
+                    theme::ITERM => 12,
+                    theme::GRAPHITE => 14,
+                    _ => 15,
                 }
             }
         }

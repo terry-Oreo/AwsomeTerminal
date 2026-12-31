@@ -36,6 +36,7 @@ pub fn mono_font() -> &'static str {
 
 // Preset indices are persisted in terminal.json. Append new palettes in order.
 pub const ITERM: usize = 4;
+pub const GRAPHITE: usize = 12;
 #[derive(Clone, Copy)]
 pub struct Scheme {
     pub name: &'static str,
@@ -84,7 +85,7 @@ const OBSIDIAN: Scheme = Scheme {
     light: false,
 };
 
-pub static SCHEMES: [Scheme; 12] = [
+pub static SCHEMES: [Scheme; 13] = [
     OBSIDIAN,
     Scheme {
         name: "深海",
@@ -342,6 +343,26 @@ pub static SCHEMES: [Scheme; 12] = [
         secondary: 0x3b566a,
         muted: 0x516a7c,
         light: true,
+    },
+    Scheme {
+        name: "石墨深色",
+        name_en: "Graphite",
+        base: 0x17191e,
+        foreground: 0xe1e5eb,
+        ansi: [
+            0x141619, 0xfb8a8d, 0x83d8b3, 0xe9bf7d, 0x83b7fa, 0xb3a0ed, 0x7ed4dc, 0xe1e5eb,
+            0x919aa8, 0xffa2a4, 0xa5ecca, 0xf4d29d, 0xa8ceff, 0xcbb9fa, 0x9ae6ea, 0xffffff,
+        ],
+        cursor: 0xe8edf3,
+        cursor_text: 0x17191e,
+        selection: 0x344c69,
+        link: 0x83b7fa,
+        accent: 0x83b7fa,
+        surface: 0x25282e,
+        elevated: 0x30333b,
+        secondary: 0xbac1cd,
+        muted: 0x9da6b3,
+        ..OBSIDIAN
     },
 ];
 

@@ -285,7 +285,13 @@ impl Preferences {
 }
 
 fn default_profiles() -> Vec<Look> {
-    let mut remote = Look::default();
+    let mut local = Look {
+        font_size: 14,
+        transparency: 0,
+        ..Look::default()
+    };
+    local.set_scheme(theme::GRAPHITE);
+    let mut remote = local.clone();
     remote.set_scheme(1);
     let mut presentation = Look {
         font_size: 19,
@@ -293,14 +299,14 @@ fn default_profiles() -> Vec<Look> {
         ..Default::default()
     };
     presentation.set_scheme(2);
-    vec![Look::default(), remote, presentation]
+    vec![local, remote, presentation]
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             language: crate::i18n::Language::default(),
-            ui_appearance: theme::UiAppearance::System,
+            ui_appearance: theme::UiAppearance::Terminal,
             settings_page: Default::default(),
             profiles: default_profiles(),
             themed_profiles: true,
@@ -337,11 +343,6 @@ impl Preferences {
     fn decode(data: &[u8]) -> serde_json::Result<Self> {
         let v: serde_json::Value = serde_json::from_slice(data)?;
         let mut s: Self = serde_json::from_value(v.clone())?;
-        // New installs follow macOS. Existing files retain per-tab chrome until
-        // their owner explicitly chooses a separate interface appearance.
-        if v.get("ui_appearance").is_none() {
-            s.ui_appearance = theme::UiAppearance::Terminal;
-        }
         if s.profiles.is_empty() {
             s.profiles = default_profiles();
         }
@@ -781,15 +782,29 @@ mod tests {
         saved.selected = saved.remote_default_index();
         saved.set_scheme(scheme);
         assert_eq!(saved.colors().base, theme::scheme(scheme).base);
-        assert!(saved.colors().bright_bold);
+        assert_eq!(
+            saved.colors().bright_bold,
+            theme::scheme(scheme).bright_bold
+        );
+        assert!(!saved.custom_colors.contains_key(&scheme));
         saved.selected = saved.local_default_index();
         assert_eq!(saved.colors().ansi[4], 0x314159);
     }
 
     #[test]
-    fn interface_defaults_system_and_upgrades_keep_legacy_colors() {
+    fn new_graphite_workspace_preserves_saved_appearance_and_legacy_palettes() {
         let new = Preferences::default();
-        assert_eq!(new.ui_appearance, theme::UiAppearance::System);
+        assert_eq!(new.ui_appearance, theme::UiAppearance::Terminal);
+        assert_eq!(
+            (new.scheme, new.font_size, new.percent()),
+            (theme::GRAPHITE, 14, 0)
+        );
+        let saved = Preferences::decode(br#"{"ui_appearance":"system","profiles":[{"scheme":4,"font_size":12,"transparency":5}]}"#).unwrap();
+        assert_eq!(saved.ui_appearance, theme::UiAppearance::System);
+        assert_eq!(
+            (saved.scheme, saved.font_size, saved.percent()),
+            (theme::ITERM, 12, 5)
+        );
         assert_eq!(new.settings_page, Page::Appearance);
         for data in [
             r#"{"scheme":3}"#,
@@ -975,7 +990,7 @@ mod tests {
                 .iter()
                 .map(|p| p.scheme)
                 .collect::<Vec<_>>(),
-            [4, 1, 2]
+            [theme::GRAPHITE, 1, 2]
         );
     }
 

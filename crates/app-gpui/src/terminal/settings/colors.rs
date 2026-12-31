@@ -148,7 +148,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(6.));
-        // Default first, then all the remaining permanent scheme IDs.
+        // Retain the existing gallery order when adding presets.
         let order = std::iter::once(theme::ITERM)
             .chain((0..theme::SCHEMES.len()).filter(|i| *i != theme::ITERM))
             .collect::<Vec<_>>();
@@ -217,7 +217,7 @@ impl Workspace {
                     }));
                 cells = cells.child(card);
             }
-            grid = grid.child(cells);
+            grid = grid.child(cells.children((line.len()..4).map(|_| div().flex_1().min_w_0())));
         }
         grid
     }
