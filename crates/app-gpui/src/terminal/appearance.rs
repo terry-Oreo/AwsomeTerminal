@@ -613,6 +613,19 @@ pub(super) fn write_json(path: PathBuf, value: &impl Serialize) -> anyhow::Resul
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer_pretty(tmp.as_file_mut(), value)?;
+    // On Windows a concurrent reader may briefly deny replacement. Retry
+    // the same complete temporary file without truncating the old settings.
+    #[cfg(windows)]
+    for delay in [5, 10, 20, 40] {
+        match tmp.persist(&path) {
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.error.raw_os_error(), Some(5 | 32)) => {
+                tmp = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     tmp.persist(path)?;
     Ok(())
 }
@@ -620,6 +633,27 @@ pub(super) fn write_json(path: PathBuf, value: &impl Serialize) -> anyhow::Resul
 mod tests {
     use super::*;
     use crate::terminal::settings::Page;
+
+    #[cfg(windows)]
+    #[test]
+    fn preferences_survive_a_brief_reader_denying_delete_sharing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        write_json(path.clone(), &true).unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            drop(reader);
+        });
+        write_json(path.clone(), &false).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "false");
+    }
 
     #[test]
     fn prompt_rules_revert_to_manual_base_and_keep_ssh_and_splits_separate() {
