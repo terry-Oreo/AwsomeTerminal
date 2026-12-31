@@ -615,7 +615,7 @@ mod tests {
             event_owner: Default::default(),
             id: 1,
             session,
-            mcp: None,
+            mcp_id: uuid::Uuid::new_v4(),
             shell: Default::default(),
             remote: Some(Remote::from_profile(&core_model::SftpProfile::new("demo"))),
             inferred_remote: None,

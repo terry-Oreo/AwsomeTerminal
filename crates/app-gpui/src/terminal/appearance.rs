@@ -313,6 +313,7 @@ impl Default for Preferences {
             restore: false,
             confirm_unknown: true,
             debug_mode: false,
+            mcp_enabled: false,
         }
     }
 }
@@ -969,7 +970,7 @@ mod tests {
                 event_owner: Default::default(),
                 id,
                 session,
-                mcp: None,
+                mcp_id: uuid::Uuid::new_v4(),
                 shell: Default::default(),
                 remote: None,
                 inferred_remote: None,
@@ -1043,6 +1044,20 @@ mod tests {
         let p = Preferences::decode(br#"{"language":"future","font_size":18}"#).unwrap();
         assert_eq!(p.language, Language::Chinese);
         assert_eq!(p.font_size, 18);
+    }
+
+    #[test]
+    fn mcp_is_off_for_legacy_files_and_survives_restarts() {
+        let mut prefs = Preferences::decode(br#"{"transparency":22}"#).unwrap();
+        assert!(!prefs.mcp_enabled);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        for enabled in [true, false] {
+            prefs.mcp_enabled = enabled;
+            write_json(path.clone(), &prefs).unwrap();
+            prefs = Preferences::decode(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(prefs.mcp_enabled, enabled);
+        }
     }
 
     #[test]
