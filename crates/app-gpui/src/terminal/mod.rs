@@ -110,6 +110,18 @@ impl Pane {
     pub(super) fn active_remote(&self) -> Option<&Remote> {
         self.remote.as_ref().or(self.inferred_remote.as_ref())
     }
+    // Rotate at each transition, even when several shell markers are delivered
+    // in one frame. A grant for a local prompt must not follow it into SSH.
+    fn set_inferred_remote(&mut self, remote: Option<Remote>) {
+        if self.remote.is_none() {
+            let endpoint = |r: &Remote| (r.host.clone(), r.username.clone(), r.port);
+            if self.inferred_remote.as_ref().map(endpoint) != remote.as_ref().map(endpoint) {
+                self.mcp_id = uuid::Uuid::new_v4();
+            }
+            self.inferred_remote = remote;
+        }
+    }
+
     pub(super) fn active_remote_cwd(&self) -> Option<&PathBuf> {
         // Manual ssh may leave the local shell's last directory in cwd.
         // Never show or send that path as the remote working directory.
@@ -165,6 +177,7 @@ pub struct Workspace {
     settings_marked: String,
     show_files: bool,
     mcp_open: bool,
+    mcp_expanded: Option<uuid::Uuid>,
     ssh_sidebar: Option<sidebar::Hosts>,
     monitor: resources::Monitor,
     prefs: Preferences,
@@ -325,6 +338,7 @@ impl Workspace {
             settings_marked: String::new(),
             show_files: false,
             mcp_open: false,
+            mcp_expanded: None,
             ssh_sidebar: None,
             monitor: resources::Monitor::default(),
             tabs: vec![],
@@ -496,7 +510,7 @@ impl Workspace {
                     else {
                         return false;
                     };
-                    let was_remote = s.tabs[tab_idx].panes[pane_idx].active_remote().is_some();
+                    let previous_id = s.tabs[tab_idx].panes[pane_idx].mcp_id;
                     s.tabs[tab_idx].panes[pane_idx].finish_submission();
                     let mut notify_done = None;
                     for (event, marker) in std::iter::once(event)
@@ -529,7 +543,7 @@ impl Workspace {
                                             );
                                             let host_name = remote.host.clone();
                                             p.shell.set_remote_records(true);
-                                            p.inferred_remote = Some(remote);
+                                            p.set_inferred_remote(Some(remote));
                                             p.profile_route.enter_ssh(&s.prefs);
                                             p.profile_route.update(
                                                 &s.prefs,
@@ -550,10 +564,10 @@ impl Workspace {
                                                     host: host.clone(),
                                                     port: None,
                                                 };
-                                                p.inferred_remote = Some(resolve_ssh_remote(
+                                                p.set_inferred_remote(Some(resolve_ssh_remote(
                                                     &parsed,
                                                     s.bridge.get().map(Arc::as_ref),
-                                                ));
+                                                )));
                                                 p.profile_route.enter_ssh(&s.prefs);
                                             }
                                             // A shell marker can shorten a fully qualified host.
@@ -567,7 +581,7 @@ impl Workspace {
                                             );
                                         } else if p.remote.is_none() {
                                             p.shell.set_remote_records(false);
-                                            p.inferred_remote = None;
+                                            p.set_inferred_remote(None);
                                             p.shell.remote_cwd = None;
                                             // A failed SSH command and the next local prompt
                                             // can arrive together. The latest host wins.
@@ -631,10 +645,8 @@ impl Workspace {
                             _ => {}
                         }
                     }
-                    let pane = &mut s.tabs[tab_idx].panes[pane_idx];
-                    let changed_host = was_remote != pane.active_remote().is_some();
+                    let changed_host = previous_id != s.tabs[tab_idx].panes[pane_idx].mcp_id;
                     if changed_host {
-                        pane.mcp_id = uuid::Uuid::new_v4();
                         cx.notify();
                     }
                     if tab_idx == s.active
