@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[macro_use]
 mod i18n;
 mod activity;
@@ -157,7 +159,7 @@ fn workspace_options(preferences: &Preferences, bounds: Bounds<gpui::Pixels>) ->
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
             title: Some("OreoTerm · Terminal".into()),
-            appears_transparent: true,
+            appears_transparent: cfg!(target_os = "macos"),
             traffic_light_position: Some(gpui::point(px(12.), px(16.))),
         }),
         ..Default::default()
