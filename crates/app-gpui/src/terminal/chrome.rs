@@ -3,7 +3,7 @@ use super::*;
 use crate::app::FileCommand;
 
 // A fixed, shared row keeps the PTY and files in place as tabs and Find appear.
-pub(super) const BAR_HEIGHT: f32 = 46.;
+pub(super) const BAR_HEIGHT: f32 = 38.;
 
 pub(super) fn icon_control(
     id: &'static str,
@@ -21,26 +21,19 @@ pub(super) fn icon_control(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(5.))
-        .h(px(28.))
-        .min_w(px(28.))
-        .px(px(5.))
-        .rounded(px(9.))
-        .text_size(px(12.))
-        .text_color(theme::text_primary())
+        .size(px(28.))
+        .rounded(px(5.))
         .cursor_pointer()
-        .when(active, |d| {
-            d.bg(theme::bg_selected()).text_color(theme::accent_cyan())
-        })
+        .when(active, |d| d.bg(theme::bg_selected()))
         .hover(|d| d.bg(theme::bg_hover()))
         .active(|d| d.opacity(0.7))
         .tooltip(hint(help))
         .child(
-            icon.view(18.)
+            icon.view(16.)
                 .text_color(if active {
                     theme::accent_cyan()
                 } else {
-                    theme::text_primary()
+                    theme::text_secondary()
                 })
                 .group_hover("chrome-control", |i| i.text_color(theme::accent_cyan())),
         )
@@ -66,9 +59,8 @@ impl Workspace {
             .flex_none()
             .flex()
             .items_center()
-            .p(px(2.))
-            .rounded(px(10.))
-            .bg(theme::tint(theme::text_primary(), 0.075));
+            .mr(px(12.))
+            .gap(px(2.));
         for (files, id, title, short) in [
             (false, "terminal", tr("终端"), tr("终端").to_owned()),
             (true, "files", tr("文件传输"), tf!("文件", "Files")),
@@ -83,21 +75,19 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .h(px(25.))
-                    .min_w(px(50.))
-                    .px(px(11.))
-                    .rounded(px(8.))
-                    .text_size(px(12.))
+                    .h(px(26.))
+                    .min_w(px(46.))
+                    .px(px(8.))
+                    .rounded(px(5.))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme::text_secondary())
                     .when(selected, |d| {
                         d.bg(theme::control_surface())
-                            .shadow_sm()
                             .text_color(theme::text_primary())
                     })
                     .when(!selected, |d| {
                         d.cursor_pointer()
-                            .hover(|d| d.text_color(theme::text_primary()))
+                            .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_primary()))
                             .on_click(cx.listener(|s, _, w, cx| s.action(Action::Files, w, cx)))
                     })
                     .tooltip(hint(if selected {
@@ -127,16 +117,19 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let count_txt = if search.invalid_regex {
-            tr("正则无效").to_owned()
+        let count = if search.invalid_regex {
+            Some(("!".to_owned(), tr("正则无效").to_owned()))
         } else if search.query.is_empty() {
-            String::new()
+            None
         } else if search.match_count == 0 {
-            tr("没有匹配项").to_owned()
+            Some(("0".to_owned(), tr("没有匹配项").to_owned()))
         } else if search.match_count >= 500 {
-            tf!("500 项以上", "500+ matches")
+            Some(("500+".to_owned(), tf!("500 项以上", "500+ matches")))
         } else {
-            tf!("{} 项", "{} items", search.match_count)
+            Some((
+                search.match_count.to_string(),
+                tf!("{} 项", "{} items", search.match_count),
+            ))
         };
         let mut bar = div()
             .id("terminal-find")
@@ -144,15 +137,15 @@ impl Workspace {
             .aria_label(tr("终端内查找"))
             .flex()
             .flex_initial()
-            .min_w_0()
-            .w(px(594.))
-            .h(px(32.))
+            .min_w(px(286.))
+            .w(px(440.))
+            .h(px(30.))
             .items_center()
-            .rounded(px(10.))
+            .rounded(px(6.))
             .bg(theme::bg_base())
             .pl(px(9.))
             .pr(px(2.))
-            .gap(px(3.))
+            .gap(px(2.))
             .text_size(px(12.))
             .border_1()
             .border_color(if search.input.focus_handle(cx).is_focused(window) {
@@ -160,26 +153,31 @@ impl Workspace {
             } else {
                 theme::border_strong()
             })
-            .child(Icon::Search.view(14.).text_color(theme::accent_cyan()))
+            .when(window.viewport_size().width >= px(1100.), |d| {
+                d.child(Icon::Search.view(14.).text_color(theme::accent_cyan()))
+            })
             .child(
                 div()
                     .id("find-input")
                     .flex_1()
                     .min_w_0()
-                    .px(px(6.))
+                    .px(px(3.))
                     .child(search.input.clone()),
             )
             .child(self.search_options(Some(search), cx))
-            .when(!count_txt.is_empty(), |d| {
+            .when_some(count, |d, (text, help)| {
                 d.child(
                     div()
+                        .id("find-count")
+                        .aria_label(help.clone())
+                        .tooltip(hint(help))
                         .flex_none()
                         .text_color(if search.invalid_regex {
                             theme::accent_red()
                         } else {
                             theme::text_secondary()
                         })
-                        .child(count_txt),
+                        .child(text),
                 )
             });
         for (id, icon, label, direction) in [
@@ -208,8 +206,8 @@ impl Workspace {
                 None => "find_close",
             };
             let label = self.prefs.shortcuts.hint(command, &label);
-            bar = bar.child(icon_control(id, icon, label, false).on_click(cx.listener(
-                move |s, _, w, cx| {
+            bar = bar.child(icon_control(id, icon, label, false).size(px(25.)).on_click(
+                cx.listener(move |s, _, w, cx| {
                     if let Some(forward) = direction {
                         s.find(forward, true);
                     } else {
@@ -218,8 +216,8 @@ impl Workspace {
                     }
                     s.focus_page(w, cx);
                     cx.notify();
-                },
-            )));
+                }),
+            ));
         }
         bar
     }
@@ -235,21 +233,28 @@ impl Workspace {
             .items_center()
             .gap(px(5.))
             .min_w_0()
-            .max_w(px(390.))
+            .max_w(px(320.))
             .h(px(28.))
             .px(px(7.))
-            .rounded(px(9.))
+            .rounded(px(5.))
             .cursor_pointer()
             .hover(|d| d.bg(theme::bg_hover()))
             .tooltip(hint(self.tab_help(i, &title, cx)))
+            .when_some(self.tab_icon(i, cx), |d, icon| {
+                d.child(icon.view(15.).text_color(theme::accent_green()))
+            })
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .child(title),
             )
-            .child(Icon::ChevronDown.view(12.))
+            .child(
+                Icon::ChevronDown
+                    .view(12.)
+                    .text_color(theme::text_secondary()),
+            )
             .on_click(cx.listener(move |s, e: &gpui::ClickEvent, w, cx| {
                 if e.click_count() == 2 {
                     s.begin_rename(i, w, cx);
@@ -282,7 +287,7 @@ impl Workspace {
     /// Contextual tools stay in a stable order. Capability checks on the current
     /// tab also drive the native menu, including read-only and disconnected tabs.
     fn context_tools(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut tools = div().flex_none().flex().items_center().gap(px(3.));
+        let mut tools = div().flex_none().flex().items_center().gap(px(4.));
         if self.show_files {
             let file = self.files[self.file_index].file.read(cx);
             if file.connection_info().is_none() {
@@ -373,16 +378,14 @@ impl Workspace {
             .flex_none()
             .flex()
             .items_center()
-            .pl(px(if cfg!(windows) || w.is_fullscreen() {
-                10.
+            .pl(px(if cfg!(target_os = "macos") && !w.is_fullscreen() {
+                88.
             } else {
-                81.
+                11.
             }))
-            .pr(px(12.))
-            .gap(px(5.))
+            .pr(px(10.))
+            .gap(px(4.))
             .bg(theme::bg_sidebar())
-            .border_b_1()
-            .border_color(theme::border())
             .text_size(px(13.))
             .whitespace_nowrap()
             .child(
@@ -396,27 +399,37 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|s, _, w, cx| s.action(Action::Sidebar, w, cx))),
             )
-            .child(self.workspace_switch(cx))
-            .child(Self::drag_space());
-        if let Some(find) = self.search.as_ref().filter(|_| !self.show_files) {
-            bar = bar.child(self.find_bar(find, w, cx));
-        } else if count > 1 || self.rename.is_some() {
+            .child(
+                div()
+                    .flex_none()
+                    .mx(px(6.))
+                    .w(px(1.))
+                    .h(px(14.))
+                    .bg(theme::border()),
+            )
+            .child(self.workspace_switch(cx));
+        if count > 1 || self.rename.is_some() {
             bar = bar.child(self.tab_strip(titles, cx));
-            if count > 2 {
-                bar = bar.child(
-                    icon_control(
-                        "all-tabs",
-                        Icon::ChevronDown,
-                        tf!("显示全部标签", "Show All Tabs"),
-                        self.tab_menu.is_some_and(|m| m.is_picker()),
-                    )
-                    .on_click(cx.listener(|s, e: &gpui::ClickEvent, w, cx| {
-                        s.open_tab_picker(e.position().x, w, cx)
-                    })),
-                );
-            }
         } else {
             bar = bar.child(self.current_title(title, cx));
+        }
+        bar = bar.child(self.new_tab_control(cx));
+        if count > 1 {
+            bar = bar.child(
+                icon_control(
+                    "all-tabs",
+                    Icon::ChevronDown,
+                    tf!("显示全部标签", "Show All Tabs"),
+                    self.tab_menu.is_some_and(|m| m.is_picker()),
+                )
+                .on_click(cx.listener(|s, e: &gpui::ClickEvent, w, cx| {
+                    s.open_tab_picker(e.position().x, w, cx)
+                })),
+            );
+        }
+        bar = bar.child(Self::drag_space());
+        if let Some(find) = self.search.as_ref().filter(|_| !self.show_files) {
+            bar = bar.child(self.find_bar(find, w, cx));
         }
         let (pending, failed) = self.transfer_count;
         let mut progress = self.prefs.shortcuts.hint("progress", tr("传输进度"));
@@ -426,8 +439,7 @@ impl Workspace {
                 " · {pending} active, {failed} unresolved failures"
             ));
         }
-        bar.child(Self::drag_space())
-            .child(self.context_tools(cx))
+        bar.child(self.context_tools(cx))
             .child(
                 icon_control(
                     "progress",
@@ -435,32 +447,24 @@ impl Workspace {
                     progress,
                     self.activity.is_some(),
                 )
-                .when(pending > 0, |d| {
+                .relative()
+                .when(pending > 0 || failed > 0, |d| {
                     d.child(
                         div()
-                            .px(px(5.))
+                            .absolute()
+                            .top(px(2.))
+                            .right(px(2.))
+                            .size(px(6.))
                             .rounded_full()
-                            .bg(theme::accent_cyan())
-                            .text_color(theme::on_accent())
-                            .text_size(px(11.))
-                            .child(pending.to_string()),
-                    )
-                })
-                .when(failed > 0, |d| {
-                    d.child(
-                        div()
-                            .px(px(5.))
-                            .rounded_full()
-                            .bg(theme::tint(theme::accent_red(), 0.14))
-                            .text_color(theme::accent_red())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_size(px(12.))
-                            .child(format!("! {failed}")),
+                            .bg(if failed > 0 {
+                                theme::accent_red()
+                            } else {
+                                theme::accent_cyan()
+                            }),
                     )
                 })
                 .on_click(cx.listener(|s, _, w, cx| s.action(Action::Progress, w, cx))),
             )
-            .child(self.new_tab_control(cx))
             .when(cfg!(windows), |d| {
                 d.child(
                     icon_control(

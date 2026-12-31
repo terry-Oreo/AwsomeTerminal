@@ -160,7 +160,7 @@ fn workspace_options(preferences: &Preferences, bounds: Bounds<gpui::Pixels>) ->
         titlebar: Some(TitlebarOptions {
             title: Some("OreoTerm · Terminal".into()),
             appears_transparent: cfg!(target_os = "macos"),
-            traffic_light_position: Some(gpui::point(px(12.), px(16.))),
+            traffic_light_position: Some(gpui::point(px(14.), px(12.))),
         }),
         ..Default::default()
     }

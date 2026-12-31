@@ -1,6 +1,14 @@
 use super::*;
+use unicode_width::UnicodeWidthStr;
 mod picker;
 pub(super) use picker::Picker;
+
+/// Room for a centred icon and label plus symmetric margins for the hover button.
+/// The strip can shrink these widths, then scroll once the captions get too narrow.
+fn tab_width(title: &str) -> f32 {
+    (title.width() as f32 * 6.8 + 68.).clamp(180., 280.)
+}
+const RENAME_WIDTH: f32 = 196.;
 
 pub(super) struct FileTab {
     pub file: Entity<MySftpApp>,
@@ -453,6 +461,30 @@ impl Workspace {
         help
     }
 
+    pub(super) fn tab_icon(&self, i: usize, cx: &gpui::App) -> Option<Icon> {
+        if self.show_files {
+            let file = self.files.get(i)?.file.read(cx);
+            return Some(
+                if file.connection_info().is_some_and(|(_, p, _)| p == "S3") {
+                    Icon::Cloud
+                } else {
+                    Icon::Folder
+                },
+            );
+        }
+        let tab = self.tabs.get(i)?;
+        let pane = &tab.panes[tab.active];
+        if tab.panes.len() > 1 {
+            Some(Icon::Split)
+        } else if pane.exited {
+            None
+        } else if pane.active_remote().is_some() {
+            Some(Icon::Server)
+        } else {
+            Some(Icon::Terminal)
+        }
+    }
+
     pub(super) fn reorder_tab(
         &mut self,
         from: usize,
@@ -819,11 +851,12 @@ impl Workspace {
             .role(gpui::Role::TextInput)
             .aria_label(tr("重命名标签"))
             .aria_value(edit.value.clone())
-            .flex_none()
+            .flex_initial()
             .flex()
             .items_center()
             .relative()
-            .w(px(196.))
+            .min_w(px(132.))
+            .w(px(RENAME_WIDTH))
             .h(px(27.))
             .rounded(px(6.))
             .px(px(7.))
@@ -892,6 +925,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let (selected, count) = self.visible_tab_selection();
+        let mut strip_width = 0.;
         let mut strip = div()
             .id("sessions")
             .role(gpui::Role::TabList)
@@ -899,81 +933,87 @@ impl Workspace {
             .track_scroll(&self.tab_scroll)
             .flex()
             .flex_initial()
-            .w(px(208. * count as f32))
-            .text_size(px(12.))
-            .h(px(34.))
+            .h_full()
             .items_center()
             .min_w_0()
-            .gap(px(2.))
             .overflow_x_scroll();
         for (i, title) in titles.into_iter().enumerate() {
             let active = i == selected;
             if active && let Some(edit) = &self.rename {
+                strip_width += RENAME_WIDTH;
                 strip = strip.child(self.rename_view(edit, cx));
                 continue;
             }
+            let width = tab_width(&title);
+            strip_width += width;
             let drag = Drag {
                 owner: self.main_window.window_id(),
                 tab: self.tab_id(i).unwrap(),
                 title: title.clone(),
             };
             let color = if active {
-                theme::accent_cyan()
+                theme::accent_green()
             } else {
                 theme::text_secondary()
             };
-            let icon = if self.show_files {
-                Some(
-                    if self.files[i]
-                        .file
-                        .read(cx)
-                        .connection_info()
-                        .is_some_and(|(_, p, _)| p == "S3")
-                    {
-                        Icon::Cloud
-                    } else {
-                        Icon::Folder
-                    },
-                )
-            } else {
-                let tab = &self.tabs[i];
-                let pane = &tab.panes[tab.active];
-                if pane.exited {
-                    None
-                } else if tab.panes.len() > 1 {
-                    Some(Icon::Split)
-                } else if pane.active_remote().is_some() {
-                    Some(Icon::Server)
-                } else {
-                    Some(Icon::Terminal)
-                }
-            };
+            let icon = self.tab_icon(i, cx);
             let help = self.tab_help(i, &title, cx);
+            let close_label = format!("{} · {}", tr("关闭标签"), title);
             let tab = div()
                 .id(("tab", i))
                 .role(gpui::Role::Tab)
                 .aria_label(title.clone())
                 .aria_selected(active)
                 .group("workspace-tab")
-                .flex_1()
-                .min_w(px(144.))
+                .relative()
+                .flex_initial()
+                .w(px(width))
+                .min_w(px(if active { 132. } else { 116. }))
                 .flex()
                 .items_center()
-                .gap(px(5.))
-                .px(px(5.))
-                .h(px(29.))
-                .rounded(px(9.))
+                .justify_center()
+                .gap(px(6.))
+                .px(px(24.))
+                .mt(px(5.))
+                .h(px(chrome::BAR_HEIGHT - 5.))
+                .rounded_t(px(6.))
                 .cursor_pointer()
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .when(active, |d| d.bg(theme::control_surface()).shadow_sm())
+                .when(active, |d| d.bg(theme::bg_base()))
                 .when(!active, |d| d.hover(|d| d.bg(theme::bg_hover())))
+                .when(!active && i + 1 < count && i + 1 != selected, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top(px(7.))
+                            .h(px(17.))
+                            .w(px(1.))
+                            .bg(theme::border_strong()),
+                    )
+                })
                 .tooltip(hint(help))
+                .when_some(icon, |d, icon| d.child(icon.view(15.).text_color(color)))
+                .when(icon.is_none(), |d| d.child(theme::dot(false)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .when(active, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                        .text_color(if active {
+                            theme::text_primary()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .child(title),
+                )
                 .child(
                     div()
                         .id(("close-tab", i))
                         .role(gpui::Role::Button)
-                        .aria_label(format!("{} · {}", tr("关闭标签"), title))
+                        .aria_label(close_label)
+                        .absolute()
+                        .right(px(3.))
+                        .top(px(6.))
                         .size(px(20.))
                         .flex_none()
                         .flex()
@@ -990,30 +1030,6 @@ impl Workspace {
                             s.close_tab(i, w, cx);
                         })),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .min_w_0()
-                        .when_some(icon, |d, icon| d.child(icon.view(15.).text_color(color)))
-                        .when(icon.is_none(), |d| d.child(theme::dot(false)))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .when(active, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                                .text_color(if active {
-                                    theme::text_primary()
-                                } else {
-                                    theme::text_secondary()
-                                })
-                                .child(title),
-                        ),
-                )
-                .child(div().w(px(20.)).flex_none())
                 .on_click(cx.listener(move |s, e: &gpui::ClickEvent, w, cx| {
                     if e.click_count() == 2 {
                         s.begin_rename(i, w, cx);
@@ -1034,10 +1050,7 @@ impl Workspace {
                 .on_drag(drag, |data, _, _, cx| {
                     cx.new(|_| Label(data.title.clone().into()))
                 })
-                .drag_over::<Drag>(|d, _, _, _| {
-                    d.bg(theme::bg_selected())
-                        .border_color(theme::accent_cyan())
-                })
+                .drag_over::<Drag>(|d, _, _, _| d.bg(theme::bg_selected()))
                 .on_drop(cx.listener(move |s, drag: &Drag, w, cx| {
                     if drag.owner != s.main_window.window_id() {
                         return;
@@ -1049,7 +1062,7 @@ impl Workspace {
                 }));
             strip = strip.child(tab);
         }
-        strip
+        strip.w(px(strip_width))
     }
 
     pub(super) fn tab_menu_view(
@@ -1202,6 +1215,19 @@ mod tests {
             caption(&["web", "worker", "web", "shell"]),
             "web / worker +1"
         );
+    }
+
+    #[test]
+    fn tab_width_reserves_room_for_splits_and_wide_characters_without_growing_unbounded() {
+        let ordinary = tab_width("atlas-api");
+        let split = tab_width("atlas-web / atlas-worker");
+        assert_eq!(ordinary, tab_width("atlas-docs"));
+        assert!(split > ordinary);
+        assert_eq!(
+            tab_width("音乐图书目录选集测试"),
+            tab_width(&"a".repeat(20))
+        );
+        assert_eq!(tab_width(&"x".repeat(1000)), 280.);
     }
 
     #[cfg(windows)]
